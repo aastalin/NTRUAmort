@@ -1,0 +1,700 @@
+#include <iostream>
+#include "NTRU.h"
+
+
+/* Basic Scheme */
+
+NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc(N, Q)
+{
+    Q_div_8 = (Q + 4) / 8;
+    T = Poly(N, Q);
+    for( size_t i=0; i<N/2; i++ ) T[i] = Q-Q_div_8;
+    for( size_t i=N/2; i<N; i++ ) T[i] = Q_div_8;
+
+    engine_q = std::make_unique<intel::hexl::NTT>(n, q);
+    engine_Q = std::make_unique<intel::hexl::NTT>(N, Q);
+
+    tmp_Q = Poly(N, Q);
+    tmp_q = Poly(n, q);
+}
+
+
+//---------------------------
+//   Generate Keys
+//---------------------------
+
+void NTRUScheme::gen_evk_key(uint64_t delta)
+{
+    Poly g(n, q);
+    generate_random_ternary(g);
+    g += delta;
+    evk = poly_mul(g, finv, *engine_q, n, q);
+}
+
+void NTRUScheme::gen_ks_key()
+{
+    ksk.resize(N);
+    for( size_t i=0; i<N; i++ ) ksk[i] = create_poly_vector(l_q, n, q);
+
+    Poly r(n, q);
+    auto engine = engine_q.get();
+    uint64_t* finv_ntt = finv.get_ntt_data(engine);
+
+    for( size_t i=0; i<N; i++ ) {
+        int64_t  val   = (f_acc[i]>Q/2) ? static_cast<int64_t>(f_acc[i])-static_cast<int64_t>(Q) : static_cast<int64_t>(f_acc[i]);
+        uint64_t val_q = (val<0) ? static_cast<uint64_t>(val+q) : static_cast<uint64_t>(val);
+
+        for( size_t j=0; j<l_q; j++ ) {
+            generate_random_ternary(r);
+            uint64_t data = static_cast<uint64_t>((static_cast<unsigned __int128>(gadget_q.mat[j])*val_q) % q);
+            data += r[0];
+            r[0]  = (data>=q) ? (data-q) : data;
+
+            uint64_t* r_ntt = r.get_ntt_data(engine);
+            uint64_t* ksk_ntt = ksk[i][j].get_ntt_data();
+            intel::hexl::EltwiseMultMod(ksk_ntt, r_ntt, finv_ntt, n, q, 1);
+            ksk[i][j].mark_ntt_only();
+            ksk[i][j].release_coeff();
+        }
+    }
+}
+
+void NTRUScheme::gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t drop_q, uint64_t drop_Q)
+{
+    gadget_q = helper::init_gadget(base_q, q, drop_q);
+    l_q = gadget_q.L;
+
+    gadget_Q = helper::init_gadget(base_Q, Q, drop_Q);
+    l_Q = gadget_Q.L;
+    printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) (b_Q,l_Q,drop_Q)=(%lu,%lu,%lu)\n", base_q, l_q, drop_q, base_Q, l_Q, drop_Q);
+}
+
+
+//---------------------------
+//   Basic
+//---------------------------
+
+Poly NTRUScheme::encrypt(Poly& data, uint64_t delta)
+{
+    Poly g(n, q);
+    generate_random_ternary(g);
+    g += delta*data;
+    auto c = poly_mul(g, finv, *engine_q, n, q);
+    return c;
+}
+
+Poly NTRUScheme::decrypt(Poly& ct, uint64_t delta)
+{
+    auto res = poly_mul(ct, f, *engine_q, n, q);
+    for( size_t i=0; i<res.size(); i++ ) {
+        res[i] = ((2*res[i] + q/2) / q ) % 2;
+    }
+    return res;
+}
+
+Poly NTRUScheme::nand(Poly& a, Poly&b)
+{
+    assert(a.size()==b.size());
+    auto res = (evk - a) - b;
+    return res;
+}
+
+
+//---------------------------
+//   Accumulator
+//---------------------------
+
+std::vector<Poly> NTRUScheme::encryptVec(Poly& data, uint64_t delta)
+{
+    std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
+
+    Poly g(N, Q);
+    auto engine = engine_Q.get();
+    for( size_t i=0; i<l_Q; i++ ) {
+        generate_random_ternary(g);
+        poly_mul(vec[i], g, finv_acc, *engine_Q, N, Q);
+        vec[i] += gadget_Q.mat[i]*data;
+        vec[i].get_ntt_data(engine);
+    }
+    return vec;
+}
+
+void NTRUScheme::external_product_ntt(Poly& cu, std::vector<Poly>& cv, std::vector<Poly>& vec)
+{
+#ifdef ENABLE_PROFILE
+    ++ep_count;
+#endif
+
+    helper::gadget_decomposition(vec, cu, gadget_Q);
+
+    uint64_t* tmp_ptr = tmp_Q.get_ntt_data();
+    uint64_t* res_ptr = cu.get_ntt_data();
+
+    auto engine = engine_Q.get();
+    {
+        uint64_t* a_ptr = vec[0].get_ntt_data(engine);
+        uint64_t* b_ptr = cv[0].get_ntt_data(engine);
+        intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, N, Q, 1);
+    }
+    for( size_t i=1; i<l_Q; i++ ) {
+        uint64_t* a_ptr = vec[i].get_ntt_data(engine);
+        uint64_t* b_ptr = cv[i].get_ntt_data(engine);
+        intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, N, Q, 1);
+        intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, N, Q);
+    }
+    cu.mark_ntt_only();
+}
+
+void NTRUScheme::external_product(Poly& cu, std::vector<Poly>& cv, std::vector<Poly>& vec)
+{
+    external_product_ntt(cu, cv, vec);
+    cu.inverse_ntt_to_coeff(engine_Q.get());
+}
+
+
+//---------------------------
+//   Bootstrapping
+//---------------------------
+
+void NTRUScheme::modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod)
+{
+    const size_t len = ct.size();
+    const uint64_t old_mod = ct.mod();
+    if( old_mod==new_mod ) {
+        res = ct;
+        return;
+    }
+
+    const uint64_t* in = ct.data();
+    uint64_t* out = res.data();
+    const double scale = static_cast<double>(new_mod)/static_cast<double>(old_mod);
+    const uint64_t old_half = old_mod/2;
+
+    for( size_t i=0; i<len; i++ ) {
+        int64_t x = (in[i]>old_half) ? static_cast<int64_t>(in[i])-static_cast<int64_t>(old_mod) : static_cast<int64_t>(in[i]);
+        int64_t y = static_cast<int64_t>(std::llround(static_cast<double>(x)*scale));
+        out[i] = (y<0) ? static_cast<uint64_t>(y+static_cast<int64_t>(new_mod)) : static_cast<uint64_t>(y);
+    }
+}
+
+Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
+{
+    std::vector<Poly> decomp = create_poly_vector(l_q, n, q);
+    Poly pi(n,q), res(n, q);
+
+    auto engine = engine_q.get();
+    uint64_t* tmp_ptr = tmp_q.get_ntt_data();
+    uint64_t* res_ptr = res.get_ntt_data();
+
+    for( size_t i=0; i<N; i++ ) {
+
+        uint64_t* ptr = pi.data();
+        if( i==0 ) {
+            for( size_t k=0; k<n; k++ ) ptr[k] = ct[k].data()[0];
+        } else {
+            for( size_t k=0; k<n; k++ ) {
+                const uint64_t* row = ct[k].data();
+                uint64_t v = row[N-i];
+                ptr[k] = (v==0) ? 0 : (q-v);
+            }
+        }
+
+#ifdef ENABLE_PROFILE
+        ++ep_count; ++ep_count_ks;
+#endif
+
+        helper::gadget_decomposition(decomp, pi, gadget_q);
+        for( size_t j=0; j<l_q; j++ ) {
+            uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
+            uint64_t* b_ptr = ksk[i][j].get_ntt_data(engine);
+            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, n, q, 1);
+            intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, q);
+        }
+    }
+    res.inverse_ntt_to_coeff(engine);
+    return res;
+}
+
+
+//---------------------------
+//   Analysis
+//---------------------------
+
+Poly NTRUScheme::phase(Poly& c) {
+    return poly_mul(c, f, *engine_q, n, q);
+}
+
+
+
+
+
+/* Native Scheme */
+
+NativeScheme::NativeScheme() : NTRUScheme() { }
+
+
+//---------------------------
+//   Generate Keys
+//---------------------------
+
+void NativeScheme::gen_sk_key()
+{
+    std::vector<uint64_t> workspace(n);
+    uint64_t* f_ptr = finv.get_ntt_data();
+
+    while( true ) {
+        generate_random_ternary(f);
+        if( !find_inverse(f_ptr, f, *engine_q, workspace, n, q) ) continue;
+        f.inverse_ntt_to_coeff(engine_q.get());
+        finv.inverse_ntt_to_coeff(engine_q.get());
+        break;
+    }
+
+    workspace.resize(N);
+    uint64_t* inv_ptr = finv_acc.get_ntt_data();
+
+    while( true ) {
+        generate_random_ternary(f_acc);
+        f_acc *= 4; f_acc[0] += 1;
+        if( !find_inverse(inv_ptr, f_acc, *engine_Q, workspace, N, Q) ) continue;
+        f_acc.inverse_ntt_to_coeff(engine_Q.get());
+        finv_acc.inverse_ntt_to_coeff(engine_Q.get());
+        break;
+    }
+}
+
+void NativeScheme::gen_bs_key(uint64_t delta)
+{
+    auto len = f.size();
+    bsk0.resize(len);
+    bsk1.resize(len);
+
+    Poly f0(N,Q);
+    Poly f1(N,Q);
+
+    for( size_t i=0; i<len; i++ ) {
+        uint64_t val = f[i];
+        f0[0] = (val==1);
+        f1[0] = (val==q-1);
+
+        bsk0[i] = encryptVec(f0, delta);
+        bsk1[i] = encryptVec(f1, delta);
+    }
+}
+
+
+//---------------------------
+//   Accumulator
+//---------------------------
+
+void NativeScheme::cmux(std::vector<Poly>& out, Poly& temp, uint64_t ci,
+                                const std::vector<Poly>& _bsk0, const std::vector<Poly>& _bsk1)
+{
+    int64_t val = (ci>q/2) ? static_cast<int64_t>(ci)-static_cast<int64_t>(q) : static_cast<int64_t>(ci);
+    if( val==0 ) {
+        for( size_t i=0; i<l_Q; i++ ) {
+            std::memset(out[i].data(), 0, out[i].size()*sizeof(uint64_t));
+            out[i][0] = gadget_Q.mat[i] % Q;
+        }
+        return;
+    }
+
+    for( size_t i=0; i<l_Q; i++ ) {
+        helper::rotate(out[i], _bsk0[i], val);
+        out[i] -= _bsk0[i];
+        helper::rotate(temp, _bsk1[i], -val);
+        out[i] += temp;
+        out[i] -= _bsk1[i];
+
+        uint64_t g = gadget_Q.mat[i] % Q;
+        out[i][0] = (out[i][0] >= Q - g) ? (out[i][0] + g - Q) : (out[i][0] + g);
+    }
+}
+
+
+//---------------------------
+//   Bootstrapping
+//---------------------------
+
+Poly NativeScheme::bootstrapping(Poly& ct)
+{
+    Poly scaled(n, q);
+    for( size_t i=0; i<n; i++ ) scaled[i] = (ct[i] * 2 * N + q/2) / q;
+    auto conjugated = helper::automorphism(scaled, -1);
+
+    std::vector<Poly> res = create_poly_vector(n, N, q);
+    std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
+    std::vector<Poly> buffer = create_poly_vector(l_Q, N, Q);
+
+    for( size_t k=0; k<n; k++ ) {
+        Poly ACC = T;
+        for( size_t i=0; i<n; i++ ) {
+            int64_t ci = helper::rotated_coeff(conjugated, k, i);
+            if( ci==0 ) continue;
+
+            cmux(buffer, tmp_Q, ci, bsk0[i], bsk1[i]);
+            external_product(ACC, buffer, vec);
+        }
+        ACC += Q_div_8;
+        modulusSwitching(res[k], ACC, q);
+    }
+    return keySwitching(res);
+}
+
+
+
+
+
+/* Amortized Scheme */
+
+AmortizedScheme::AmortizedScheme() : NTRUScheme() { }
+
+
+//---------------------------
+//   Generate Keys
+//---------------------------
+
+void AmortizedScheme::gen_sk_key()
+{
+    std::vector<uint64_t> workspace(n);
+    uint64_t* f_ptr = finv.get_ntt_data();
+
+    size_t B = 1<<l_pos;
+    std::vector<size_t> idx;
+    idx.reserve(hamming);
+    while( true ) {
+        idx.clear();
+        generate_sparse_ternary(f, hamming);
+        if( !find_inverse(f_ptr, f, *engine_q, workspace, n, q) ) continue;
+        f.inverse_ntt_to_coeff(engine_q.get());
+        for( size_t i=f.size(); i-->0; ) {
+            if( f[i]!=0 ) idx.push_back(i);
+        }
+
+        bool is_valid = true;
+        for( size_t i=0; i<hamming; i++ ) {
+            size_t val = (i+1==static_cast<size_t>(hamming)) ? idx[i] : idx[i]-idx[i+1];
+            if( val>=B ) {
+                is_valid = false;
+                break;
+            }
+        }
+        if( !is_valid) continue;
+        finv.inverse_ntt_to_coeff(engine_q.get());
+        break;
+    }
+
+    workspace.resize(N);
+    uint64_t* inv_ptr = finv_acc.get_ntt_data();
+
+    while( true ) {
+        generate_random_ternary(f_acc);
+        f_acc *= 4; f_acc[0] += 1;
+        if( !find_inverse(inv_ptr, f_acc, *engine_Q, workspace, N, Q) ) continue;
+        f_acc.inverse_ntt_to_coeff(engine_Q.get());
+        finv_acc.inverse_ntt_to_coeff(engine_Q.get());
+        break;
+    }
+}
+
+void AmortizedScheme::gen_bs_key(uint64_t delta)
+{
+    printf("Reject Sampling: h=%ld, L_pos=%ld, B=%u\n", hamming, l_pos, (1<<l_pos));
+
+    std::vector<size_t> idx;
+    idx.reserve(hamming);
+
+    for( size_t i=f.size(); i-->0; ) {
+        if( f[i]!=0 ) idx.push_back(i);
+    }
+    assert(static_cast<size_t>(hamming)==idx.size());
+
+    Poly v0(N,Q), v1(N,Q);
+    v0[0] = 0; v1[0] = 1;
+
+    bsk_pos.resize(hamming);
+    bsk_sgn.resize(hamming);
+
+    for( size_t i=0; i<hamming; i++ ) {
+        bsk_pos[i].resize(l_pos);
+        size_t val = (i+1==static_cast<size_t>(hamming)) ? idx[i] : (idx[i]-idx[i+1]);
+
+        for( size_t j=0; j<l_pos; j++ ) {
+            auto v = (val&1) ? v1 : v0;
+            bsk_pos[i][j] = encryptVec(v, delta);
+            val >>= 1;
+        }
+        auto v = (f[idx[i]]==1) ? v0 : v1;
+        bsk_sgn[i] = encryptVec(v, delta);
+    }
+
+    for( auto& row : bsk_pos ) {
+        for( auto& ct : row ) {
+            for( auto& p : ct ) { p.mark_ntt_only(); p.release_coeff(); }
+        }
+    }
+
+    for( auto& ct : bsk_sgn ) {
+        for( auto& p : ct ) { p.mark_ntt_only(); p.release_coeff(); }
+    }
+}
+
+void AmortizedScheme::gen_automorphism_ks_key()
+{
+    auto f_acc_conjugated = helper::automorphism(f_acc, -1);
+    ksk_aut = create_poly_vector(l_aut, N, Q);
+
+    Poly r(N, Q);
+    auto engine = engine_Q.get();
+    uint64_t* finv_ntt = finv_acc.get_ntt_data(engine);
+
+    for( size_t j=0; j<l_aut; j++ ) {
+
+        const uint64_t g = gadget_aut.mat[j];
+        generate_random_ternary(r);
+
+        for( size_t i=0; i<N; i++ ) {
+            uint64_t add = static_cast<uint64_t>((static_cast<unsigned __int128>(g) * f_acc_conjugated[i]) % Q);
+
+            r[i] += add;
+            if( r[i]>=Q ) r[i] -= Q;
+        }
+        uint64_t* r_ntt = r.get_ntt_data(engine);
+        uint64_t* ksk_aut_ntt = ksk_aut[j].get_ntt_data();
+        intel::hexl::EltwiseMultMod(ksk_aut_ntt, r_ntt, finv_ntt, N, Q, 1);
+        ksk_aut[j].mark_ntt_only();
+        ksk_aut[j].release_coeff();
+    }
+}
+
+void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t base_aut,
+                                        uint64_t drop_q, uint64_t drop_Q, uint64_t drop_aut)
+{
+    NTRUScheme::gen_gadget_matrix(base_q, base_Q, drop_q, drop_Q);
+    gadget_aut = helper::init_gadget(base_aut, Q, drop_aut);
+    l_aut = gadget_aut.L;
+    printf("Gadget decomposition: (b_aut,l_aut,drop_aut)=(%lu,%lu,%lu)\n", base_aut, l_aut, drop_aut);
+}
+
+
+//---------------------------
+//   Accumulator
+//---------------------------
+
+void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk)
+{
+    auto len = ACC.size();
+    std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
+    auto engine = engine_Q.get();
+
+    Poly p(N, Q);
+    Poly out(N, Q);
+    for( size_t k=0; k<len; k++ ) {
+        const uint64_t c = ci[k];
+        int64_t val = (c>Q/2) ? static_cast<int64_t>(c)-static_cast<int64_t>(Q) : static_cast<int64_t>(c);
+        if( val==0 ) continue;
+
+        helper::rotate(p,   ACC[k],  val);
+        helper::rotate(out, ACC[k], -val);
+        intel::hexl::EltwiseSubMod(out.data(), out.data(), p.data(), N, Q);
+
+#ifdef ENABLE_PROFILE
+        ++ep_count_sign;
+#endif
+
+        external_product_ntt(out, bsk, vec);
+
+        uint64_t* p_ptr   = p.get_ntt_data(engine);
+        uint64_t* out_ptr = out.get_ntt_data();
+        intel::hexl::EltwiseAddMod(out_ptr, out_ptr, p_ptr, N, Q);
+        std::swap(ACC[k], out);
+    }
+}
+
+void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly>>& bsk,
+        std::vector<Poly>& vec, std::vector<Poly>& buf)
+{
+    auto len = ACC.size();
+    auto engine = engine_Q.get();
+    for( size_t j=0; j<len; j++ ) ACC[j].get_ntt_data(engine);
+
+    Poly conj(N, Q);
+    uint64_t* conj_ptr = conj.get_ntt_data();
+
+    for( size_t i=0; i<l_pos; i++ ) {
+        size_t rot = 1ULL << i;
+
+        for( size_t j=0; j<rot; j++ ) {
+            const uint64_t* rot_ptr = ACC[len-rot+j].get_ntt_data(engine);
+            for( size_t k=0; k<N; k++ ) conj_ptr[k] = rot_ptr[N-1-k];
+
+            conj.mark_ntt_only();
+            conj.inverse_ntt_to_coeff(engine);
+            autKeySwitching(buf[j], conj);
+
+            const uint64_t* acc_ptr = ACC[j].get_ntt_data(engine);
+            uint64_t* buf_ptr = buf[j].get_ntt_data(engine);
+            intel::hexl::EltwiseSubMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
+            buf[j].inverse_ntt_to_coeff(engine);
+
+#ifdef ENABLE_PROFILE
+            ++ep_count_mpmul;
+#endif
+
+            external_product_ntt(buf[j], bsk[i], vec);
+            intel::hexl::EltwiseAddMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
+        }
+        for( size_t j=rot; j<len; j++ ) {
+            const uint64_t* rot_ptr = ACC[j-rot].get_ntt_data(engine);
+            const uint64_t* acc_ptr = ACC[j].get_ntt_data(engine);
+            uint64_t* buf_ptr = buf[j].get_ntt_data();
+            intel::hexl::EltwiseSubMod(buf_ptr, rot_ptr, acc_ptr, N, Q);
+
+            buf[j].mark_ntt_only();
+            buf[j].inverse_ntt_to_coeff(engine);
+
+#ifdef ENABLE_PROFILE
+            ++ep_count_mpmul;
+#endif
+
+            external_product_ntt(buf[j], bsk[i], vec);
+            intel::hexl::EltwiseAddMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
+        }
+        std::swap(ACC, buf);
+    }
+    for( size_t j=0; j<len; j++ ) ACC[j].inverse_ntt_to_coeff(engine);
+}
+
+
+//---------------------------
+//   Bootstrapping
+//---------------------------
+
+Poly AmortizedScheme::bootstrapping(Poly& ct)
+{
+    Poly scaled(n, q);
+    for( size_t i=0; i<n; i++ ) scaled[i] = (ct[i]*2*N + q/2) / q;
+
+    std::vector<Poly> ACC(n, T);
+    std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
+    std::vector<Poly> buf = create_poly_vector(n, N, Q);
+
+    for( size_t k=0; k<hamming; k++ ) {
+        sign_rotate(ACC, scaled, bsk_sgn[k]);
+        mpmul(ACC, bsk_pos[k], vec, buf);
+    }
+
+    std::vector<Poly> res = create_poly_vector(n, N, q);
+    for( size_t k=0; k<n; k++ ) {
+        ACC[k] += Q_div_8;
+        modulusSwitching(res[k], ACC[k], q);
+    }
+    return keySwitching(res);
+}
+
+void AmortizedScheme::autKeySwitching(Poly& res, Poly& ct)
+{
+#ifdef ENABLE_PROFILE
+    ++ep_count; ++ep_count_aut;
+#endif
+
+    std::vector<Poly> decomp = create_poly_vector(l_aut, N, Q);
+
+    auto engine = engine_Q.get();
+    uint64_t* tmp_ptr = tmp_Q.get_ntt_data();
+    uint64_t* res_ptr = res.get_ntt_data();
+
+    helper::gadget_decomposition(decomp, ct, gadget_aut);
+    {
+        uint64_t* a_ptr = decomp[0].get_ntt_data(engine);
+        uint64_t* b_ptr = ksk_aut[0].get_ntt_data();
+        intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, N, Q, 1);
+    }
+    for( size_t j=1; j<l_aut; j++ ) {
+        uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
+        uint64_t* b_ptr = ksk_aut[j].get_ntt_data();
+        intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, N, Q, 1);
+        intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, N, Q);
+    }
+    res.mark_ntt_only();
+}
+
+
+//---------------------------
+//   Analysis
+//---------------------------
+
+void AmortizedScheme::degree_upper_bound_test(size_t count)
+{
+
+    printf("Sampling %zu keys with N=%zu h=%zu\n", count, n, hamming);
+
+    const int num_buckets = std::bit_width(n);
+    std::vector<uint64_t> buckets(num_buckets, 0);
+    std::vector<uint64_t> workspace(n);
+
+    for( size_t i=0; i<count; i++ ) {
+
+        Poly key(n, q), inv(n,q);
+        uint64_t* inv_ptr = inv.get_ntt_data();
+
+        while( true ) {
+            generate_sparse_ternary(key, hamming);
+            if( !find_inverse(inv_ptr, key, *engine_q, workspace, n, q) ) continue;
+
+            key.inverse_ntt_to_coeff(engine_q.get());
+            inv.inverse_ntt_to_coeff(engine_q.get());
+            break;
+        }
+
+        std::vector<size_t> idx;
+        idx.reserve(hamming);
+
+        for( size_t j=f.size(); j-->0; ) {
+            if( key[j]!=0 ) idx.push_back(j);
+        }
+        assert(static_cast<size_t>(hamming)==idx.size());
+
+        size_t m = 0;
+        for( size_t j=0; j<hamming; j++ ) {
+            size_t v = (j+1==static_cast<size_t>(hamming)) ? idx[j] : (idx[j]-idx[j+1]);
+            if( v>m ) m = v;
+        }
+        int k = (m==0) ? 0 : (std::bit_width(m) - 1);
+        if( k>=num_buckets ) k = num_buckets-1;
+        buckets[k]++;
+
+        if( (i+1)%10000 == 0 ) printf("  %zu / %zu\n", (i+1), count);
+    }
+
+    printf("Results for n=%zu, h=%zu, samples=%zu\n", n, hamming, count);
+    printf("(delta=-log2(pass_rate); pass at B means max|d[i]|<B)\n\n");
+
+    printf("  B       log2(B)  pass_count   pass_rate        delta\n");
+    printf("  ------  -------  -----------  --------------   --------\n");
+
+    uint64_t cum = 0;
+    for( int k=0; k<num_buckets; k++ ) {
+        uint64_t pass = cum;
+        double rate = static_cast<double>(pass)/static_cast<double>(count);
+
+        if( k>=1 && k<=20) {
+            if( pass==0 ) {
+                printf("  2^%-4d  %-7d  %-11llu  %-14s   %s\n", k, k, (unsigned long long)pass, "0", "-");
+            } else {
+                double delta = -std::log2(rate);
+                printf("  2^%-4d  %-7d  %-11llu  %-14.6g   %.3f\n", k, k, (unsigned long long)pass, rate, delta);
+            }
+        }
+        cum += buckets[k];
+        if( pass==static_cast<uint64_t>(count) ) break;
+    }
+
+    printf("\nRaw histogram (bucket k: max|d[i]| in [2^k, 2^{k+1})):\n");
+    for( int k=0; k<num_buckets; k++ ) {
+        if( buckets[k]>0 ) {
+            printf("  k=%2d  [%8llu, %8llu)  count=%llu\n", k, (unsigned long long)(1ULL<<k),
+                      (unsigned long long)(1ULL<<(k+1)), (unsigned long long)buckets[k]);
+        }
+    }
+}

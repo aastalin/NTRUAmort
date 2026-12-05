@@ -1,0 +1,477 @@
+#include <iostream>
+#include "NTRU.h"
+
+const int iter = 1;
+const char* BOLD_CYAN  = "\033[1;36m";
+const char* BOLD_WHITE = "\033[1;37m";
+const char* BR_YELLOW  = "\033[93m";
+const char* GREEN      = "\033[32m";
+const char* RED        = "\033[91m";
+const char* YELLOW     = "\033[33m";
+const char* RESET      = "\033[0m";
+const char* LINE       = "--------------------------------------------------";
+
+
+//---------------------------
+//   Bootstrapping (native)
+//---------------------------
+
+void benchmark_native_bootstrapping()
+{
+    printf("\n\n%s%s%s\n", BOLD_CYAN, "Start Native Bootstrapping", RESET);
+
+    NativeScheme scheme;
+    uint64_t delta_q   = (q+2) / 4;
+    uint64_t delta_Q   = (Q+2) / 4;
+    uint64_t delta_evk = (5*q+4) / 8;
+
+    Timer timer("Total");
+
+    printf("\n%s%s%s\n", BR_YELLOW, "Key Generation ...", RESET);
+
+    auto t0 = timer.GetElapsedMicroseconds();
+    scheme.gen_sk_key();
+    scheme.gen_evk_key(delta_evk);
+    scheme.gen_gadget_matrix(native_bq, native_bQ, 0, 0);
+    scheme.gen_bs_key(delta_Q);
+    scheme.gen_ks_key();
+    auto t1 = timer.GetElapsedMicroseconds();
+
+    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
+    scheme.get_sk().print("  > f ");
+    scheme.get_sk_inv().print("  > f'");
+    printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
+    scheme.get_acc_sk().print("  > f_bs ");
+    scheme.get_acc_inv().print("  > f'_bs");
+
+    printf("\n%s%s%s\n", BR_YELLOW, "Sampling ...", RESET);
+
+    Poly pt_a = generate_random_binary(n, q);
+    Poly pt_b = generate_random_binary(n, q);
+
+    Poly gt(n, q);
+    for( size_t i=0; i<n; i++ ) gt[i] = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
+
+    auto t2 = timer.GetElapsedMicroseconds();
+    auto ct_a  = scheme.encrypt(pt_a, delta_q);
+    auto ct_b  = scheme.encrypt(pt_b, delta_q);
+
+    auto t3 = timer.GetElapsedMicroseconds();
+    auto out = scheme.nand(ct_a, ct_b);
+    auto t4 = timer.GetElapsedMicroseconds();
+
+    printf("\n%s%s%d%s%s\n", BR_YELLOW, "Bootstrapping (iteration: ", iter, ") ...", RESET);
+
+    Poly bs(n, q);
+
+#ifdef ENABLE_PROFILE
+    scheme.reset_ep_count();
+#endif
+
+    auto t5 = timer.GetElapsedMicroseconds();
+    for( size_t i=0; i<iter; i++ ) {
+        bs = scheme.bootstrapping(out);
+    }
+    auto t6 = timer.GetElapsedMicroseconds();
+
+    auto f   = scheme.get_sk();
+    auto res = poly_mul(bs, f, n, q);
+    for( size_t i=0; i<res.size(); i++ ) {
+        res[i] = ((4*res[i] + q/2) / q ) % 2;
+    }
+
+    bool is_passed = equal(gt, res);
+    double t_keygen  = (double)(t1-t0);
+    double t_encrypt = (double)(t3-t2)/2.0;
+    double t_he_nand = (double)(t4-t3);
+    double t_bs      = (double)(t6-t5);
+
+    printf("\n%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    printf("%s%-20s | %-12s | %-12s%s\n", BOLD_WHITE, "Operation", "Time (us)", "Time (ms)", RESET);
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "KeyGen", RESET, t_keygen, t_keygen/1000.0);
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Encrypt", RESET, t_encrypt, t_encrypt/1000.0);
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Hom. NAND", RESET, t_he_nand, t_he_nand/1000.0);
+
+    printf("%s%s (n=%d):%s\n", BOLD_WHITE, "Bootstrap", iter, RESET);
+    printf("  %-18s | %12.2f | %12.4f\n", "Latency", t_bs/iter, (t_bs/iter)/1000.0);
+    printf("  %-18s | %12.2f | %12.4f\n", "Amortized", t_bs/(n*iter), (t_bs/(n*iter))/1000.0);
+
+#ifdef ENABLE_PROFILE
+    uint64_t ep_total = scheme.get_ep_count()       / iter;
+    uint64_t ep_sign  = scheme.get_ep_count_sign()  / iter;
+    uint64_t ep_mpmul = scheme.get_ep_count_mpmul() / iter;
+    uint64_t ep_aut   = scheme.get_ep_count_aut()   / iter;
+    uint64_t ep_ks    = scheme.get_ep_count_ks()    / iter;
+    printf("%s%s:%s\n", BOLD_WHITE, "External Products (\u5916\u7a4d)", RESET);
+    printf("  %-18s | %12lu\n", "Total / bootstrap", ep_total);
+    if( ep_sign )  printf("  %-18s | %12lu\n", "  - sign_rotate (l_Q)", ep_sign);
+    if( ep_mpmul ) printf("  %-18s | %12lu\n", "  - mpmul (l_Q)", ep_mpmul);
+    if( ep_aut )   printf("  %-18s | %12lu\n", "  - autKeySwitch (l_aut)", ep_aut);
+    if( ep_ks )    printf("  %-18s | %12lu\n", "  - keySwitch (l_q)", ep_ks);
+    printf("  %-18s | %12.4f\n", "Amortized / slot", (double)ep_total/(double)n);
+#endif
+
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    printf("%s%-20s%s : %s%s%s\n", BOLD_WHITE, "Verification", RESET, is_passed ? GREEN : RED, is_passed ? "✔ PASS" : "✘ FAIL", RESET);
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+}
+
+
+//---------------------------
+//   Bootstrapping (amorted)
+//---------------------------
+
+void benchmark_amortized_bootstrapping()
+{
+    printf("\n\n%s%s%s\n", BOLD_CYAN, "Start Amortized Bootstrapping", RESET);
+
+    AmortizedScheme scheme;
+    uint64_t delta_q   = (q+2) / 4;
+    uint64_t delta_Q   = (Q+2) / 4;
+    uint64_t delta_evk = (5*q+4) / 8;
+
+    Timer timer("Total");
+
+    printf("\n%s%s%s\n", BR_YELLOW, "Key Generation ...", RESET);
+
+    auto t0 = timer.GetElapsedMicroseconds();
+    scheme.gen_sk_key();
+    scheme.gen_evk_key(delta_evk);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_bs_key(delta_Q);
+    scheme.gen_ks_key();
+    scheme.gen_automorphism_ks_key();
+    auto t1 = timer.GetElapsedMicroseconds();
+
+    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
+    scheme.get_sk().print("  > f ");
+    scheme.get_sk_inv().print("  > f'");
+    printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
+    scheme.get_acc_sk().print("  > f_bs ");
+    scheme.get_acc_inv().print("  > f'_bs");
+
+    printf("\n%s%s%s\n", BR_YELLOW, "Sampling ...", RESET);
+
+    Poly pt_a = generate_random_binary(n, q);
+    Poly pt_b = generate_random_binary(n, q);
+
+    Poly gt(n, q);
+    for( size_t i=0; i<n; i++ ) gt[i] = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
+
+    auto t2 = timer.GetElapsedMicroseconds();
+    auto ct_a  = scheme.encrypt(pt_a, delta_q);
+    auto ct_b  = scheme.encrypt(pt_b, delta_q);
+
+    auto t3 = timer.GetElapsedMicroseconds();
+    auto out = scheme.nand(ct_a, ct_b);
+    auto t4 = timer.GetElapsedMicroseconds();
+
+    printf("\n%s%s%d%s%s\n", BR_YELLOW, "Bootstrapping (iteration: ", iter, ") ...", RESET);
+
+    Poly bs(n,q);
+
+#ifdef ENABLE_PROFILE
+    scheme.reset_ep_count();
+#endif
+
+    auto t5 = timer.GetElapsedMicroseconds();
+    for( size_t i=0; i<iter; i++ ) {
+        bs = scheme.bootstrapping(out);
+    }
+    auto t6 = timer.GetElapsedMicroseconds();
+
+    auto f   = scheme.get_sk();
+    auto res = poly_mul(bs, f, n, q);
+    for( size_t i=0; i<res.size(); i++ ) {
+        res[i] = ((4*res[i] + q/2) / q ) % 2;
+    }
+
+    bool is_passed = equal(gt, res);
+    double t_keygen  = (double)(t1-t0);
+    double t_encrypt = (double)(t3-t2)/2.0;
+    double t_he_nand = (double)(t4-t3);
+    double t_bs      = (double)(t6-t5);
+
+    printf("\n%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    printf("%s%-20s | %-12s | %-12s%s\n", BOLD_WHITE, "Operation", "Time (us)", "Time (ms)", RESET);
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "KeyGen", RESET, t_keygen, t_keygen/1000.0);
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Encrypt", RESET, t_encrypt, t_encrypt/1000.0);
+    printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Hom. NAND", RESET, t_he_nand, t_he_nand/1000.0);
+
+    printf("%s%s (n=%d):%s\n", BOLD_WHITE, "Bootstrap", iter, RESET);
+    printf("  %-18s | %12.2f | %12.4f\n", "Latency", t_bs/iter, (t_bs/iter)/1000.0);
+    printf("  %-18s | %12.2f | %12.4f\n", "Amortized", t_bs/(n*iter), (t_bs/(n*iter))/1000.0);
+
+#ifdef ENABLE_PROFILE
+    uint64_t ep_total = scheme.get_ep_count()       / iter;
+    uint64_t ep_sign  = scheme.get_ep_count_sign()  / iter;
+    uint64_t ep_mpmul = scheme.get_ep_count_mpmul() / iter;
+    uint64_t ep_aut   = scheme.get_ep_count_aut()   / iter;
+    uint64_t ep_ks    = scheme.get_ep_count_ks()    / iter;
+    printf("%s%s:%s\n", BOLD_WHITE, "External Products", RESET);
+    printf("  %-18s | %12lu\n", "Total / bootstrap", ep_total);
+    if( ep_sign )  printf("  %-18s | %12lu\n", "  - sign (l_Q)", ep_sign);
+    if( ep_mpmul ) printf("  %-18s | %12lu\n", "  - mpmul (l_Q)", ep_mpmul);
+    if( ep_aut )   printf("  %-18s | %12lu\n", "  - autKS (l_aut)", ep_aut);
+    if( ep_ks )    printf("  %-18s | %12lu\n", "  - extKS (l_q)", ep_ks);
+    printf("  %-18s | %12.4f\n", "Amortized / slot", (double)ep_total/(double)n);
+#endif
+
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    printf("%s%-20s%s : %s%s%s\n", BOLD_WHITE, "Verification", RESET, is_passed ? GREEN : RED, is_passed ? "✔ PASS" : "✘ FAIL", RESET);
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+}
+
+
+//---------------------------
+//   Key Distribution
+//---------------------------
+
+void amortized_key_distribution()
+{
+    printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Reject Sampling", RESET);
+
+    AmortizedScheme scheme;
+    scheme.degree_upper_bound_test(100000);
+
+    printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+}
+
+
+//---------------------------
+//   Failure Prob
+//---------------------------
+
+NoiseStats stats_fresh;
+NoiseStats stats_bootstrap;
+
+template <typename Scheme>
+std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m, uint64_t q, uint64_t delta)
+{
+    auto r = scheme.phase(c);
+    const size_t n = r.size();
+    std::vector<int64_t> errs(n);
+    int64_t half_q = static_cast<int64_t>(q / 2);
+
+    for( size_t i=0; i<n; i++ ) {
+        int64_t r_i  = static_cast<int64_t>(r[i]);
+        int64_t m_i  = static_cast<int64_t>(m[i]);
+        int64_t e_i  = r_i-static_cast<int64_t>(delta)*m_i;
+        e_i %= static_cast<int64_t>(q);
+        if( e_i> half_q ) e_i -= static_cast<int64_t>(q);
+        if( e_i<-half_q ) e_i += static_cast<int64_t>(q);
+        errs[i] = e_i;
+    }
+    return errs;
+}
+
+template <typename Scheme>
+void failure_test(Scheme& scheme, size_t TRIALS, double threshold)
+{
+    uint64_t delta_q   = (q+2) / 4;
+    uint64_t delta_Q   = (Q+2) / 4;
+    uint64_t delta_evk = (5*q+4) / 8;
+
+    Poly gt(n,q);
+    for( size_t i=0; i<TRIALS; i++ ) {
+        Poly pt_a = generate_random_binary(n, q);
+        Poly pt_b = generate_random_binary(n, q);
+
+        auto ct_a  = scheme.encrypt(pt_a, delta_q);
+        auto ct_b  = scheme.encrypt(pt_b, delta_q);
+
+        auto err_fresh = compute_signed_noise(scheme, ct_a, pt_a, q, delta_q);
+        stats_fresh.record_vector(err_fresh);
+        for( auto e:err_fresh ) stats_fresh.track_failure(e, threshold);
+
+        auto out = scheme.nand(ct_a, ct_b);
+        auto bs  = scheme.bootstrapping(out);
+        for( size_t j=0; j<n; j++ ) gt[j] = (pt_a[j]+pt_b[j])<2 ? 1 : 0;
+
+        auto err_bs = compute_signed_noise(scheme, bs, gt, q, delta_q);
+        stats_bootstrap.record_vector(err_bs);
+        for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
+
+        if( (i+1)%100 == 0 ) {
+            printf("  trial %lu/%lu\n", i+1, TRIALS);
+        }
+    }
+    printf("\n=== Empirical noise (%lu trials) ===\n", TRIALS);
+    stats_fresh.print    ("fresh    ", threshold);
+    stats_bootstrap.print("bootstrap", threshold);
+
+    printf("\n--- Empirical failure rates ---\n");
+    printf("fresh    : %zu/%zu = %.3e\n",
+        stats_fresh.failures(),
+        stats_fresh.total_fail_checks(),
+        stats_fresh.pr_fail_empirical());
+
+    printf("bootstrap: %zu/%zu = %.3e\n",
+        stats_bootstrap.failures(),
+        stats_bootstrap.total_fail_checks(),
+        stats_bootstrap.pr_fail_empirical());
+}
+
+void failure_amortized_test(size_t TRIALS, double threshold) {
+    printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Failure Probability (Amortized)", RESET);
+
+    AmortizedScheme scheme;
+    uint64_t delta_q   = (q+2) / 4;
+    uint64_t delta_Q   = (Q+2) / 4;
+    uint64_t delta_evk = (5*q+4) / 8;
+    
+    scheme.gen_sk_key();
+    scheme.gen_evk_key(delta_evk);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_bs_key(delta_Q);
+    scheme.gen_ks_key();
+    scheme.gen_automorphism_ks_key();
+
+    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
+    printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
+    failure_test(scheme, TRIALS, threshold);
+}
+
+void failure_native_test(size_t TRIALS, double threshold) {
+    printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Failure Probability (Native)", RESET);
+
+    NativeScheme scheme;
+    uint64_t delta_q   = (q+2) / 4;
+    uint64_t delta_Q   = (Q+2) / 4;
+    uint64_t delta_evk = (5*q+4) / 8;
+    
+    scheme.gen_sk_key();
+    scheme.gen_evk_key(delta_evk);
+    scheme.gen_gadget_matrix(native_bq, native_bQ, 0, 0);
+    scheme.gen_bs_key(delta_Q);
+    scheme.gen_ks_key();
+
+    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
+    printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
+    failure_test(scheme, TRIALS, threshold);
+}
+
+
+#ifdef ENABLE_MEMORY_CHECK
+//---------------------------
+//   Memory Footprint
+//---------------------------
+
+size_t poly_bytes(const Poly& p) {
+    size_t total = sizeof(Poly);
+    total += p.size()*sizeof(uint64_t);
+    return total;
+}
+
+size_t poly_vec_bytes(const std::vector<Poly>& v) {
+    size_t total = sizeof(v);
+    total += v.capacity()*sizeof(Poly);
+    for( const auto& p : v ) {
+        total += p.size()*sizeof(uint64_t);
+    }
+    return total;
+}
+
+size_t poly_2d_vec_bytes(const std::vector<std::vector<Poly>>& vv) {
+    size_t total = sizeof(vv);
+    total += vv.capacity()*sizeof(std::vector<Poly>);
+    for( const auto& v : vv ) {
+        total += poly_vec_bytes(v)-sizeof(v);
+    }
+    return total;
+}
+
+size_t poly_3d_vec_bytes(const std::vector<std::vector<std::vector<Poly>>>& vvv) {
+    size_t total = sizeof(vvv);
+    total += vvv.capacity()*sizeof(std::vector<std::vector<Poly>>);
+    for (const auto& vv : vvv) {
+        total += poly_2d_vec_bytes(vv)-sizeof(vv);
+    }
+    return total;
+}
+
+void measure_amortized(AmortizedScheme& scheme) {
+    printf("\n=== Amortized Scheme: in-memory sizes ===\n");
+
+    Poly pt(n, q);
+    auto ct = scheme.encrypt(pt, (q + 2) / 4);
+    size_t ct_bytes = poly_bytes(ct);
+    printf("  Single Ctxt    : %10zu bytes = %8.2f KB\n",
+           ct_bytes, ct_bytes / 1024.0);
+
+    // bsk_pos: vector<vector<vector<Poly>>>
+    size_t bsk_pos_bytes = poly_3d_vec_bytes(scheme.get_bsk_pos());
+    printf("  bsk_pos        : %10zu bytes = %8.2f MB\n",
+           bsk_pos_bytes, bsk_pos_bytes / 1024.0 / 1024.0);
+
+    // bsk_sgn: vector<vector<Poly>>
+    size_t bsk_sgn_bytes = poly_2d_vec_bytes(scheme.get_bsk_sgn());
+    printf("  bsk_sgn        : %10zu bytes = %8.2f MB\n",
+           bsk_sgn_bytes, bsk_sgn_bytes / 1024.0 / 1024.0);
+
+    // ksk_aut: vector<Poly>
+    size_t ksk_aut_bytes = poly_vec_bytes(scheme.get_ksk_aut());
+    printf("  ksk_aut        : %10zu bytes = %8.2f MB\n",
+           ksk_aut_bytes, ksk_aut_bytes / 1024.0 / 1024.0);
+
+    // ksk: vector<vector<Poly>>
+    size_t ksk_bytes = poly_2d_vec_bytes(scheme.get_ksk());
+    printf("  KSK            : %10zu bytes = %8.2f MB\n",
+           ksk_bytes, ksk_bytes / 1024.0 / 1024.0);
+
+    size_t bsk_total = bsk_pos_bytes + bsk_sgn_bytes;
+    size_t total = bsk_total + ksk_aut_bytes + ksk_bytes;
+    printf("  BSK total      : %10zu bytes = %8.2f MB\n",
+           bsk_total, bsk_total / 1024.0 / 1024.0);
+    printf("  All keys       : %10zu bytes = %8.2f MB\n",
+           total, total / 1024.0 / 1024.0);
+}
+
+void run_size_amortized_measurement() {
+    printf("\n%s%s%s\n", BOLD_CYAN, "Experiment: Memory Footprint", RESET);
+    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
+    printf("  Accumulator: N=%lu, Q=%lu\n", N, Q);
+
+    {
+        AmortizedScheme scheme;
+        scheme.gen_sk_key();
+        scheme.gen_evk_key((5*q+4) / 8);
+        scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+        scheme.gen_bs_key((Q+2) / 4);
+        scheme.gen_ks_key();
+        scheme.gen_automorphism_ks_key();
+        measure_amortized(scheme);
+    }
+}
+#endif
+
+
+int main() {
+#if defined(REJECT_SAMPLING)
+    amortized_key_distribution();
+#elif defined(FAILURE_PROBABILITY)
+
+  #if defined(CONFIG_AMORTIZED_1024) || defined(CONFIG_AMORTIZED_2048) || defined(CONFIG_AMORTIZED_4096) || defined(CONFIG_AMORTIZED_8192) 
+    failure_amortized_test(3, static_cast<double>(q)/16.0);
+  #else
+    failure_native_test(3, static_cast<double>(q)/16.0);
+  #endif
+
+#elif defined(CONFIG_AMORTIZED_1024) || defined(CONFIG_AMORTIZED_2048) || defined(CONFIG_AMORTIZED_4096) || defined(CONFIG_AMORTIZED_8192) 
+    benchmark_amortized_bootstrapping();
+
+  #ifdef ENABLE_MEMORY_CHECK
+    run_size_amortized_measurement();
+  #endif
+
+#elif defined(CONFIG_NATIVE_1024) || defined(CONFIG_NATIVE_2048) || defined(CONFIG_NATIVE_4096) || defined(CONFIG_NATIVE_8192)
+    benchmark_native_bootstrapping();
+#else
+    benchmark_amortized_bootstrapping();
+#endif
+    return 0;
+}

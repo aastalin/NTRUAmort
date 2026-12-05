@@ -1,0 +1,279 @@
+#ifndef UTIL_H_
+#define UTIL_H_
+
+#include <cmath>
+#include <random>
+#include <chrono>
+#include <optional>
+#include <hexl/hexl.hpp>
+#include "Data.h"
+
+
+//---------------------------
+//   Timer
+//---------------------------
+
+class Timer {
+public:
+    Timer(const char* _name) : name(_name), stopped(false) {
+        auto time = std::chrono::high_resolution_clock::now();
+        start = std::chrono::time_point_cast<std::chrono::microseconds>(time).time_since_epoch().count();
+    }
+
+    ~Timer() { if(!stopped) Stop(); }
+
+    void Stop() {
+        auto time = std::chrono::high_resolution_clock::now();
+        long long end = std::chrono::time_point_cast<std::chrono::microseconds>(time).time_since_epoch().count();
+
+        auto duration = end - start;
+        double ms = duration * 0.001;
+
+        printf("\033[33m[%s]\033[0m %lldus (%.3fms)\n", name, duration, ms);
+        stopped = true;
+    }
+
+    long long GetElapsedMicroseconds() const {
+        if( stopped ) return 0;
+        auto time = std::chrono::high_resolution_clock::now();
+        long long end = std::chrono::time_point_cast<std::chrono::microseconds>(time).time_since_epoch().count();
+
+        return end - start;
+    }
+
+private:
+    const char* name;
+    long long start;
+    bool stopped;
+};
+
+
+//---------------------------
+//   Noise
+//---------------------------
+
+class NoiseStats {
+private:
+    double sum = 0.0;
+    double sum2 = 0.0;
+    double _max_abs = 0.0;
+    size_t _count = 0;
+    size_t fail_count = 0;
+    size_t fail_total = 0;
+
+public:
+    void record(int64_t signed_err) {
+        double e = static_cast<double>(signed_err);
+        sum  += e;
+        sum2 += e * e;
+        _max_abs = std::max(_max_abs, std::abs(e));
+        _count++;
+    }
+
+    void record_vector(const std::vector<int64_t>& errs) {
+        for( auto e:errs ) record(e);
+    }
+
+    double mean() const { return _count ? sum/_count : 0.0; }
+    double variance() const {
+        if( _count<2 ) return 0.0;
+        double m = mean();
+        return sum2/_count - m*m;
+    }
+    double sigma()  const { return std::sqrt(variance()); }
+    double max_abs() const { return _max_abs; }
+    size_t count()   const { return _count; }
+
+    size_t failures() const { return fail_count; }
+    size_t total_fail_checks() const { return fail_total; }
+
+    double pr_fail_gaussian(double threshold) const {
+        double s = sigma();
+        if( s<=0 ) return 0.0;
+        return std::erfc(threshold/(s*std::sqrt(2.0)));
+    }
+
+    void track_failure(int64_t signed_err, double threshold) {
+        if( std::abs(static_cast<double>(signed_err))>=threshold ) fail_count++;
+        fail_total++;
+    }
+    double pr_fail_empirical() const {
+        return fail_total ? static_cast<double>(fail_count)/fail_total : 0.0;
+    }
+
+    void print(const char* label, double threshold) const {
+        double p_fail = pr_fail_gaussian(threshold);
+        double p_fail_log2 = (p_fail>0.0) ? std::log2(p_fail) : -INFINITY;
+        std::printf("[%s] count=%zu  sigma=%.2f  max|err|=%.0f  threshold=%.0f  Pr_fail=%.3e (2^%.1f)\n",
+                    label, _count, sigma(), max_abs(), threshold, p_fail, p_fail_log2);
+    }
+};
+
+
+//---------------------------
+//   Verify
+//---------------------------
+
+inline bool equal(const Poly& a, const Poly& b) {
+    if( a.size()!=b.size() ) return false;
+    for( size_t i=0; i<a.size(); i++ ) {
+        if( a[i]!=b[i]) return false;
+    }
+    return true;
+}
+
+
+//---------------------------
+//   Random
+//---------------------------
+
+inline Poly generate_random_binary(size_t size, uint64_t mod) {
+    Poly poly(size, mod);
+
+    static std::mt19937_64 gen(std::random_device{}());
+    std::uniform_int_distribution<int> dist(0, 1);
+
+    for( size_t i=0; i<size; i++ ) poly[i] = dist(gen);
+    return poly;
+}
+
+inline void generate_random_ternary(Poly& poly) {
+    const size_t size = poly.size();
+    const uint64_t mod = poly.mod();
+
+    uint64_t* ptr = poly.data();
+    static std::mt19937_64 gen(std::random_device{}());
+
+    // mapping table： index 0->0, 1->1, 2->-1, 3->0
+    const uint64_t map[4] = {0, 1, mod-1, 0};
+
+    size_t i = 0;
+    while( i<size ) {
+        uint64_t r = gen();
+        for( int j=0; j<32 && i<size; j++ ) {
+            uint64_t val = r & 0x3;
+            ptr[i++] = map[val];
+            r >>= 2;
+        }
+    }
+}
+
+inline void generate_sparse_ternary(Poly& poly, uint64_t h) {
+    const size_t size = poly.size();
+    const uint64_t mod = poly.mod();
+    const uint64_t neg_val = mod-1;
+
+    uint64_t* p = poly.data();
+    for( size_t i=0; i<size; i++ ) p[i] = 0;
+
+    static std::mt19937_64 gen(std::random_device{}());
+    std::uniform_int_distribution<int> dist(0, 1);
+
+    for( size_t i=0; i<h; i++ ) {
+        poly[i] = (gen()&1) ? 1 : neg_val;
+    }
+
+    for( size_t i=0; i<h; i++ ) {
+        std::uniform_int_distribution<size_t> dist(i, size-1);
+        size_t target = dist(gen);
+
+        if( i!=target ) {
+            std::swap(poly[i], poly[target]);
+        }
+    }
+}
+
+
+//---------------------------
+//   Algebra
+//---------------------------
+
+inline uint64_t scalar_inverse_mod(uint64_t a, uint64_t mod) {
+    int64_t res = 1;
+    int64_t exp = mod - 2;
+    int64_t base = a % mod;
+
+    while( exp>0 ) {
+        if( exp%2==1 ) res = (__uint128_t)res * base % mod;
+        base = (__uint128_t)base * base % mod;
+        exp /= 2;
+    }
+    return res;
+}
+
+inline uint64_t mul_mod_u64(uint64_t a, uint64_t b, uint64_t mod) {
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(a)*b) % mod);
+}
+
+inline bool find_inverse(uint64_t* out, Poly& key, intel::hexl::NTT& ntt_engine, std::vector<uint64_t>& prefix, size_t degree, uint64_t mod) {
+    uint64_t* key_ptr = key.get_ntt_data(&ntt_engine);
+
+    prefix.resize(degree);
+
+    uint64_t acc = 1;
+    for( size_t i=0; i<degree; i++ ) {
+        if( key_ptr[i]==0 ) return false;
+        prefix[i] = acc;
+        acc = mul_mod_u64(acc, key_ptr[i], mod);
+    }
+    acc = scalar_inverse_mod(acc, mod);
+    for( size_t i=degree; i-->0; ) {
+        out[i] = mul_mod_u64(acc, prefix[i], mod);
+        acc = mul_mod_u64(acc, key_ptr[i], mod);
+    }
+    return true;
+}
+
+
+//---------------------------
+//   Polynomial
+//---------------------------
+
+inline void poly_mul(Poly& res, Poly& a, Poly& b, intel::hexl::NTT& ntt_engine, size_t degree, uint64_t mod) {
+    uint64_t* a_ptr = a.get_ntt_data(&ntt_engine);
+    uint64_t* b_ptr = b.get_ntt_data(&ntt_engine);
+    uint64_t* res_ptr = res.get_ntt_data();
+
+    intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, degree, mod, 1);
+    res.inverse_ntt_to_coeff(&ntt_engine);
+}
+
+inline Poly poly_mul(Poly& a, Poly& b, intel::hexl::NTT& ntt_engine, size_t degree, uint64_t mod) {
+    Poly res(degree, mod);
+    poly_mul(res, a, b, ntt_engine, degree, mod);
+    return res;
+}
+
+inline Poly poly_mul(Poly& a, Poly& b, size_t degree, uint64_t mod) {
+
+    Poly res(degree, mod);
+    if( mod%(2*degree)==1 && (degree&(degree-1))==0 ) {
+        intel::hexl::NTT ntt_engine(degree, mod);
+
+        uint64_t* a_ptr = a.get_ntt_data(&ntt_engine);
+        uint64_t* b_ptr = b.get_ntt_data(&ntt_engine);
+        uint64_t* res_ptr = res.get_ntt_data();
+
+        intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, degree, mod, 1);
+        res.inverse_ntt_to_coeff(&ntt_engine);
+
+    } else {
+        printf("  NTT not supported (N=%lu q=%lu) fallback to standard polynomial multiplication\n", degree, mod);
+        Poly temp(2*degree, mod);
+        for( size_t i=0; i<degree; i++ ) {
+            for( size_t j=0; j<degree; j++ ) {
+                auto prod = (a[i] * b[j]) % mod;
+                temp[i+j] = (temp[i+j] + prod) % mod;
+            }
+        }
+
+        for( size_t i=0; i<degree; i++ ) {
+            int64_t val = (int64_t)temp[i] - (int64_t)temp[i+degree];
+            res[i] = (val<0) ? (val+mod) % mod : val % mod;
+        }
+    }
+    return res;
+}
+
+
+#endif

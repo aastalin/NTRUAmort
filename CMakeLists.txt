@@ -1,0 +1,78 @@
+cmake_minimum_required(VERSION 3.10)
+project(AmortNTRU)
+
+set(CMAKE_BUILD_TYPE Release)
+set(CMAKE_CXX_STANDARD 20)
+
+set(HEXL_DIR "/usr/local/")
+include_directories("${HEXL_DIR}/include")
+link_directories("${HEXL_DIR}/lib")
+
+
+
+set(CONFIGS_AMORTIZED
+    "CONFIG_AMORTIZED_1024" "CONFIG_AMORTIZED_2048" "CONFIG_AMORTIZED_4096" "CONFIG_AMORTIZED_8192"
+)
+set(CONFIGS_NATIVE
+    "CONFIG_NATIVE_1024"    "CONFIG_NATIVE_2048"    "CONFIG_NATIVE_4096"    "CONFIG_NATIVE_8192"
+)
+set(ALLOWED_FUNCTIONS
+    "BOOTSTRAP" "REJECT_SAMPLING" "FAILURE_PROBABILITY"
+)
+
+if(NOT SELECTED_FUNC IN_LIST ALLOWED_FUNCTIONS)
+    message(STATUS "Invalid function selected: '${SELECTED_FUNC}'. Defaulting to bootstrap CONFIG_AMORTIZED_1024.")
+endif()
+
+set(IS_VALID_CONFIG FALSE)
+if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
+    if(PARAM IN_LIST CONFIGS_AMORTIZED)
+        set(IS_VALID_CONFIG TRUE)
+    endif()
+else()
+    if(PARAM IN_LIST CONFIGS_AMORTIZED OR PARAM IN_LIST CONFIGS_NATIVE)
+        set(IS_VALID_CONFIG TRUE)
+    endif()
+endif()
+
+if(IS_VALID_CONFIG)
+    add_definitions(-D${PARAM})
+else()
+    message(STATUS "Invalid or unsupported parameter ('${PARAM}') for function '${SELECTED_FUNC}'. Defaulting to bootstrap CONFIG_AMORTIZED_1024.")
+    add_definitions(-DCONFIG_AMORTIZED_1024)
+endif()
+
+if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
+    add_definitions(-DREJECT_SAMPLING)
+elseif(SELECTED_FUNC STREQUAL "FAILURE_PROBABILITY")
+    add_definitions(-DFAILURE_PROBABILITY)
+endif()
+
+
+option(ENABLE_PROFILE "Enable profiling logs" OFF)
+option(ENABLE_MEMORY_CHECK "Enable memory footprint" OFF)
+
+if(ENABLE_PROFILE)
+    add_definitions(-DENABLE_PROFILE)
+endif()
+
+if(ENABLE_MEMORY_CHECK)
+    add_definitions(-DENABLE_MEMORY_CHECK)
+endif()
+
+
+include_directories(include)
+add_library(ntru_lib src/NTRU.cpp)
+
+target_compile_options(ntru_lib PRIVATE
+    -O3
+    -march=native
+    -flto
+    -fomit-frame-pointer
+)
+set_target_properties(ntru_lib PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
+
+add_executable(ntru_bench main.cpp)
+
+target_link_libraries(ntru_bench PRIVATE ntru_lib hexl)
+set_target_properties(ntru_bench PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
