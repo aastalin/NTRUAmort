@@ -1,5 +1,6 @@
 #include <iostream>
 #include "NTRU.h"
+#include "NoiseModel.h"
 #ifdef ENABLE_PROFILE
 #include "ProfileReport.h"
 #endif
@@ -282,7 +283,7 @@ std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m
 }
 
 template <typename Scheme>
-void failure_test(Scheme& scheme, size_t TRIALS, double threshold)
+void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::Budget* model=nullptr)
 {
     uint64_t delta_q   = (q+2) / 4;
     uint64_t delta_Q   = (Q+2) / 4;
@@ -315,6 +316,11 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold)
     printf("\n=== Empirical noise (%lu trials) ===\n", TRIALS);
     stats_fresh.print    ("fresh    ", threshold);
     stats_bootstrap.print("bootstrap", threshold);
+    if( model ) {
+        const double s = stats_bootstrap.sigma();
+        printf("[bootstrap] measured sigma / model sigma: paper %.3f, corrected %.3f\n",
+               s/std::sqrt(model->E_paper), s/std::sqrt(model->E_corrected));
+    }
 
     printf("\n--- Empirical failure rates ---\n");
     printf("fresh    : %zu/%zu = %.3e\n",
@@ -345,7 +351,11 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
 
     printf("  Base scheme: n=%lu, q=%lu\n", n, q);
     printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
-    failure_test(scheme, TRIALS, threshold);
+
+    // bsk / ksk_aut noise: ternary, variance 0.5
+    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q, 0.5);
+    noise::print(model, q);
+    failure_test(scheme, TRIALS, threshold, &model);
 }
 
 void failure_native_test(size_t TRIALS, double threshold) {
