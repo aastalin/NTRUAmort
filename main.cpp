@@ -8,7 +8,10 @@
 #include "Tests.h"
 #endif
 
-const int iter = 1;
+#ifndef BENCH_ITERS
+#define BENCH_ITERS 1
+#endif
+const int iter = BENCH_ITERS;   // timed bootstraps per BOOTSTRAP run (cmake -DBENCH_ITERS=)
 
 #ifndef FAIL_TRIALS
 #define FAIL_TRIALS 100
@@ -80,9 +83,12 @@ void benchmark_native_bootstrapping()
     prof::reset();
 #endif
 
+    std::vector<double> t_iter;
     auto t5 = timer.GetElapsedMicroseconds();
     for( size_t i=0; i<iter; i++ ) {
+        auto s = timer.GetElapsedMicroseconds();
         bs = scheme.bootstrapping(out);
+        t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
 
@@ -109,6 +115,14 @@ void benchmark_native_bootstrapping()
     printf("%s%s (n=%d):%s\n", BOLD_WHITE, "Bootstrap", iter, RESET);
     printf("  %-18s | %12.2f | %12.4f\n", "Latency", t_bs/iter, (t_bs/iter)/1000.0);
     printf("  %-18s | %12.2f | %12.4f\n", "Amortized", t_bs/(n*iter), (t_bs/(n*iter))/1000.0);
+    if( iter>1 ) {
+        double m1 = 0, m2 = 0, lo = t_iter[0], hi = t_iter[0];
+        for( double t : t_iter ) { m1 += t; m2 += t*t; lo = std::min(lo, t); hi = std::max(hi, t); }
+        m1 /= iter;
+        const double sd = std::sqrt(std::max(0.0, m2/iter - m1*m1));
+        printf("  %-18s | %12.2f | %12.4f   (std %.4f ms, min %.4f, max %.4f over %d runs)\n", "Amortized (stats)",
+               m1/n, m1/n/1000.0, sd/n/1000.0, lo/n/1000.0, hi/n/1000.0, iter);
+    }
 
 #ifdef ENABLE_PROFILE
     uint64_t ep_total = scheme.get_ep_count()       / iter;
@@ -280,9 +294,12 @@ void benchmark_amortized_bootstrapping()
     prof::reset();
 #endif
 
+    std::vector<double> t_iter;
     auto t5 = timer.GetElapsedMicroseconds();
     for( size_t i=0; i<iter; i++ ) {
+        auto s = timer.GetElapsedMicroseconds();
         bs = scheme.bootstrapping(out);
+        t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
 
@@ -309,6 +326,14 @@ void benchmark_amortized_bootstrapping()
     printf("%s%s (n=%d):%s\n", BOLD_WHITE, "Bootstrap", iter, RESET);
     printf("  %-18s | %12.2f | %12.4f\n", "Latency", t_bs/iter, (t_bs/iter)/1000.0);
     printf("  %-18s | %12.2f | %12.4f\n", "Amortized", t_bs/(n*iter), (t_bs/(n*iter))/1000.0);
+    if( iter>1 ) {
+        double m1 = 0, m2 = 0, lo = t_iter[0], hi = t_iter[0];
+        for( double t : t_iter ) { m1 += t; m2 += t*t; lo = std::min(lo, t); hi = std::max(hi, t); }
+        m1 /= iter;
+        const double sd = std::sqrt(std::max(0.0, m2/iter - m1*m1));
+        printf("  %-18s | %12.2f | %12.4f   (std %.4f ms, min %.4f, max %.4f over %d runs)\n", "Amortized (stats)",
+               m1/n, m1/n/1000.0, sd/n/1000.0, lo/n/1000.0, hi/n/1000.0, iter);
+    }
 
 #ifdef ENABLE_PROFILE
     uint64_t ep_total = scheme.get_ep_count()       / iter;
@@ -379,8 +404,10 @@ std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m
 }
 
 template <typename Scheme>
-void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::Budget* model=nullptr)
+void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::Budget* model=nullptr,
+                  bool summary=true, size_t keys=1)
 {
+    NoiseStats key_stats;   // this key set only
     uint64_t delta_q   = (q+2) / 4;
     uint64_t delta_Q   = (Q+2) / 4;
     uint64_t delta_evk = (5*q+4) / 8;
@@ -403,13 +430,19 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
 
         auto err_bs = compute_signed_noise(scheme, bs, gt, q, delta_q);
         stats_bootstrap.record_vector(err_bs);
+        key_stats.record_vector(err_bs);
         for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
 
         if( (i+1)%100 == 0 ) {
             printf("  trial %lu/%lu\n", i+1, TRIALS);
         }
     }
-    printf("\n=== Empirical noise (%lu trials) ===\n", TRIALS);
+    printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
+           key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
+    if( !summary ) return;
+
+    printf("\n=== Empirical noise (%zu samples, %zu key set%s; pooled) ===\n", stats_bootstrap.count(), keys, keys>1 ? "s" : "");
+    if( keys==1 ) printf("(one key set: the mean and the Gaussian p_fail describe this key; pool several with -DFAIL_KEYS=k)\n");
     stats_fresh.print    ("fresh    ", threshold);
     stats_bootstrap.print("bootstrap", threshold);
     if( model ) {
@@ -438,30 +471,41 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
         stats_bootstrap.pr_fail_empirical());
 }
 
+#ifndef FAIL_KEYS
+#define FAIL_KEYS 1
+#endif
+
+// FAIL_TRIALS trials split over FAIL_KEYS freshly generated key sets; statistics are pooled.
+// The output error has a fixed mean per key set, so pooling several keys estimates the model's
+// E_out (variance over keys and data) better than many trials on one key.
 void failure_amortized_test(size_t TRIALS, double threshold) {
     printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Failure Probability (Amortized)", RESET);
 
-    AmortizedScheme scheme;
-    uint64_t delta_q   = (q+2) / 4;
-    uint64_t delta_Q   = (Q+2) / 4;
-    uint64_t delta_evk = (5*q+4) / 8;
-    
-    scheme.gen_sk_key();
-    scheme.gen_evk_key(delta_evk);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+    const size_t keys = std::max<size_t>(1, std::min<size_t>(FAIL_KEYS, TRIALS));
+    for( size_t k=0; k<keys; k++ ) {
+        AmortizedScheme scheme;
+        uint64_t delta_Q   = (Q+2) / 4;
+        uint64_t delta_evk = (5*q+4) / 8;
+
+        scheme.gen_sk_key();
+        scheme.gen_evk_key(delta_evk);
+        scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
 #ifdef BLIND_ROTATION_P2
-    scheme.gen_bs_key_p2(delta_Q);
+        scheme.gen_bs_key_p2(delta_Q);
 #else
-    scheme.gen_bs_key(delta_Q);
+        scheme.gen_bs_key(delta_Q);
 #endif
-    scheme.gen_ks_key();
-    if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
+        scheme.gen_ks_key();
+        if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
 
-    print_parameter_report(scheme);
+        if( k==0 ) print_parameter_report(scheme);
+        printf("\n  key set %zu / %zu\n", k+1, keys);
 
-    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                               acc_noise.variance());
-    failure_test(scheme, TRIALS, threshold, &model);
+        auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
+                                   acc_noise.variance());
+        const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
+        failure_test(scheme, trials, threshold, &model, k+1==keys, keys);
+    }
 }
 
 void failure_native_test(size_t TRIALS, double threshold) {
@@ -552,13 +596,15 @@ void measure_amortized(AmortizedScheme& scheme) {
            ksk_bytes, ksk_bytes / 1024.0 / 1024.0);
 
     size_t p2_bytes = 0;
-    for( const auto& coeff : scheme.get_p2_layers() ) {
-        for( const auto& layer : coeff ) {
-            for( const auto& key : layer.onehot ) p2_bytes += poly_vec_bytes(key);
-            for( const auto& key : layer.merged ) p2_bytes += poly_vec_bytes(key);
+    if( scheme.has_p2_keys() ) {
+        for( const auto& coeff : scheme.get_p2_layers() ) {
+            for( const auto& layer : coeff ) {
+                for( const auto& key : layer.onehot ) p2_bytes += poly_vec_bytes(key);
+                for( const auto& key : layer.merged ) p2_bytes += poly_vec_bytes(key);
+            }
         }
+        p2_bytes += poly_2d_vec_bytes(scheme.get_p2_last());
     }
-    p2_bytes += poly_2d_vec_bytes(scheme.get_p2_last());
     if( p2_bytes ) {
         printf("  bsk (P2)       : %10zu bytes = %8.2f MB\n", p2_bytes, p2_bytes / 1024.0 / 1024.0);
     }
