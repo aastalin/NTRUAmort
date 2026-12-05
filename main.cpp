@@ -182,8 +182,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  blind rotation: P2, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", scheme.p2_layers2(),
            scheme.p2_has_last() ? " + one 1-bit layer" : "", scheme.p2_encv_per_coeff(),
   #ifdef P2_DERIVE_K0
-           " (K_0 of each 2-bit layer is derived from K_1..K_3: it need not be stored or sent;"
-           " this program derives it at key generation and keeps it in memory)"
+           " (K_0 of each 2-bit layer not stored: <g^-1(c),K_0> = c - P_1 - P_2 - P_3)"
   #else
            ""
   #endif
@@ -199,11 +198,7 @@ void print_parameter_report(AmortizedScheme& scheme)
 #else
     const double encv = static_cast<double>(l_pos+1);
 #endif
-    const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;   // in memory
-#if defined(BLIND_ROTATION_P2) && defined(P2_DERIVE_K0)
-    printf("  BSK without the derived K_0 (what has to be stored / sent): %.2f MiB\n",
-           static_cast<double>(hamming)*(encv - scheme.p2_layers2())*scheme.l_Q*N*8/(1024.0*1024.0));
-#endif
+    const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
     const double aut_b  = static_cast<double>(scheme.get_ksk_aut().size())*N*8;   // 0 if not generated
     const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*8;
     printf("  sizes (8-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",

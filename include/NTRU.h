@@ -202,7 +202,13 @@ public:
     /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys */
     size_t p2_layers2() const { return (l_pos+1)/2; }    // number of 2-bit layers (first one carries the sign)
     bool   p2_has_last() const { return (l_pos+1)%2; }   // odd number of bits: last layer is a 1-bit CMux
-    size_t p2_encv_per_coeff() const { return 6 + 7*(p2_layers2()-1) + (p2_has_last() ? 1 : 0); }
+    size_t p2_encv_per_coeff() const {   // stored EncV per key coefficient
+#ifdef P2_DERIVE_K0
+        return 5 + 6*(p2_layers2()-1) + (p2_has_last() ? 1 : 0);   // K_0 of every 2-bit layer derived
+#else
+        return 6 + 7*(p2_layers2()-1) + (p2_has_last() ? 1 : 0);
+#endif
+    }
     std::vector<Poly> encrypt_onehot(bool bit, uint64_t delta);
     std::vector<Poly> encrypt_merged(bool bit);
     P2Layer make_p2_layer(size_t layer, size_t digit, uint64_t delta);   // keys of one 2-bit layer, folded

@@ -190,6 +190,12 @@ inline void inner_product_accum(uint64_t* acc, const uint64_t* const* a, const u
     }
 }
 
+// P2 (K_0 derived): acc[k] = (assign ? 0 : acc[k]) + v[k], unreduced
+inline void accumulate_row(uint64_t* acc, const uint64_t* v, size_t len, bool assign) {
+    if( assign ) { for( size_t k=0; k<len; k++ ) acc[k] = v[k]; }
+    else         { for( size_t k=0; k<len; k++ ) acc[k] += v[k]; }
+}
+
 inline void reduce_row(uint64_t* out, const uint64_t* acc, size_t len, const LazyReducer& red) {
     for( size_t k=0; k<len; k++ ) out[k] = red.reduce(acc[k]);
 }

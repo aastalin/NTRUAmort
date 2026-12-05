@@ -84,20 +84,9 @@ AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(size_t layer, size_t dig
 {
     P2Layer key;
 #ifdef P2_DERIVE_K0
+    // K_0 is not stored: K_0 = g - K_1 - K_2 - K_3 (the one-hot keys sum to the noiseless
+    // encryption g of 1), so <g^-1(c), K_0> = c - P_1 - P_2 - P_3 is derived where it is used
     for( size_t v=1; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
-    // K_0 = g - K_1 - K_2 - K_3 encrypts [digit == 0] with noise -(e_1 + e_2 + e_3);
-    // NTT of the constant g_j is g_j in every slot
-    key.onehot[0] = create_poly_vector(l_Q, N, Q);
-    for( size_t j=0; j<l_Q; j++ ) {
-        const uint64_t g = gadget_Q.mat[j] % Q;
-        uint64_t* k0 = key.onehot[0][j].get_ntt_data();
-        const uint64_t* k1 = key.onehot[1][j].get_ntt_data();
-        const uint64_t* k2 = key.onehot[2][j].get_ntt_data();
-        const uint64_t* k3 = key.onehot[3][j].get_ntt_data();
-        for( size_t i=0; i<N; i++ ) k0[i] = (g + 3*Q - k1[i] - k2[i] - k3[i]) % Q;
-        key.onehot[0][j].mark_ntt_only();
-        key.onehot[0][j].release_coeff();
-    }
 #else
     for( size_t v=0; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
 #endif
@@ -105,10 +94,19 @@ AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(size_t layer, size_t dig
     for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = encrypt_merged(v==digit);
 
     for( size_t v=0; v<4; v++ ) {
-        fold_key(key.onehot[v], gadget_Q, Q, true);
+        if( !key.onehot[v].empty() ) fold_key(key.onehot[v], gadget_Q, Q, true);
         if( !key.merged[v].empty() ) fold_key(key.merged[v], gadget_Q, Q, true);
     }
     return key;
+}
+
+// P_0 = <g^-1(c), K_0> for a layer whose K_0 is not stored: since K_0 = g - K_1 - K_2 - K_3 and
+// <g^-1(c), g> = c exactly (exact gadget), P_0 = c - P_1 - P_2 - P_3 (mod Q); noise -(e_1+e_2+e_3)
+static inline void derive_p0(uint64_t* p0, const uint64_t* c, const uint64_t* p1, const uint64_t* p2,
+                             const uint64_t* p3, size_t len, const helper::LazyReducer& red)
+{
+    const uint64_t q3 = 3*red.mod;
+    for( size_t k=0; k<len; k++ ) p0[k] = red.reduce(c[k] + q3 - p1[k] - p2[k] - p3[k]);
 }
 
 void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
@@ -121,7 +119,7 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
     printf("P2 keys: h=%lu, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", hamming, a,
            p2_has_last() ? " + one 1-bit layer" : "", p2_encv_per_coeff(),
 #ifdef P2_DERIVE_K0
-           " (K_0 derived)"
+           " (K_0 not stored: derived as c - P_1 - P_2 - P_3)"
 #else
            ""
 #endif
@@ -147,7 +145,7 @@ void AmortizedScheme::p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer
 {
     PROF_CAT(prof::CAT_SIGN);
     const size_t L = gadget_Q.L;
-    if( p2_ws.size()<(10+L)*N ) p2_ws.assign((10+L)*N, 0);
+    if( p2_ws.size()<(12+L)*N ) p2_ws.assign((12+L)*N, 0);
     uint64_t* ws = p2_ws.data();
     uint64_t* P[4]  = { ws, ws+N, ws+2*N, ws+3*N };   // <c_s, K_u>, reduced
     uint64_t* R[2]  = { ws+4*N, ws+5*N };             // <aut(c_{n-1}), K'_2>, <.., K'_3>
@@ -172,12 +170,14 @@ void AmortizedScheme::p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer
         for( size_t j=1; j<L; j++ ) a[j] = digit_ntt(j);
 
         {
-            PROF_COUNT_MAC(Q, 4*L);
             PROF_SEG(prof::SEG_MAC);
-            for( size_t u=0; u<4; u++ ) {
+            const bool k0_derived = key.onehot[0].empty();
+            PROF_COUNT_MAC(Q, (k0_derived ? 3 : 4)*L);
+            for( size_t u=(k0_derived ? 1 : 0); u<4; u++ ) {
                 for( size_t j=0; j<L; j++ ) b[j] = key.onehot[u][j].get_ntt_data();
                 helper::inner_product_lazy(P[u], a, b, L, nullptr, N, red_Q);
             }
+            if( k0_derived ) derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
         }
         if( wrap ) {
             {
@@ -231,12 +231,14 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
     const size_t w = size_t(1) << (2*layer-1);
     const size_t M = n / w;   // sources per residue class
     if( layer==0 || M<4 ) throw std::runtime_error("p2_layer2: invalid layer");
-    if( p2_ws.size()<(10+L)*N ) p2_ws.assign((10+L)*N, 0);
+    if( p2_ws.size()<(12+L)*N ) p2_ws.assign((12+L)*N, 0);
 
     uint64_t* ws = p2_ws.data();
     uint64_t* head[3] = { ws, ws+N, ws+2*N };                  // outputs 0,1,2 of the class (wrapped terms come last)
     uint64_t* ring[4] = { ws+3*N, ws+4*N, ws+5*N, ws+6*N };    // outputs i..i+3 ahead of the current source
     uint64_t* rev = ws+7*N;                                    // L rows
+    uint64_t* P[4] = { ws+(7+L)*N, ws+(8+L)*N, ws+(9+L)*N, ws+(10+L)*N };   // reduced <c_s, K_v> (K_0 derived)
+    const bool k0_derived = key.onehot[0].empty();
 
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* ar[helper::kMaxTerms];
@@ -261,16 +263,30 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
                 }
             }
             {
-                PROF_COUNT_MAC(Q, 4*L);
                 PROF_SEG(prof::SEG_MAC);
+                if( k0_derived ) {
+                    // P_1..P_3 of this source are needed for P_0 even when their output wraps
+                    PROF_COUNT_MAC(Q, 3*L);
+                    for( size_t v=1; v<4; v++ ) {
+                        for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
+                        helper::inner_product_lazy(P[v], a, b, L, nullptr, N, red_Q);
+                    }
+                    derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
+                }
                 for( size_t v=0; v<4; v++ ) {
                     const size_t t = i + v;   // class index of the output fed by (source i, digit v)
                     if( t<M ) {
-                        for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
                         uint64_t* dst = (t<3) ? head[t] : ring[t & 3];
                         const bool assign = (t<3) ? (i==0) : (v==3);   // first contribution
-                        helper::inner_product_accum(dst, a, b, L, N, assign);
+                        if( k0_derived ) {
+                            helper::accumulate_row(dst, P[v], N, assign);
+                        } else {
+                            PROF_COUNT_MAC(Q, L);
+                            for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
+                            helper::inner_product_accum(dst, a, b, L, N, assign);
+                        }
                     } else {
+                        PROF_COUNT_MAC(Q, L);
                         for( size_t j=0; j<L; j++ ) b[j] = key.merged[v][j].get_ntt_data();
                         helper::inner_product_accum(head[t-M], ar, b, L, N, false);
                     }
