@@ -99,10 +99,16 @@ public:
     size_t failures() const { return fail_count; }
     size_t total_fail_checks() const { return fail_total; }
 
+    // root mean square error: what the noise model's E_out (variance over keys and data) predicts.
+    // For one key the error has a fixed mean (the top gadget digit is not centred), so
+    // sigma alone underestimates it.
+    double rms() const { return std::sqrt(variance() + _mean*_mean); }
+
+    // P[|err| >= threshold] for a Gaussian with the measured mean and sigma
     double pr_fail_gaussian(double threshold) const {
         double s = sigma();
         if( s<=0 ) return 0.0;
-        return std::erfc(threshold/(s*std::sqrt(2.0)));
+        return 0.5*( std::erfc((threshold-_mean)/(s*std::sqrt(2.0))) + std::erfc((threshold+_mean)/(s*std::sqrt(2.0))) );
     }
 
     void track_failure(int64_t signed_err, double threshold) {
@@ -116,10 +122,11 @@ public:
     void print(const char* label, double threshold) const {
         double p_fail = pr_fail_gaussian(threshold);
         double p_fail_log2 = (p_fail>0.0) ? std::log2(p_fail) : -INFINITY;
-        std::printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  max|err|=%.0f (%.2f sigma)  skew=%.4f  excess kurtosis=%.4f\n",
-                    label, _count, mean(), sigma(), max_abs(), sigma()>0 ? max_abs()/sigma() : 0.0,
+        std::printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f (%.2f sigma)  skew=%.4f  excess kurtosis=%.4f\n",
+                    label, _count, mean(), sigma(), rms(), max_abs(), sigma()>0 ? max_abs()/sigma() : 0.0,
                     skewness(), excess_kurtosis());
-        std::printf("[%s] threshold=%.0f  Gaussian Pr_fail=%.3e (2^%.1f)\n", label, threshold, p_fail, p_fail_log2);
+        std::printf("[%s] threshold=%.0f  Gaussian Pr_fail (measured mean and sigma)=%.3e (2^%.1f)\n",
+                    label, threshold, p_fail, p_fail_log2);
     }
 };
 

@@ -186,6 +186,14 @@ void print_parameter_report(AmortizedScheme& scheme)
     auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
                                acc_noise.variance());
     noise::print(model, q);
+#if defined(BLIND_ROTATION_P2)
+    const double lp = noise::log2_pfail(model.E_p2, q);
+#else
+    const double lp = noise::log2_pfail(model.E_corrected, q);
+#endif
+    if( lp > -64.0 ) {
+        printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
+    }
 
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
     printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
@@ -393,9 +401,17 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
     stats_fresh.print    ("fresh    ", threshold);
     stats_bootstrap.print("bootstrap", threshold);
     if( model ) {
-        const double s = stats_bootstrap.sigma();
-        printf("[bootstrap] measured sigma / model sigma: paper %.3f, corrected %.3f\n",
-               s/std::sqrt(model->E_paper), s/std::sqrt(model->E_corrected));
+        // the model's E_out is the variance over keys and data: compare it with the RMS error
+        // (sigma around the mean plus the key-dependent mean)
+        const double r = stats_bootstrap.rms();
+        printf("[bootstrap] measured rms / model sigma: paper %.3f, corrected %.3f, P2 %.3f%s\n",
+               r/std::sqrt(model->E_paper), r/std::sqrt(model->E_corrected), r/std::sqrt(model->E_p2),
+#if defined(BLIND_ROTATION_P2)
+               "  (this build: P2)"
+#else
+               "  (this build: 1-bit CMux; compare with corrected)"
+#endif
+               );
     }
 
     printf("\n--- Empirical failure rates ---\n");
