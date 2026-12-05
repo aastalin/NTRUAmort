@@ -730,6 +730,7 @@ Poly AmortizedScheme::bootstrapping(Poly& ct)
 
 Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
 {
+    if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( keys_folded ) restore_legacy_keys();
 
     Poly scaled = scale_to_exponent(ct);
@@ -833,14 +834,15 @@ void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::ve
     const size_t L = g.L;
     decompose_ntt(d_hat, g);
     {
-        PROF_COUNT_MAC(Q, L);
         PROF_SEG(prof::SEG_MAC);
+        if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
         size_t t = 0;
         a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
         for( size_t j=1; j<L; j++ ) { a[t] = ws_dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
+        PROF_COUNT_MAC(Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, red_Q);
     }
 }
@@ -870,6 +872,7 @@ void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const s
                 m[i] = mp;
                 D[i] = red_Q.reduce(helper::mul_u32(acc_k[i], mn + Q - mp));
             }
+            PROF_COUNT_MAC(Q, 1);   // D^ = ACC^ (NTT(X^-a) - NTT(X^a))
         }
 
 #ifdef ENABLE_PROFILE
@@ -958,6 +961,7 @@ Poly AmortizedScheme::finalize_ntt(const uint64_t* acc)
 
 Poly AmortizedScheme::bootstrapping_ntt(Poly& ct)
 {
+    if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( !keys_folded ) prepare_ntt_keys();
 
     Poly scaled = scale_to_exponent(ct);
