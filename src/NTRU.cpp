@@ -498,12 +498,20 @@ void AmortizedScheme::gen_sk_key()
     Poly& sk_inv = two_key_on ? f_s_inv : finv;
     uint64_t* f_ptr = sk_inv.get_ntt_data();
 
+    // The accepted key is the first sample that passes both checks, in either order; the gap rule
+    // is checked first because it is cheap (with a small h, e.g. -DHAMMING=35 at n=2048, only about
+    // 1 key in 700 passes it). A bound on the tries turns an h that is far too small into an error.
     const size_t B = size_t(1) << l_pos;
-    while( true ) {
+    const uint64_t max_tries = 100000000;
+    for( uint64_t tries=1; ; tries++ ) {
+        if( tries>max_tries ) {
+            throw std::runtime_error("gen_sk_key: no sparse key passed the gap rule in 1e8 tries; h is too small for "
+                                     "R_pos = 2^l_pos (see scripts/noise_model.py pacc)");
+        }
         generate_sparse_ternary(sk, hamming);
+        if( !sparse_key_accepted(sparse_key_gaps(sparse_key_positions(sk)), B) ) continue;
         if( !find_inverse(f_ptr, sk, *engine_q, workspace, n, q) ) continue;
         sk.inverse_ntt_to_coeff(engine_q.get());
-        if( !sparse_key_accepted(sparse_key_gaps(sparse_key_positions(sk)), B) ) continue;
         sk_inv.inverse_ntt_to_coeff(engine_q.get());
         break;
     }

@@ -1850,7 +1850,34 @@ def cmd_estimator_inputs(a) -> int:
         print(f"LWE.estimate(base_{n})")
     print("```\n")
 
-    print("## 3. Record template (fill every ____ from the original tools)\n")
+    print("## 3. P3-A two keys: inputs for the dense user key F and the sparse key f_s\n")
+    print("With -DTWO_KEY=ON the users' ciphertexts, evk and the external KSK are under a dense ternary F (variance")
+    print("2/3; the narrower side of those NTRU instances is the ternary noise, variance 0.5). The sparse key f_s")
+    print("only appears in K_l = (e_l + 2^l F) / f_s: the best sample is K_0, an NTRU instance with secret f_s and")
+    print("error e_0 + F (variance sigma_e^2 + 2/3); K_l - 2^l K_0 has the larger error e_l - 2^l e_0. sigma_e below")
+    print("is the largest value keeping the predicted p_fail at 2^-64 for the VAR8 accumulator on the P0 path")
+    print("(scripts/noise_model.py twokey; the C++ report prints the value of each build). Rounded Gaussian e_l.\n")
+    print("```sage")
+    print('load("estimator.sage")   # DvW')
+    for n in NS_DOC:
+        p = paper_params(n)
+        print(f"{dvw.format(q=p.q, n=n, var=0.5)}   # n={n}: user key F (dense ternary), input = ternary noise 0.5")
+    tk_rows = []
+    for n in NS_DOC:
+        for h in (paper_params(n).h, TWO_KEY_H[n]):
+            pp = replace(p1_params(n, 8.0), h=h)
+            sig = two_key_sigma_for(pp, "corrected", -64.0)
+            tk_rows.append((n, pp, h, sig))
+            print(f"{dvw.format(q=pp.q, n=n, var=repr(h / n))}   # n={n}: f_s weight h={h} (key h/n narrower than "
+                  f"sigma_e^2 + 2/3 = {sig * sig + 2 / 3:.0f})")
+    print("from estimator import *   # Lattice Estimator")
+    for n, pp, h, sig in tk_rows:
+        print(f"fs_{n}_h{h} = LWE.Parameters(n={n}, q={pp.q}, Xs=ND.SparseTernary(n={n}, p={h // 2}, m={h - h // 2}), "
+              f"Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={n}, tag=\"ntru-amort-twokey-fs-n{n}-h{h}\")")
+        print(f"LWE.estimate(fs_{n}_h{h})   # sigma_e = {sig:.2f} = 2^{math.log2(sig):.2f}, q/sigma_e = 2^{math.log2(pp.q / sig):.2f}")
+    print("```\n")
+
+    print("## 4. Record template (fill every ____ from the original tools)\n")
     hdr = ["set", "ring", "ring degree", "lattice dim", "modulus", "log2 mod", "input variance", "scaling",
            "beta (original Sage)", "P[DSD first]", "lambda0 (Lattice Est.)", "delta (exact, this script)",
            "lambda0 - delta", "tool commit / date"]
@@ -1865,6 +1892,11 @@ def cmd_estimator_inputs(a) -> int:
         rows.append([f"paper n={n}", "base", n, 2 * n, f"{p.q:,}", f"{math.log2(p.q):.2f}",
                      f"{p.h / n:.5f} (h/n={p.h}/{n}; noise 0.5)", "narrower side (key), halves not rescaled",
                      "____", "____", "____", f"{delta_bits(acc, tot):.3f} (R_pos=2^{p.l_pos})", "____", "____"])
+    for n, pp, h, sig in tk_rows:
+        acc, _, tot = pacc(n, h, pp.R)
+        rows.append([f"two-key f_s n={n} h={h}", "base (sparse key)", n, 2 * n, f"{pp.q:,}", f"{math.log2(pp.q):.2f}",
+                     f"{h / n:.5f} (h/n; error sigma_e={sig:.1f})", "narrower side (key), halves not rescaled",
+                     "____", "____", "____", f"{delta_bits(acc, tot):.3f} (R_pos=2^{pp.l_pos})", "____", "____"])
     print_table(hdr, rows)
     return 0
 
