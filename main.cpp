@@ -149,7 +149,7 @@ void benchmark_amortized_bootstrapping()
     auto t0 = timer.GetElapsedMicroseconds();
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
     scheme.gen_bs_key(delta_Q);
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
@@ -344,7 +344,7 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
     scheme.gen_bs_key(delta_Q);
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
@@ -352,8 +352,8 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     printf("  Base scheme: n=%lu, q=%lu\n", n, q);
     printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
 
-    // bsk / ksk_aut noise: ternary, variance 0.5
-    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q, 0.5);
+    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
+                               acc_noise.variance());
     noise::print(model, q);
     failure_test(scheme, TRIALS, threshold, &model);
 }
@@ -462,7 +462,7 @@ void run_size_amortized_measurement() {
         AmortizedScheme scheme;
         scheme.gen_sk_key();
         scheme.gen_evk_key((5*q+4) / 8);
-        scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+        scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
         scheme.gen_bs_key((Q+2) / 4);
         scheme.gen_ks_key();
         scheme.gen_automorphism_ks_key();

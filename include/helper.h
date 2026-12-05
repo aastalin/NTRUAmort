@@ -1,7 +1,9 @@
 #ifndef HELPER_H_
 #define HELPER_H_
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 #include "Util.h"
 
 
@@ -203,6 +205,41 @@ inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
     return {matrix, base, l, logb, mask, thres, offmod, drop, width, shift};
 }
 
+// P1: exact gadget with per-digit widths (low to high), e.g. {7,6,6,6} for Q < 2^25.
+// g_j = 2^{w_0+...+w_{j-1}}; digits are balanced, d_j in [-2^{w_j-1}, 2^{w_j-1}).
+inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t mod) {
+    if( widths.empty() ) throw std::runtime_error("gadget widths must not be empty");
+    const uint64_t bits = std::bit_width(mod-1);
+    uint64_t total = 0;
+    for( auto w : widths ) {
+        if( w<1 || w>30 ) throw std::runtime_error("gadget digit width must be in [1,30]");
+        total += w;
+    }
+    if( total<bits ) throw std::runtime_error("gadget widths must cover log2(mod) (exact gadget)");
+    if( total>62 )   throw std::runtime_error("gadget widths too large");
+
+    const size_t L = widths.size();
+    std::vector<uint64_t> matrix(L);
+    std::vector<uint32_t> shift(L);
+    uint64_t s = 0, offset = 0;
+    for( size_t j=0; j<L; j++ ) {
+        shift[j]  = static_cast<uint32_t>(s);
+        matrix[j] = uint64_t(1) << s;
+        offset   += (uint64_t(1) << (widths[j]-1)) << s;
+        s += widths[j];
+    }
+    const bool uniform = std::all_of(widths.begin(), widths.end(), [&](uint32_t w) { return w==widths[0]; });
+    const uint64_t logb = uniform ? widths[0] : 0;
+    const uint64_t base = uniform ? (uint64_t(1) << logb) : 0;
+    return {matrix, base, L, logb, uniform ? base-1 : 0, uniform ? base>>1 : 0, offset % mod, 0, widths, shift};
+}
+
+inline std::string gadget_str(const Gadget& g) {
+    std::string s = "{";
+    for( size_t j=0; j<g.L; j++ ) s += std::to_string(g.width[j]) + (j+1<g.L ? "," : "}");
+    return s;
+}
+
 inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget& g)
 {
     const size_t len = src.size();
@@ -215,6 +252,7 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
     const uint64_t mask  = g.mask;
     const uint64_t thres = g.thres;
     const uint64_t  offmod  = g.offmod;
+    (void)logb;
     const uint64_t* src_ptr = src.data();
 
     uint64_t* out[32];
@@ -224,6 +262,7 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
     }
 
     if( g.drop ) {
+        if( !g.base ) throw std::runtime_error("approximate gadget must have a uniform base");
         const int64_t  smod = static_cast<int64_t>(mod);
         const uint64_t rnd  = uint64_t(1) << (g.drop-1);
 
@@ -247,10 +286,11 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
         temp -= mod & -(static_cast<uint64_t>(temp>=mod));
 
         for( size_t i=0; i<level; i++ ) {
-            uint64_t digit = temp & mask;
-            temp >>= logb;
-	    uint64_t borrow = static_cast<uint64_t>(digit<thres);
-            out[i][j] = digit - thres + (borrow*mod);
+            const uint64_t mask_i  = (uint64_t(1) << g.width[i]) - 1;
+            const uint64_t thres_i = uint64_t(1) << (g.width[i]-1);
+            uint64_t digit = (temp >> g.shift[i]) & mask_i;
+            uint64_t borrow = static_cast<uint64_t>(digit<thres_i);
+            out[i][j] = digit - thres_i + (borrow*mod);
         }
     }
 }

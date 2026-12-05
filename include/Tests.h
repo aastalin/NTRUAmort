@@ -43,7 +43,7 @@ inline Poly random_poly(size_t len, uint64_t mod, std::mt19937_64& gen) {
 inline void keygen_amortized(AmortizedScheme& scheme) {
     scheme.gen_sk_key();
     scheme.gen_evk_key((5*q+4)/8);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
     scheme.gen_bs_key((Q+2)/4);
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
@@ -142,6 +142,71 @@ inline void test_decomposition(AmortizedScheme& scheme)
         check(same, msg);
         snprintf(msg, sizeof(msg), "%s: exact, sum_j g_j d_j == x (mod Q)", names[gi]);
         check(exact, msg);
+    }
+}
+
+
+//---------------------------
+//   P1: key noise and mixed-radix gadgets
+//---------------------------
+
+inline void test_p1_noise_and_gadgets()
+{
+    printf("  [p1] key-noise samplers and mixed-radix gadgets\n");
+
+    // samplers: mean, variance, support
+    const NoiseDist dists[4] = { {NoiseDist::TERNARY, 0}, {NoiseDist::UNIFORM, 2},
+                                 {NoiseDist::UNIFORM, 3}, {NoiseDist::CBD, 16} };
+    const int64_t bound[4] = { 1, 2, 3, 16 };
+    for( int d=0; d<4; d++ ) {
+        Poly p(1<<16, Q);
+        double s1 = 0, s2 = 0;
+        size_t cnt = 0;
+        bool in_range = true;
+        for( int rep=0; rep<16; rep++ ) {
+            generate_acc_noise(p, dists[d]);
+            for( size_t i=0; i<p.size(); i++ ) {
+                const uint64_t x = static_cast<const Poly&>(p)[i];
+                const int64_t v = (x>Q/2) ? static_cast<int64_t>(x)-static_cast<int64_t>(Q) : static_cast<int64_t>(x);
+                in_range &= (v>=-bound[d] && v<=bound[d]);
+                s1 += v; s2 += static_cast<double>(v)*v; cnt++;
+            }
+        }
+        const double mean = s1/cnt, var = s2/cnt - mean*mean, want = dists[d].variance();
+        char msg[160];
+        snprintf(msg, sizeof(msg), "noise kind %d param %u: variance %.4f (want %.4f), mean %.4f, %zu samples",
+                 static_cast<int>(dists[d].kind), dists[d].param, var, want, mean, cnt);
+        check(in_range && std::fabs(var-want)<0.01*want && std::fabs(mean)<0.01*std::sqrt(want), msg);
+    }
+
+    // gadgets of every accumulator preset: exact recomposition and digit ranges
+    struct Preset { uint64_t mod; std::vector<uint32_t> widths; };
+    const Preset presets[] = { {925697, {4,4,4,4,4}}, {5308417, {6,6,6,5}}, {11778049, {6,6,6,6}},
+                               {25417729, {7,6,6,6}}, {25417729, {5,5,5,5,5}}, {925697, {3,3,3,3,3,3,3}} };
+    std::mt19937_64 gen(23);
+    for( const auto& pr : presets ) {
+        bool ok = (pr.mod % 2048==1) && intel::hexl::IsPrime(pr.mod);
+        helper::Gadget g = helper::init_gadget_widths(pr.widths, pr.mod);
+        const size_t len = 4096;
+        std::vector<uint64_t> src(len), raw(g.L*len), tmp(len);
+        for( size_t k=0; k<len; k++ ) src[k] = gen() % pr.mod;
+        src[0] = 0; src[1] = pr.mod-1; src[2] = pr.mod/2; src[3] = (pr.mod-g.offmod) % pr.mod;
+        helper::gadget_decompose_raw(raw.data(), src.data(), len, pr.mod, g, 0, tmp.data());
+        for( size_t k=0; k<len; k++ ) {
+            uint64_t acc = 0;
+            for( size_t j=0; j<g.L; j++ ) {
+                const uint64_t x = raw[j*len+k];
+                const int64_t d = (x>pr.mod/2) ? static_cast<int64_t>(x)-static_cast<int64_t>(pr.mod) : static_cast<int64_t>(x);
+                const int64_t half = int64_t(1) << (g.width[j]-1);
+                ok &= (d>=-half && d<half);
+                acc = (acc + mul_mod_u64(g.mat[j] % pr.mod, x, pr.mod)) % pr.mod;
+            }
+            ok &= (acc==src[k]);
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Q=%lu prime, =1 mod 2048; gadget %s exact with balanced digits",
+                 pr.mod, helper::gadget_str(g).c_str());
+        check(ok, msg);
     }
 }
 
@@ -423,6 +488,7 @@ inline int run_all()
 
     test_ntt_tables(scheme);
     test_decomposition(scheme);
+    test_p1_noise_and_gadgets();
     test_lazy_reduction();
     test_external_product(scheme);
     test_key_switch(scheme);

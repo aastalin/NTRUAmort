@@ -8,6 +8,10 @@
 #include "NTTDomain.h"
 
 
+// P1: noise of the bootstrapping keys (EncV) and of ksk_aut, distribution chosen in Param.h
+void generate_acc_noise(Poly& poly, const NoiseDist& dist);
+
+
 //---------------------------
 //   Basic Scheme (shared)
 //---------------------------
@@ -144,8 +148,10 @@ public:
     void gen_sk_key();
     void gen_bs_key(uint64_t delta);
     void gen_automorphism_ks_key();
-    void gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t base_aut,
-                           uint64_t drop_q, uint64_t drop_Q, uint64_t drop_aut);
+    // base (B_q, drop_q) for the external key switch; exact gadgets with per-digit widths for
+    // the accumulator (gadget_Q) and the automorphism key switch (gadget_aut)
+    void gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
+                           const std::vector<uint32_t>& widths_Q, const std::vector<uint32_t>& widths_aut);
 
     /* accumulator (original implementation, kept as the bit-exact reference) */
     void sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk);

@@ -1,71 +1,83 @@
 #ifndef PARAM_H_
 #define PARAM_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
+
+
+//---------------------------------------------------------------------------
+//   Noise distribution of the bootstrapping keys (EncV) and ksk_aut  (P1)
+//---------------------------------------------------------------------------
+
+struct NoiseDist {
+    enum Kind : int { TERNARY = 0, UNIFORM = 1, CBD = 2 };
+    Kind     kind  = TERNARY;   // TERNARY: P(0)=1/2, P(+-1)=1/4
+    uint32_t param = 0;         // UNIFORM: values -B..B with B = param; CBD: param = eta pairs
+
+    double variance() const {
+        switch( kind ) {
+            case UNIFORM: return static_cast<double>(param)*(param+1)/3.0;
+            case CBD:     return static_cast<double>(param)/2.0;
+            default:      return 0.5;
+        }
+    }
+};
+
+
+//---------------------------------------------------------------------------
+//   Base ring, external key switch and blind-rotation shape
+//---------------------------------------------------------------------------
+
+#if defined(CONFIG_NATIVE_1024) || defined(CONFIG_NATIVE_2048) || defined(CONFIG_NATIVE_4096) || defined(CONFIG_NATIVE_8192)
+#define NTRU_NATIVE_CONFIG 1
+#endif
 
 #if defined(CONFIG_AMORTIZED_1024)
-    static uint64_t q = 796673;
-    static uint64_t Q = 925697;
-    static uint64_t n = 1024;
-    static uint64_t N = 1024;
-    static uint64_t native_bQ = 8;
+    static uint64_t native_bQ = 8;             // unused by the amortized scheme
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 1ULL<<4;
-    static uint64_t amortized_bA = 1ULL<<2;
-    static uint64_t amortized_bq = 1ULL<<1;
-    static uint64_t amortized_dropQ = 0;
-    static uint64_t amortized_dropA = 0;
+    // Not 128-bit secure per the security review (sparse key of weight 78, variance 0.076:
+    // beta about 208-260 under the DvW estimator). Kept for reproducing the paper only.
+    static uint64_t q = 796673;
+    static uint64_t n = 1024;
+    static uint64_t amortized_bq    = 1ULL<<1;   // l_q = 15
     static uint64_t amortized_dropq = 5;
     static uint64_t hamming = 78;
     static size_t   l_pos = 6;
+    #define PAPER_AUT_WIDTHS 2,2,2,2,2,2,2,2,2,2   // B_aut = 4
 
 #elif defined(CONFIG_AMORTIZED_2048)
-    static uint64_t q = 946177;
-    static uint64_t Q = 925697;
-    static uint64_t n = 2048;
-    static uint64_t N = 1024;
-    static uint64_t native_bQ = 8;
+    static uint64_t native_bQ = 8;             // unused by the amortized scheme
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 1ULL<<4;
-    static uint64_t amortized_bA = 1ULL<<3;
-    static uint64_t amortized_bq = 1ULL<<2;
-    static uint64_t amortized_dropQ = 0;
-    static uint64_t amortized_dropA = 0;
+    static uint64_t q = 946177;
+    static uint64_t n = 2048;
+    static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 7
     static uint64_t amortized_dropq = 6;
     static uint64_t hamming = 46;
     static size_t   l_pos = 7;
+    #define PAPER_AUT_WIDTHS 3,3,3,3,3,3,3         // B_aut = 8
 
 #elif defined(CONFIG_AMORTIZED_4096)
-    static uint64_t q = 1892353;
-    static uint64_t Q = 925697;
-    static uint64_t n = 4096;
-    static uint64_t N = 1024;
-    static uint64_t native_bQ = 4;
+    static uint64_t native_bQ = 4;             // unused by the amortized scheme
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 1ULL<<4;
-    static uint64_t amortized_bA = 1ULL<<4;
-    static uint64_t amortized_bq = 1ULL<<2;
-    static uint64_t amortized_dropQ = 0;
-    static uint64_t amortized_dropA = 0;
+    static uint64_t q = 1892353;
+    static uint64_t n = 4096;
+    static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 8
     static uint64_t amortized_dropq = 5;
     static uint64_t hamming = 32;
     static size_t   l_pos = 9;
+    #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 
 #elif defined(CONFIG_AMORTIZED_8192)
-    static uint64_t q = 5767169;
-    static uint64_t Q = 925697;
-    static uint64_t n = 8192;
-    static uint64_t N = 1024;
-    static uint64_t native_bQ = 2048;
+    static uint64_t native_bQ = 2048;             // unused by the amortized scheme
     static uint64_t native_bq = 8;
-    static uint64_t amortized_bQ = 1ULL<<4;
-    static uint64_t amortized_bA = 1ULL<<4;
-    static uint64_t amortized_bq = 1ULL<<4;
-    static uint64_t amortized_dropQ = 0;
-    static uint64_t amortized_dropA = 0;
+    static uint64_t q = 5767169;
+    static uint64_t n = 8192;
+    static uint64_t amortized_bq    = 1ULL<<4;   // l_q = 4
     static uint64_t amortized_dropq = 7;
     static uint64_t hamming = 26;
     static size_t   l_pos = 10;
+    #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 
 #elif defined(CONFIG_NATIVE_1024)
     static uint64_t q = 249857;
@@ -74,9 +86,6 @@
     static uint64_t N = 2048;
     static uint64_t native_bQ = 2048;
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 2048;
-    static uint64_t amortized_bA = 2048; //automorphism ksk
-    static uint64_t amortized_bq = 4;
     static uint64_t hamming = 70;
     static size_t   l_pos = 6;
 
@@ -87,9 +96,6 @@
     static uint64_t N = 2048;
     static uint64_t native_bQ = 2048;
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 2048;
-    static uint64_t amortized_bA = 2048; //automorphism ksk
-    static uint64_t amortized_bq = 4;
     static uint64_t hamming = 42;
     static size_t   l_pos = 8;
 
@@ -100,9 +106,6 @@
     static uint64_t N = 2048;
     static uint64_t native_bQ = 2048;
     static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 2048;
-    static uint64_t amortized_bA = 2048; //automorphism ksk
-    static uint64_t amortized_bq = 4;
     static uint64_t hamming = 31;
     static size_t   l_pos = 9;
 
@@ -113,24 +116,58 @@
     static uint64_t N = 2048;
     static uint64_t native_bQ = 2048;
     static uint64_t native_bq = 8;
-    static uint64_t amortized_bQ = 2048;
-    static uint64_t amortized_bA = 2048; //automorphism ksk
-    static uint64_t amortized_bq = 8;
     static uint64_t hamming = 25;
     static size_t   l_pos = 11;
 
-#else // default: 1024
-    static uint64_t q = 249857;
-    static uint64_t Q = 925697;
-    static uint64_t n = 1024;
+#else
+#error "no parameter set selected (cmake -DPARAM=CONFIG_AMORTIZED_2048 ...)"
+#endif
+
+
+//---------------------------------------------------------------------------
+//   Accumulator ring (P1): Q, noise of bsk / ksk_aut, gadget digit widths
+//
+//   ACC_PARAM_PAPER (default)  Q = 925,697     ternary (var 0.5)       widths 4,4,4,4,4
+//   Widths are listed from the lowest digit. Every Q is a prime = 1 mod 2048.
+//   f_Q = 1 + 4f' with f' ternary in every set; only EncV and ksk_aut use the wider noise.
+//   The automorphism gadget uses the accumulator widths, except in the paper set.
+//   Each field can be overridden from cmake: ACC_Q, ACC_NOISE, ACC_WIDTHS, AUT_WIDTHS.
+//---------------------------------------------------------------------------
+
+#if defined(NTRU_NATIVE_CONFIG)
+    // The native scheme keeps its own accumulator ring; these only let main.cpp compile.
+    static uint64_t amortized_bq    = native_bq;
+    static uint64_t amortized_dropq = 0;
+    #define ACC_PRESET_NOISE   NoiseDist::TERNARY, 0
+    #define ACC_PRESET_WIDTHS  11,11,11
+    #define AUT_PRESET_WIDTHS  11,11,11
+#else
     static uint64_t N = 1024;
-    static uint64_t native_bQ = 8;
-    static uint64_t native_bq = 4;
-    static uint64_t amortized_bQ = 16;
-    static uint64_t amortized_bA = 16; //automorphism ksk
-    static uint64_t amortized_bq = 4;
-    static uint64_t hamming = 70;
-    static size_t   l_pos = 6;
+    #define ACC_PRESET_Q       925697
+    #define ACC_PRESET_NOISE   NoiseDist::TERNARY, 0
+    #define ACC_PRESET_WIDTHS  4,4,4,4,4
+    #define AUT_PRESET_WIDTHS  PAPER_AUT_WIDTHS
+#if defined(ACC_Q_OVERRIDE)
+    static uint64_t Q = ACC_Q_OVERRIDE;
+#else
+    static uint64_t Q = ACC_PRESET_Q;
+#endif
+#endif
+
+#if defined(ACC_NOISE_KIND_OVERRIDE)
+    static NoiseDist acc_noise = { static_cast<NoiseDist::Kind>(ACC_NOISE_KIND_OVERRIDE), ACC_NOISE_PARAM_OVERRIDE };
+#else
+    static NoiseDist acc_noise = { ACC_PRESET_NOISE };
+#endif
+#if defined(ACC_WIDTHS_OVERRIDE)
+    static std::vector<uint32_t> acc_gadget_widths = { ACC_WIDTHS_OVERRIDE };
+#else
+    static std::vector<uint32_t> acc_gadget_widths = { ACC_PRESET_WIDTHS };
+#endif
+#if defined(AUT_WIDTHS_OVERRIDE)
+    static std::vector<uint32_t> aut_gadget_widths = { AUT_WIDTHS_OVERRIDE };
+#else
+    static std::vector<uint32_t> aut_gadget_widths = { AUT_PRESET_WIDTHS };
 #endif
 
 #endif

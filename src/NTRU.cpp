@@ -2,10 +2,57 @@
 #include "NTRU.h"
 
 
+//---------------------------
+//   P1: key noise
+//---------------------------
+
+void generate_acc_noise(Poly& poly, const NoiseDist& dist)
+{
+    if( dist.kind==NoiseDist::TERNARY ) {
+        generate_random_ternary(poly);
+        return;
+    }
+
+    static std::mt19937_64 gen(std::random_device{}());
+    const uint64_t mod = poly.mod();
+    uint64_t* ptr = poly.data();
+    const size_t len = poly.size();
+
+    if( dist.kind==NoiseDist::UNIFORM ) {
+        // uniform on {-B..B}, rejection sampling (no modulo bias)
+        const uint64_t B = dist.param;
+        const uint64_t m = 2*B+1;
+        const uint64_t limit = (UINT64_MAX / m) * m;
+        for( size_t i=0; i<len; i++ ) {
+            uint64_t r;
+            do { r = gen(); } while( r>=limit );
+            const int64_t v = static_cast<int64_t>(r % m) - static_cast<int64_t>(B);
+            ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        }
+    } else if( dist.kind==NoiseDist::CBD ) {
+        // centered binomial: sum of eta differences of fair bits (variance eta/2)
+        const uint32_t eta = dist.param;
+        if( eta<1 || eta>32 ) throw std::runtime_error("CBD: eta must be in [1,32]");
+        const uint64_t mask = (eta==32) ? 0xFFFFFFFFULL : ((1ULL<<eta)-1);
+        for( size_t i=0; i<len; i++ ) {
+            const uint64_t r = gen();
+            const int64_t v = static_cast<int64_t>(std::popcount(r & mask)) - static_cast<int64_t>(std::popcount((r>>32) & mask));
+            ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        }
+    } else {
+        throw std::runtime_error("unknown noise distribution");
+    }
+}
+
+
 /* Basic Scheme */
 
 NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc(N, Q)
 {
+    // P1: Q and q are parameters now; HEXL does not check them in release builds
+    if( Q % (2*N)!=1 || !intel::hexl::IsPrime(Q) ) throw std::runtime_error("Q must be a prime = 1 mod 2N");
+    if( q % (2*n)!=1 || !intel::hexl::IsPrime(q) ) throw std::runtime_error("q must be a prime = 1 mod 2n");
+
     Q_div_8 = (Q + 4) / 8;
     T = Poly(N, Q);
     for( size_t i=0; i<N/2; i++ ) T[i] = Q-Q_div_8;
@@ -116,7 +163,7 @@ std::vector<Poly> NTRUScheme::encryptVec(Poly& data, uint64_t delta)
     Poly g(N, Q);
     auto engine = engine_Q.get();
     for( size_t i=0; i<l_Q; i++ ) {
-        generate_random_ternary(g);
+        generate_acc_noise(g, acc_noise);
         poly_mul(vec[i], g, finv_acc, *engine_Q, N, Q);
         vec[i] += gadget_Q.mat[i]*data;
         vec[i].get_ntt_data(engine);
@@ -497,7 +544,7 @@ void AmortizedScheme::gen_automorphism_ks_key()
     for( size_t j=0; j<l_aut; j++ ) {
 
         const uint64_t g = gadget_aut.mat[j];
-        generate_random_ternary(r);
+        generate_acc_noise(r, acc_noise);
 
         for( size_t i=0; i<N; i++ ) {
             uint64_t add = static_cast<uint64_t>((static_cast<unsigned __int128>(g) * f_acc_conjugated[i]) % Q);
@@ -513,13 +560,21 @@ void AmortizedScheme::gen_automorphism_ks_key()
     }
 }
 
-void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t base_aut,
-                                        uint64_t drop_q, uint64_t drop_Q, uint64_t drop_aut)
+void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
+                                        const std::vector<uint32_t>& widths_Q, const std::vector<uint32_t>& widths_aut)
 {
-    NTRUScheme::gen_gadget_matrix(base_q, base_Q, drop_q, drop_Q);
-    gadget_aut = helper::init_gadget(base_aut, Q, drop_aut);
+    gadget_q = helper::init_gadget(base_q, q, drop_q);
+    l_q = gadget_q.L;
+
+    gadget_Q = helper::init_gadget_widths(widths_Q, Q);
+    l_Q = gadget_Q.L;
+
+    gadget_aut = helper::init_gadget_widths(widths_aut, Q);
     l_aut = gadget_aut.L;
-    printf("Gadget decomposition: (b_aut,l_aut,drop_aut)=(%lu,%lu,%lu)\n", base_aut, l_aut, drop_aut);
+
+    printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) widths_Q=%s (l_Q=%lu) widths_aut=%s (l_aut=%lu)\n",
+           base_q, l_q, drop_q, helper::gadget_str(gadget_Q).c_str(), l_Q, helper::gadget_str(gadget_aut).c_str(), l_aut);
+    printf("Accumulator: Q=%lu, bsk/ksk_aut noise variance %.3g\n", Q, acc_noise.variance());
 }
 
 
