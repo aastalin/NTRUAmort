@@ -150,15 +150,33 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  gadgets: base (B_q=%lu, l_q=%zu, drop_q=%lu)  accumulator %s  automorphism %s\n",
            scheme.gadget_q.base, scheme.l_q, scheme.gadget_q.drop,
            helper::gadget_str(scheme.gadget_Q).c_str(), helper::gadget_str(scheme.gadget_aut).c_str());
+
 #if defined(LEGACY_BOOTSTRAP)
     printf("  blind rotation: original implementation (LEGACY_BOOTSTRAP)\n");
+#elif defined(BLIND_ROTATION_P2)
+    printf("  blind rotation: P2, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", scheme.p2_layers2(),
+           scheme.p2_has_last() ? " + one 1-bit layer" : "", scheme.p2_encv_per_coeff(),
+  #ifdef P2_DERIVE_K0
+           " (K_0 of each 2-bit layer derived, not stored)"
+  #else
+           ""
+  #endif
+           );
 #else
     printf("  blind rotation: P0 (NTT-domain accumulators, 1-bit CMux), %zu EncV per key coefficient\n", l_pos+1);
 #endif
 
     const double MiB = 1024.0*1024.0;
     const double ct_b   = static_cast<double>(n)*8;
-    const double encv   = static_cast<double>(l_pos+1);
+#if defined(BLIND_ROTATION_P2)
+  #ifdef P2_DERIVE_K0
+    const double encv = static_cast<double>(scheme.p2_encv_per_coeff() - scheme.p2_layers2());
+  #else
+    const double encv = static_cast<double>(scheme.p2_encv_per_coeff());
+  #endif
+#else
+    const double encv = static_cast<double>(l_pos+1);
+#endif
     const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
     const double aut_b  = static_cast<double>(scheme.l_aut)*N*8;
     const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*8;
@@ -200,7 +218,11 @@ void benchmark_amortized_bootstrapping()
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
     scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+#ifdef BLIND_ROTATION_P2
+    scheme.gen_bs_key_p2(delta_Q);
+#else
     scheme.gen_bs_key(delta_Q);
+#endif
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
     auto t1 = timer.GetElapsedMicroseconds();
@@ -399,7 +421,11 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
     scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+#ifdef BLIND_ROTATION_P2
+    scheme.gen_bs_key_p2(delta_Q);
+#else
     scheme.gen_bs_key(delta_Q);
+#endif
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
 
@@ -497,7 +523,19 @@ void measure_amortized(AmortizedScheme& scheme) {
     printf("  KSK            : %10zu bytes = %8.2f MB\n",
            ksk_bytes, ksk_bytes / 1024.0 / 1024.0);
 
-    size_t bsk_total = bsk_pos_bytes + bsk_sgn_bytes;
+    size_t p2_bytes = 0;
+    for( const auto& coeff : scheme.get_p2_layers() ) {
+        for( const auto& layer : coeff ) {
+            for( const auto& key : layer.onehot ) p2_bytes += poly_vec_bytes(key);
+            for( const auto& key : layer.merged ) p2_bytes += poly_vec_bytes(key);
+        }
+    }
+    p2_bytes += poly_2d_vec_bytes(scheme.get_p2_last());
+    if( p2_bytes ) {
+        printf("  bsk (P2)       : %10zu bytes = %8.2f MB\n", p2_bytes, p2_bytes / 1024.0 / 1024.0);
+    }
+
+    size_t bsk_total = bsk_pos_bytes + bsk_sgn_bytes + p2_bytes;
     size_t total = bsk_total + ksk_aut_bytes + ksk_bytes;
     printf("  BSK total      : %10zu bytes = %8.2f MB\n",
            bsk_total, bsk_total / 1024.0 / 1024.0);
@@ -515,7 +553,11 @@ void run_size_amortized_measurement() {
         scheme.gen_sk_key();
         scheme.gen_evk_key((5*q+4) / 8);
         scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+#ifdef BLIND_ROTATION_P2
+        scheme.gen_bs_key_p2((Q+2) / 4);
+#else
         scheme.gen_bs_key((Q+2) / 4);
+#endif
         scheme.gen_ks_key();
         scheme.gen_automorphism_ks_key();
         measure_amortized(scheme);

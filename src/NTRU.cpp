@@ -715,8 +715,10 @@ Poly AmortizedScheme::scale_to_exponent(const Poly& ct) const
 
 Poly AmortizedScheme::bootstrapping(Poly& ct)
 {
-#ifdef LEGACY_BOOTSTRAP
+#if defined(LEGACY_BOOTSTRAP)
     return bootstrapping_legacy(ct);
+#elif defined(BLIND_ROTATION_P2)
+    return bootstrapping_p2(ct);
 #else
     return bootstrapping_ntt(ct);
 #endif
@@ -794,12 +796,8 @@ void AmortizedScheme::restore_legacy_keys()
 
 // out = <g^{-1}(INTT(d_hat)), key> in the NTT domain, key folded by fold_key().
 // One inverse NTT and L-1 forward NTTs.
-void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
-                             const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
+void AmortizedScheme::decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g)
 {
-#ifdef ENABLE_PROFILE
-    ++ep_count;
-#endif
     const size_t L = g.L;
     if( ws_dig.size()<(L-1)*N ) ws_dig.assign((L-1)*N, 0);
     auto engine = engine_Q.get();
@@ -820,6 +818,16 @@ void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::ve
         PROF_SEG(prof::SEG_NTT);
         engine->ComputeForward(dj, dj, 1, 1);
     }
+}
+
+void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
+                             const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
+{
+#ifdef ENABLE_PROFILE
+    ++ep_count;
+#endif
+    const size_t L = g.L;
+    decompose_ntt(d_hat, g);
     {
         PROF_COUNT_MAC(Q, L);
         PROF_SEG(prof::SEG_MAC);
@@ -873,50 +881,55 @@ void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const s
 void AmortizedScheme::mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                                 const std::vector<Poly>& ksk, const NttLayerHook& layer_hook)
 {
-    const size_t len = n;
     for( size_t i=0; i<l_pos; i++ ) {
-        const size_t rot = 1ULL << i;
-
-        for( size_t j=0; j<rot; j++ ) {
-            const uint64_t* acc_j = acc + j*N;
-            uint64_t* out = buf + j*N;
-            {
-                PROF_CAT(prof::CAT_AUTKS);
-                {
-                    PROF_SEG(prof::SEG_MOVE);
-                    ntt_tab.automorphism(ws_R.data(), acc + (len-rot+j)*N);
-                }
-#ifdef ENABLE_PROFILE
-                ++ep_count_aut;
-#endif
-                ep_ntt(ws_KS.data(), ws_R.data(), ksk, gadget_aut);
-            }
-
-            PROF_CAT(prof::CAT_CMUX);
-            {
-                PROF_SEG(prof::SEG_MOVE);
-                intel::hexl::EltwiseSubMod(ws_D.data(), ws_KS.data(), acc_j, N, Q);
-            }
-#ifdef ENABLE_PROFILE
-            ++ep_count_mpmul;
-#endif
-            ep_ntt(out, ws_D.data(), bsk[i], gadget_Q, acc_j);
-        }
-        for( size_t j=rot; j<len; j++ ) {
-            PROF_CAT(prof::CAT_CMUX);
-            const uint64_t* acc_j = acc + j*N;
-            uint64_t* out = buf + j*N;
-            {
-                PROF_SEG(prof::SEG_MOVE);
-                intel::hexl::EltwiseSubMod(ws_D.data(), acc + (j-rot)*N, acc_j, N, Q);
-            }
-#ifdef ENABLE_PROFILE
-            ++ep_count_mpmul;
-#endif
-            ep_ntt(out, ws_D.data(), bsk[i], gadget_Q, acc_j);
-        }
+        cmux_layer_ntt(acc, buf, 1ULL << i, bsk[i], ksk);
         std::swap(acc, buf);
         if( layer_hook ) layer_hook(i, acc);
+    }
+}
+
+// buf_j = CMux(bit; ACC_j, ACC_{j-rot}); entries j < rot take KS(aut(ACC_{n-rot+j})) instead
+void AmortizedScheme::cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
+                                     const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
+{
+    const size_t len = n;
+    for( size_t j=0; j<rot; j++ ) {
+        const uint64_t* acc_j = acc + j*N;
+        uint64_t* out = buf + j*N;
+        {
+            PROF_CAT(prof::CAT_AUTKS);
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                ntt_tab.automorphism(ws_R.data(), acc + (len-rot+j)*N);
+            }
+#ifdef ENABLE_PROFILE
+            ++ep_count_aut;
+#endif
+            ep_ntt(ws_KS.data(), ws_R.data(), ksk, gadget_aut);
+        }
+
+        PROF_CAT(prof::CAT_CMUX);
+        {
+            PROF_SEG(prof::SEG_MOVE);
+            intel::hexl::EltwiseSubMod(ws_D.data(), ws_KS.data(), acc_j, N, Q);
+        }
+#ifdef ENABLE_PROFILE
+        ++ep_count_mpmul;
+#endif
+        ep_ntt(out, ws_D.data(), bsk, gadget_Q, acc_j);
+    }
+    for( size_t j=rot; j<len; j++ ) {
+        PROF_CAT(prof::CAT_CMUX);
+        const uint64_t* acc_j = acc + j*N;
+        uint64_t* out = buf + j*N;
+        {
+            PROF_SEG(prof::SEG_MOVE);
+            intel::hexl::EltwiseSubMod(ws_D.data(), acc + (j-rot)*N, acc_j, N, Q);
+        }
+#ifdef ENABLE_PROFILE
+        ++ep_count_mpmul;
+#endif
+        ep_ntt(out, ws_D.data(), bsk, gadget_Q, acc_j);
     }
 }
 

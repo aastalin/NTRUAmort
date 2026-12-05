@@ -11,6 +11,7 @@
 #include <random>
 #include <vector>
 #include "NTRU.h"
+#include "NoiseModel.h"
 
 namespace tests {
 
@@ -480,6 +481,156 @@ inline void test_bootstrap_bit_exact(AmortizedScheme& scheme)
 }
 
 
+//---------------------------
+//   P2: single layers (phase of every output) and end to end
+//---------------------------
+
+// centered phase c * f_Q of an accumulator ciphertext given in NTT form
+inline std::vector<int64_t> acc_phase(AmortizedScheme& scheme, const uint64_t* c_hat)
+{
+    auto& engine = scheme.get_engine_Q();
+    Poly fq = scheme.get_acc_sk();
+    std::vector<uint64_t> fh(N), prod(N), coeff(N);
+    engine.ComputeForward(fh.data(), static_cast<const Poly&>(fq).data(), 1, 1);
+    for( size_t i=0; i<N; i++ ) prod[i] = mul_mod_u64(c_hat[i], fh[i], Q);
+    engine.ComputeInverse(coeff.data(), prod.data(), 1, 1);
+    std::vector<int64_t> out(N);
+    for( size_t i=0; i<N; i++ ) out[i] = (coeff[i]>Q/2) ? static_cast<int64_t>(coeff[i])-static_cast<int64_t>(Q) : static_cast<int64_t>(coeff[i]);
+    return out;
+}
+
+// accumulators with phase exactly M_s (random, |M_s| < Q/4): c_s = M_s / f_Q
+inline void random_accumulators(AmortizedScheme& scheme, uint64_t* acc, std::vector<Poly>& msgs, std::mt19937_64& gen)
+{
+    auto& engine = scheme.get_engine_Q();
+    Poly finv = scheme.get_acc_inv();
+    std::vector<uint64_t> fih(N), mh(N);
+    engine.ComputeForward(fih.data(), static_cast<const Poly&>(finv).data(), 1, 1);
+    msgs.clear();
+    for( size_t s=0; s<n; s++ ) {
+        Poly m(N, Q);
+        for( size_t i=0; i<N; i++ ) {
+            const int64_t v = static_cast<int64_t>(gen() % (Q/2)) - static_cast<int64_t>(Q/4);
+            m[i] = (v<0) ? Q - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        }
+        engine.ComputeForward(mh.data(), static_cast<const Poly&>(m).data(), 1, 1);
+        for( size_t i=0; i<N; i++ ) acc[s*N+i] = mul_mod_u64(mh[i], fih[i], Q);
+        msgs.push_back(m);
+    }
+}
+
+inline AmortizedScheme::P2Layer p2_test_key(AmortizedScheme& scheme, size_t layer, size_t digit)
+{
+    AmortizedScheme::P2Layer key;
+    for( size_t v=0; v<4; v++ ) key.onehot[v] = scheme.encrypt_onehot(v==digit, (Q+2)/4);
+    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = scheme.encrypt_merged(v==digit);
+    for( size_t v=0; v<4; v++ ) {
+        AmortizedScheme::fold_key(key.onehot[v], scheme.gadget_Q, Q, true);
+        if( !key.merged[v].empty() ) AmortizedScheme::fold_key(key.merged[v], scheme.gadget_Q, Q, true);
+    }
+    return key;
+}
+
+inline void test_p2_layers(AmortizedScheme& scheme)
+{
+    printf("  [p2] one layer: every output has the phase of the selected candidate (+ noise)\n");
+    std::mt19937_64 gen(29);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    std::vector<Poly> msgs;
+    random_accumulators(scheme, acc.data(), msgs, gen);
+
+    const double model_var = 4.0*static_cast<double>(N)*acc_noise.variance()*noise::gadget_gamma2_sum(scheme.gadget_Q);
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = gen() % (2*N+1);
+
+    for( size_t layer=0; layer<scheme.p2_layers2(); layer++ ) {
+        const size_t w = (layer==0) ? 1 : (size_t(1) << (2*layer-1));
+        bool all_ok = true;
+        double s2 = 0, worst = 0;
+        size_t cnt = 0, wrapped = 0;
+        for( size_t digit=0; digit<4; digit++ ) {
+            auto key = p2_test_key(scheme, layer, digit);
+            std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
+            if( layer==0 ) scheme.p2_layer0(work.data(), scaled, key);
+            else           scheme.p2_layer2(work.data(), layer, key);
+
+            const size_t shift = (layer==0) ? (digit>>1) : digit*w;   // source offset of the selected candidate
+            for( size_t t=0; t<n; t++ ) {
+                const bool wrap = t<shift;
+                const size_t src = wrap ? n+t-shift : t-shift;
+                Poly e = msgs[src];
+                if( layer==0 ) {
+                    // sign bit: digit&1 (1 = rotate by -a)
+                    const int64_t a = static_cast<int64_t>(static_cast<const Poly&>(scaled)[src]);
+                    e = helper::rotate(e, (digit & 1) ? -a : a);
+                }
+                if( wrap ) e = helper::automorphism(e, -1);
+                const auto ph = acc_phase(scheme, work.data() + t*N);
+                for( size_t i=0; i<N; i++ ) {
+                    const uint64_t ev = static_cast<const Poly&>(e)[i];
+                    const int64_t want = (ev>Q/2) ? static_cast<int64_t>(ev)-static_cast<int64_t>(Q) : static_cast<int64_t>(ev);
+                    int64_t d = (ph[i] - want) % static_cast<int64_t>(Q);
+                    if( d >  static_cast<int64_t>(Q/2) ) d -= static_cast<int64_t>(Q);
+                    if( d < -static_cast<int64_t>(Q/2) ) d += static_cast<int64_t>(Q);
+                    s2 += static_cast<double>(d)*d;
+                    worst = std::max(worst, std::fabs(static_cast<double>(d)));
+                    cnt++;
+                }
+                if( wrap ) wrapped++;
+            }
+            all_ok &= (worst < static_cast<double>(Q)/16);
+        }
+        const double sigma = std::sqrt(s2/cnt), model = std::sqrt(model_var);
+        char msg[240];
+        snprintf(msg, sizeof(msg), "layer %zu (w=%zu): 4 digits x %lu outputs (%zu wrapped) select correctly; "
+                 "noise sigma %.0f vs model %.0f (ratio %.3f), max %.0f",
+                 layer, w, n, wrapped, sigma, model, sigma/model, worst);
+        check(all_ok && sigma/model>0.85 && sigma/model<1.05, msg);
+    }
+}
+
+inline void test_p2_end_to_end(AmortizedScheme& scheme)
+{
+    printf("  [p2] end to end: P2 bootstrap decrypts like the 1-bit bootstrap\n");
+    scheme.gen_bs_key_p2((Q+2)/4);
+    const uint64_t delta_q = (q+2)/4;
+    Poly f = scheme.get_sk();
+    for( int trial=0; trial<2; trial++ ) {
+        Poly pt_a = generate_random_binary(n, q);
+        Poly pt_b = generate_random_binary(n, q);
+        auto ct_a = scheme.encrypt(pt_a, delta_q);
+        auto ct_b = scheme.encrypt(pt_b, delta_q);
+        auto ct   = scheme.nand(ct_a, ct_b);
+
+        Poly bs1 = scheme.bootstrapping_ntt(ct);
+        Poly bs2 = scheme.bootstrapping_p2(ct);
+        auto ph1 = poly_mul(bs1, f, n, q);
+        auto ph2 = poly_mul(bs2, f, n, q);
+        bool same = true, correct = true;
+        double s1 = 0, s2 = 0;
+        for( size_t i=0; i<n; i++ ) {
+            const uint64_t gt = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
+            const uint64_t b1 = ((4*ph1[i] + q/2) / q) % 2;
+            const uint64_t b2 = ((4*ph2[i] + q/2) / q) % 2;
+            same &= (b1==b2);
+            correct &= (b2==gt);
+            for( int which=0; which<2; which++ ) {
+                const uint64_t phv = which ? static_cast<const Poly&>(ph2)[i] : static_cast<const Poly&>(ph1)[i];
+                int64_t e = static_cast<int64_t>(phv) - static_cast<int64_t>(delta_q*gt);
+                e %= static_cast<int64_t>(q);
+                if( e >  static_cast<int64_t>(q/2) ) e -= static_cast<int64_t>(q);
+                if( e < -static_cast<int64_t>(q/2) ) e += static_cast<int64_t>(q);
+                (which ? s2 : s1) += static_cast<double>(e)*e;
+            }
+        }
+        char msg[200];
+        snprintf(msg, sizeof(msg), "trial %d: P2 output decrypts to NAND and equals the 1-bit result "
+                 "(output sigma 1-bit %.0f, P2 %.0f)", trial, std::sqrt(s1/n), std::sqrt(s2/n));
+        check(same && correct, msg);
+    }
+}
+
+
 inline int run_all()
 {
     printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
@@ -493,6 +644,8 @@ inline int run_all()
     test_external_product(scheme);
     test_key_switch(scheme);
     test_bootstrap_bit_exact(scheme);
+    test_p2_layers(scheme);
+    test_p2_end_to_end(scheme);
 
     printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

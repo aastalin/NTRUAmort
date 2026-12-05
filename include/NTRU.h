@@ -1,6 +1,7 @@
 #ifndef NTRU_H_
 #define NTRU_H_
 
+#include <array>
 #include <cassert>
 #include <functional>
 #include "Param.h"
@@ -131,7 +132,19 @@ public:
 
 class AmortizedScheme : public NTRUScheme {
 
+public:
+    /* P2: keys of one 2-bit layer of one key coefficient (all folded, NTT form) */
+    struct P2Layer {
+        std::array<std::vector<Poly>, 4> onehot;   // EncV([digit == v])
+        std::array<std::vector<Poly>, 4> merged;   // (e + g [digit == v] f_Q(X^-1)) / f_Q; empty where unused
+    };
+
 private:
+    /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
+    std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
+    std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of an odd last 1-bit layer
+    std::vector<uint64_t> p2_ws;
+
     std::vector<std::vector<std::vector<Poly>>> bsk_pos;
     std::vector<std::vector<Poly>> bsk_sgn;
     std::vector<Poly> ksk_aut;
@@ -174,12 +187,32 @@ public:
     const std::vector<uint64_t>& get_test_vector_ntt() const { return T_ntt; }
 
     // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
+    // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT)
+    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g);
+    const uint64_t* digit_ntt(size_t j) const { return ws_dig.data() + (j-1)*N; }   // j >= 1
     void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                 const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr);
     void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
     void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                    const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {});
     Poly finalize_ntt(const uint64_t* acc);   // INTT, + Q/8, modulus switch, external key switch
+    void cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
+                        const std::vector<Poly>& bsk, const std::vector<Poly>& ksk);
+
+    /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys */
+    size_t p2_layers2() const { return (l_pos+1)/2; }    // number of 2-bit layers (first one carries the sign)
+    bool   p2_has_last() const { return (l_pos+1)%2; }   // odd number of bits: last layer is a 1-bit CMux
+    size_t p2_encv_per_coeff() const { return 6 + 7*(p2_layers2()-1) + (p2_has_last() ? 1 : 0); }
+    std::vector<Poly> encrypt_onehot(bool bit, uint64_t delta);
+    std::vector<Poly> encrypt_merged(bool bit);
+    void gen_bs_key_p2(uint64_t delta);
+    bool has_p2_keys() const { return !p2_layers.empty(); }
+    const std::vector<std::vector<P2Layer>>& get_p2_layers() const { return p2_layers; }
+    const std::vector<std::vector<Poly>>& get_p2_last() const { return p2_last; }
+    static size_t p2_digit(size_t layer, size_t gap, size_t sign_bit);   // digit of a key coefficient in a 2-bit layer
+    void p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key);
+    void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key);
+    Poly bootstrapping_p2(Poly& ct);
 
     /* bootstrapping */
     Poly scale_to_exponent(const Poly& ct) const;

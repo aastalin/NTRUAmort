@@ -154,6 +154,47 @@ inline void inner_product_lazy(uint64_t* out, const uint64_t* const* a, const ui
 }
 
 
+// P2: acc[k] = (assign ? 0 : acc[k]) + sum_{j<L} a[j][k]*b[j][k], left unreduced.
+// The caller keeps the running sum below 2^62 and reduces it with reduce_row().
+template <size_t L, bool ASSIGN>
+inline void inner_product_accum_kernel(uint64_t* acc, const uint64_t* const* a, const uint64_t* const* b, size_t len)
+{
+    const uint64_t* A[L];
+    const uint64_t* B[L];
+    for( size_t j=0; j<L; j++ ) { A[j] = a[j]; B[j] = b[j]; }
+#pragma GCC ivdep
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = ASSIGN ? 0 : acc[k];
+        for( size_t j=0; j<L; j++ ) s += mul_u32(A[j][k], B[j][k]);
+        acc[k] = s;
+    }
+}
+
+inline void inner_product_accum(uint64_t* acc, const uint64_t* const* a, const uint64_t* const* b,
+                                size_t L, size_t len, bool assign)
+{
+#define IPA_CASE(l) case l: \
+        if( assign ) inner_product_accum_kernel<l, true >(acc, a, b, len); \
+        else         inner_product_accum_kernel<l, false>(acc, a, b, len); \
+        return;
+    switch( L ) {
+        IPA_CASE(1) IPA_CASE(2) IPA_CASE(3) IPA_CASE(4) IPA_CASE(5)
+        IPA_CASE(6) IPA_CASE(7) IPA_CASE(8)
+        default: break;
+    }
+#undef IPA_CASE
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = assign ? 0 : acc[k];
+        for( size_t j=0; j<L; j++ ) s += mul_u32(a[j][k], b[j][k]);
+        acc[k] = s;
+    }
+}
+
+inline void reduce_row(uint64_t* out, const uint64_t* acc, size_t len, const LazyReducer& red) {
+    for( size_t k=0; k<len; k++ ) out[k] = red.reduce(acc[k]);
+}
+
+
 //---------------------------
 //   Gadget
 //---------------------------

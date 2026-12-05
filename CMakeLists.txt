@@ -109,9 +109,17 @@ message(STATUS "Accumulator: ACC_PARAM=${ACC_PARAM} KS_PARAM=${KS_PARAM} ACC_Q=$
 option(ENABLE_PROFILE "Enable profiling logs" OFF)
 option(ENABLE_MEMORY_CHECK "Enable memory footprint" OFF)
 option(LEGACY_BOOTSTRAP "Use the original (pre-P0) blind rotation" OFF)
+option(ENABLE_P2 "P2: 2-bit selection with shared decomposition (different key format)" OFF)
+option(P2_DERIVE_K0 "P2: derive K_0 = g - K_1 - K_2 - K_3 instead of storing it (6 noise units per layer)" OFF)
 
 if(LEGACY_BOOTSTRAP)
     add_definitions(-DLEGACY_BOOTSTRAP)
+endif()
+if(ENABLE_P2)
+    add_definitions(-DBLIND_ROTATION_P2)
+endif()
+if(P2_DERIVE_K0)
+    add_definitions(-DP2_DERIVE_K0)
 endif()
 
 if(ENABLE_PROFILE)
@@ -124,7 +132,7 @@ endif()
 
 
 include_directories(include)
-add_library(ntru_lib src/NTRU.cpp)
+add_library(ntru_lib src/NTRU.cpp src/P2.cpp)
 
 target_compile_options(ntru_lib PRIVATE
     -O3

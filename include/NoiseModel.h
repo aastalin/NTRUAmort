@@ -36,6 +36,9 @@ struct Budget {
     double E_acc0, dE_ep, E_ksaut, E_ms, E_ks;
     double blind_paper, blind_corrected;   // bracket terms, before scaling
     double E_paper, E_corrected;
+    // P2: 2-bit layers add `units` external-product noises each (4, or 6 with K_0 derived),
+    // an odd last 1-bit layer one more plus at most one automorphism key switch
+    double blind_p2 = 0, E_p2 = 0;
 };
 
 inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h, size_t lpos,
@@ -57,6 +60,16 @@ inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h,
     b.blind_corrected = b.E_acc0 + hh*static_cast<double>(lpos+1)*b.dE_ep + b.E_ksaut;
     b.E_paper     = b.scale*b.blind_paper     + b.E_ms + b.E_ks;
     b.E_corrected = b.scale*b.blind_corrected + b.E_ms + b.E_ks;
+
+    const double layers2 = static_cast<double>((lpos+1)/2);
+    const double last1   = static_cast<double>((lpos+1)%2);
+#ifdef P2_DERIVE_K0
+    const double units = 6.0;
+#else
+    const double units = 4.0;
+#endif
+    b.blind_p2 = b.E_acc0 + hh*(units*layers2 + last1)*b.dE_ep + last1*b.E_ksaut;
+    b.E_p2     = b.scale*b.blind_p2 + b.E_ms + b.E_ks;
     return b;
 }
 
@@ -76,6 +89,8 @@ inline void print(const Budget& b, uint64_t q_) {
     printf("    paper model     : sigma=%9.1f  p_fail=2^%.1f\n", std::sqrt(b.E_paper), log2_pfail(b.E_paper, q_));
     printf("    corrected model : sigma=%9.1f  p_fail=2^%.1f   (E_ksaut counted once)\n",
            std::sqrt(b.E_corrected), log2_pfail(b.E_corrected, q_));
+    printf("    P2 model        : sigma=%9.1f  p_fail=2^%.1f   (2-bit selection)\n",
+           std::sqrt(b.E_p2), log2_pfail(b.E_p2, q_));
 }
 
 }  // namespace noise
