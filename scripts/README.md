@@ -34,7 +34,7 @@ python3 scripts/noise_model.py eval --preset paper-2048 --acc 8 --two-key-sigma 
 python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉）
 ```
 
-`eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut；C++ 的 `include/NoiseModel.h` 一律這樣算，所以 n=8192 要加這個旗標才和程式的報表一致）和 `--p2-k0-derived`（K_0 載入時推出，每層 6 個單位）是文件沒有預設的選項。
+`eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut；C++ 的 `include/NoiseModel.h` 一律這樣算，所以 n=8192 要加這個旗標才和程式的報表一致）和 `--p2-k0-derived`（K_0 不儲存、用到時推出：每層 6 個單位，每個 2-bit 層少存 1 個 EncV、少 L 個乘加）是文件沒有預設的選項；`lut`、`twokey` 也接受 `--p2-k0-derived`。
 
 ## 模型（附錄公式）
 
@@ -87,7 +87,7 @@ q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相�
 
 ## 其他約定
 
-- 金鑰大小用 8-byte word 計，不含容器開銷。論文的「MB」是 MiB，而且量測時含 `sizeof(Poly)` 與 vector 開銷，約多 1%。P2 表的 BSK（約 39／34／29）等於論文實測 BSK × EncV 比 × 4/5；原始字數是 38.81／34.00／28.44 MiB。
+- 金鑰大小不含容器開銷。BSK 和 ksk_aut 用 8-byte word 計；external KSK 從 P3-B 起用 4-byte word 計（`tables` 和論文對照的那幾格仍用 8-byte）。論文的「MB」是 MiB，而且量測時含 `sizeof(Poly)` 與 vector 開銷，約多 1%。P2 表的 BSK（約 39／34／29）等於論文實測 BSK × EncV 比 × 4/5；原始字數是 38.81／34.00／28.44 MiB。
 - P2 的逐點乘加取 h(4·L_Q·a + L_Q·b)。L_Q = 4 時就是文件的 h(16a + L_Q·b)。
 - P1/P2 的 automorphism gadget 預設等於 accumulator gadget。例外是 `tables` 的 P1 表中現況那組（ς²=0.5），用論文的 aut gadget（見上一節）。
 - δ = −log2 p_acc 由大整數計算。p_acc > 1/2 時，用整數算出 (total − count)/total，再取 −log1p(−x)/ln 2，所以 p_acc 很接近 1 時也不會因相消而失準。

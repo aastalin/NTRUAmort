@@ -460,7 +460,7 @@ def ep_terms(model: str, h: int, l_pos: int, *, odd_ksaut: bool = False,
     paper     : h(l_pos+1), h l_pos
     corrected : h(l_pos+1), 1
     p2        : h(4a+b), 0   [+1 E_ksaut if odd_ksaut and b = 1; 6 instead of 4 per 2-bit
-                layer if k0_derived, i.e. K_0 = g - K_1 - K_2 - K_3 derived at load time]
+                layer if k0_derived, i.e. K_0 not stored: <g^-1(c), K_0> = c - P_1 - P_2 - P_3 at use]
     """
     bits = l_pos + 1
     if model == "paper":
@@ -546,39 +546,46 @@ def transforms_per_msg(p: Params, scheme: str) -> int:
     raise ValueError(scheme)
 
 
-def macs_per_msg(p: Params, scheme: str) -> int:
+def macs_per_msg(p: Params, scheme: str, k0_derived: bool = False) -> int:
     """Length-N pointwise multiply-accumulates per message.  legacy/P0-A: h(l_pos+1)L_Q.
     P2: 4 one-hot keys x L_Q digits per 2-bit layer, L_Q per 1-bit layer, i.e.
-    h(4 L_Q a + L_Q b), which is the doc's h(16a + L_Q b) at L_Q = 4."""
+    h(4 L_Q a + L_Q b), which is the doc's h(16a + L_Q b) at L_Q = 4; with K_0 derived at use
+    (P2_DERIVE_K0) 3 keys per 2-bit layer.  Like the doc's formula, this leaves out the monomial
+    products of the first layer and the merged-key products of wrapped candidates (the C++
+    profile counts them: e.g. 3,128 instead of 2,944 at n=2048, VAR8)."""
     if scheme in ("legacy", "p0a"):
         return p.h * p.bits * p.L_Q
     if scheme == "p2":
         a, b = p.layers
-        return p.h * (4 * p.L_Q * a + p.L_Q * b)
+        return p.h * ((3 if k0_derived else 4) * p.L_Q * a + p.L_Q * b)
     raise ValueError(scheme)
 
 
-def encv_per_coeff(p: Params, scheme: str) -> int:
+def encv_per_coeff(p: Params, scheme: str, k0_derived: bool = False) -> int:
     """EncV ciphertexts per nonzero key coefficient.  legacy/P0-A: l_pos+1.  P2: first layer
-    4 one-hot + 2 automorphism-merged, each further 2-bit layer 4 + 3, an odd 1-bit layer 1."""
+    4 one-hot + 2 automorphism-merged, each further 2-bit layer 4 + 3, an odd 1-bit layer 1;
+    one fewer per 2-bit layer with K_0 derived at use (P2_DERIVE_K0)."""
     if scheme in ("legacy", "p0a"):
         return p.bits
     a, b = p.layers
+    if k0_derived:
+        return (5 + 6 * (a - 1) if a else 0) + b
     return (6 + 7 * (a - 1) if a else 0) + b
 
 
-def bsk_bytes(p: Params, scheme: str) -> int:
+def bsk_bytes(p: Params, scheme: str, k0_derived: bool = False) -> int:
     """BSK size: h * EncV * L_Q * N 8-byte words (no container overhead)."""
-    return p.h * encv_per_coeff(p, scheme) * p.L_Q * p.N * 8
+    return p.h * encv_per_coeff(p, scheme, k0_derived) * p.L_Q * p.N * 8
 
 
 def ksk_aut_bytes(p: Params) -> int:
     return p.L_aut * p.N * 8
 
 
-def ksk_bytes(p: Params) -> int:
-    """External KSK: N * l_q polynomials of R_q (n words each)."""
-    return p.N * p.l_q * p.n * 8
+def ksk_bytes(p: Params, word_bytes: int = 4) -> int:
+    """External KSK: N * l_q polynomials of R_q, n words each; 4-byte words since P3-B (the
+    paper's sizes, compared in `tables`, are 8-byte words)."""
+    return p.N * p.l_q * p.n * word_bytes
 
 
 def ntt_cost(k: int) -> float:
@@ -1054,7 +1061,7 @@ def _tables_baseline(rep: Report) -> None:
     rows = []
     for n in NS_DOC:
         p, m = paper_params(n), PAPER_DATA[n]
-        b, k = bsk_bytes(p, "legacy") / MIB, ksk_bytes(p) / MIB
+        b, k = bsk_bytes(p, "legacy") / MIB, ksk_bytes(p, 8) / MIB
         rows.append([n, f"{b:.2f}", f"{m['bsk_mb']:.2f}", f"{m['bsk_mb'] / b:.4f}", f"{k:.2f}", f"{m['ksk_mb']:.2f}",
                      f"{m['ksk_mb'] / k:.4f}", f"{ksk_aut_bytes(p) / 1024:.0f} KiB"])
     rep.table(["n", "BSK raw MiB", "BSK paper", "ratio", "KSK raw MiB", "KSK paper", "ratio", "ksk_aut raw"], rows)
@@ -1122,7 +1129,7 @@ def _tables_p1(rep: Report) -> None:
         lq, pf, ksk = doc_sk[n]
         rep.check(f"n={n} l_q of short-KS gadget (B_q,drop)=({p.Bq},{p.drop_q})", lq, p.l_q, "exact")
         rep.check(f"n={n} short-KS p_fail", pf, noise(p).log2_pfail, "log2p")
-        rep.check(f"n={n} short-KS KSK MiB (N l_q n words)", "~" + ksk, ksk_bytes(p) / MIB, "round")
+        rep.check(f"n={n} short-KS KSK MiB (N l_q n 8-byte words)", "~" + ksk, ksk_bytes(p, 8) / MIB, "round")
     rep.info("All external-KS gadgets with the short-KS l_q (s2=8, corrected); * = closest to the doc:")
     rows = []
     for n in NS_DOC:
@@ -1379,6 +1386,8 @@ def params_from_args(a) -> Params:
 
 
 def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
+    def kd(s):
+        return s == "p2" and kw.get("k0_derived", False)
     models = ["paper", "corrected"] + (["p2"] if show_p2 else [])
     res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
     acc, acc_nl, tot = pacc(p.n, p.h, p.R)
@@ -1392,9 +1401,9 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
                for m, r in res.items()},
         counts={"external_products": ext_products_per_msg(p),
                 "transforms": {s: transforms_per_msg(p, s) for s in schemes},
-                "macs": {s: macs_per_msg(p, s) for s in schemes},
-                "encv_per_coeff": {s: encv_per_coeff(p, s) for s in schemes}},
-        sizes_mib={"bsk": {s: bsk_bytes(p, s) / MIB for s in schemes}, "ksk_aut": ksk_aut_bytes(p) / MIB,
+                "macs": {s: macs_per_msg(p, s, kd(s)) for s in schemes},
+                "encv_per_coeff": {s: encv_per_coeff(p, s, kd(s)) for s in schemes}},
+        sizes_mib={"bsk": {s: bsk_bytes(p, s, kd(s)) / MIB for s in schemes}, "ksk_aut": ksk_aut_bytes(p) / MIB,
                    "ksk": ksk_bytes(p) / MIB},
         cost_per_msg_CN={s: cost_per_msg(p, s, **({"odd_ksaut": kw.get("odd_ksaut", False)} if s == "p2" else {}))
                          for s in schemes if s != "legacy"},
@@ -1444,26 +1453,38 @@ def cmd_eval(a) -> int:
             row("NAND log2 p_fail", "erfc(thr / sqrt(2 (E_out + V_2k/4)))", lambda r: r.log2_pfail, "{:.3f}"),
         ]
     if p.msg_bits > 1:
+        one = {m: replace(r, V_2k=0.0) for m, r in res.items()}   # the same budget with one key
         rows += [
             row("LUT half box", "q/(4p)", lambda r: r.q / (4 * r.p), "{:,.1f}"),
             row("E_round", "(q/2N)^2 h/12", lambda r: r.E_round),
-            row("LUT log2 p_fail", "erfc(q/(4p) / sqrt(2 (E_out + E_round)))", lambda r: r.log2_pfail_lut(1.0), "{:.3f}"),
-            row("  sum of 2 outputs", "erfc(q/(4p) / sqrt(2 (2 E_out + E_round)))", lambda r: r.log2_pfail_lut(2.0), "{:.3f}"),
+            [f"LUT log2 p_fail", "erfc(q/(4p) / sqrt(2 (E_out + E_round)))"]
+            + [f"{one[m].log2_pfail_lut(1.0):.3f}" for m in models],
+            [f"  sum of 2 outputs", "erfc(q/(4p) / sqrt(2 (2 E_out + E_round)))"]
+            + [f"{one[m].log2_pfail_lut(2.0):.3f}" for m in models],
         ]
+        if p.tk_sigma > 0:
+            rows += [
+                row("LUT log2 p_fail, two keys", "erfc(q/(4p) / sqrt(2 (E_out + E_round + V_2k)))",
+                    lambda r: r.log2_pfail_lut(1.0), "{:.3f}"),
+            ]
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
 
     schemes = ["legacy", "p0a"] + (["p2"] if a.p2 else [])
-    print(f"\n-- counts per message (P2 layers: a={a2} two-bit, b={b2} one-bit) --")
+
+    def kd(s):
+        return s == "p2" and a.p2_k0_derived
+    print(f"\n-- counts per message (P2 layers: a={a2} two-bit, b={b2} one-bit"
+          + (", K_0 derived at use" if a.p2_k0_derived else "") + ") --")
     print_table(["quantity", *schemes], [
         ["external products h(l_pos+1)", *[f"{ext_products_per_msg(p):,}"] * len(schemes)],
         ["main-loop N-point transforms", *[f"{transforms_per_msg(p, s):,}" for s in schemes]],
-        ["length-N pointwise MACs", *[f"{macs_per_msg(p, s):,}" for s in schemes]],
-        ["EncV per nonzero key coefficient", *[f"{encv_per_coeff(p, s)}" for s in schemes]],
-        ["BSK MiB (raw words)", *[f"{bsk_bytes(p, s) / MIB:.2f}" for s in schemes]],
+        ["length-N pointwise MACs", *[f"{macs_per_msg(p, s, kd(s)):,}" for s in schemes]],
+        ["EncV per nonzero key coefficient", *[f"{encv_per_coeff(p, s, kd(s))}" for s in schemes]],
+        ["BSK MiB (raw words)", *[f"{bsk_bytes(p, s, kd(s)) / MIB:.2f}" for s in schemes]],
     ])
     print(f"ksk_aut: {ksk_aut_bytes(p) / 1024:.1f} KiB (L_aut={p.L_aut})   "
-          f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n words, l_q={p.l_q})")
+          f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n 4-byte words, l_q={p.l_q})")
 
     print("\n-- cost model per message, units of C_N = N log2 N --")
     rows = []
@@ -1746,7 +1767,7 @@ def cmd_search(a) -> int:
     lp_hi = a.lpos_max if a.lpos_max is not None else n.bit_length() - 3
     lposes = range(a.lpos_min, lp_hi + 1)
     deltas = exact_deltas(n, space.hs, lposes)
-    lq_cap = math.inf if a.max_ksk_mib is None else int(a.max_ksk_mib * MIB // (N * n * 8))
+    lq_cap = math.inf if a.max_ksk_mib is None else int(a.max_ksk_mib * MIB // (N * n * 4))
 
     @lru_cache(maxsize=None)
     def front(bits):     # external-KS gadgets, shortest first, KSK size capped by --max-ksk-mib
@@ -1933,7 +1954,8 @@ def cmd_lut(a) -> int:
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
             base = paper_params(n) if s2 is None else p1_params(n, s2)
-            for label, model, scheme, kw in (("P0", "corrected", "p0a", {}), ("P2", "p2", "p2", {"odd_ksaut": True})):
+            p2kw = {"odd_ksaut": True, "k0_derived": a.p2_k0_derived}
+            for label, model, scheme, kw in (("P0", "corrected", "p0a", {}), ("P2", "p2", "p2", p2kw)):
                 ckw = {"odd_ksaut": True} if scheme == "p2" else {}
                 ref_cost = cost_per_msg(base, scheme, **ckw)
                 for k in bits:
@@ -1979,7 +2001,8 @@ def cmd_twokey(a) -> int:
             for h in (base.h, TWO_KEY_H[n]):
                 ph = replace(base, h=h, msg_bits=a.msg_bits)
                 acc, _, tot = pacc(n, h, ph.R)
-                for label, model, kw in (("P0", "corrected", {}), ("P2", "p2", {"odd_ksaut": True})):
+                for label, model, kw in (("P0", "corrected", {}),
+                                         ("P2", "p2", {"odd_ksaut": True, "k0_derived": a.p2_k0_derived})):
                     r = noise(ph, model, **kw)
                     cells = []
                     for t in (-64.0, -100.0):
@@ -2120,7 +2143,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--sigma2", type=float, help="base KSK noise variance (default 0.5)")
     e.add_argument("--p2", action="store_true", help="also evaluate the P2 model and counts")
     e.add_argument("--p2-odd-ksaut", action="store_true", help="P2: add E_ksaut once if the last layer is 1-bit")
-    e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at load time (6 units per layer)")
+    e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at use (6 units per layer, 1 EncV less per layer)")
     e.add_argument("--msg-bits", type=int, help="P3-C: messages in Z_p, p = 2^k (default 1, the binary scheme)")
     e.add_argument("--two-key-sigma", type=float, help="P3-A: sigma_e of the F -> f_s switching key (base 2, NAF)")
     e.add_argument("--json", action="store_true")
@@ -2155,7 +2178,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--p2", action="store_true", help="P2 noise model and P2 cost")
     s.add_argument("--p2-odd-ksaut", action="store_true")
     s.add_argument("--max-delta", type=float, default=8.0, help="max -log2 p_acc (keygen effort)")
-    s.add_argument("--max-ksk-mib", type=float, help="cap on the external KSK size N*l_q*n*8 B (MiB)")
+    s.add_argument("--max-ksk-mib", type=float, help="cap on the external KSK size N*l_q*n*4 B (MiB; 32-bit words, P3-B)")
     s.add_argument("--security-csv", help="CSV with columns n,q,h,lambda0 (Lattice Estimator)")
     s.add_argument("--min-security", type=float, default=128.0)
     s.add_argument("--top", type=int, default=15)
@@ -2169,11 +2192,13 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--msg-bits", help="comma list of message bits k, p = 2^k (default 1,2,3)")
     lt.add_argument("--kappa", type=float, default=1.0,
                     help="outputs summed at the next bootstrap's input (default 1: an output read alone)")
+    lt.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
     lt.set_defaults(func=cmd_lut)
 
     tk = sub.add_parser("twokey", help="P3-A: largest switching-key noise sigma_e per set and q/sigma_e")
     tk.add_argument("--n", type=int, choices=NS_DOC)
     tk.add_argument("--msg-bits", type=int, default=1, help="P3-C message bits (default 1: NAND)")
+    tk.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
     tk.set_defaults(func=cmd_twokey)
 
     st = sub.add_parser("selftest", help="internal consistency checks")

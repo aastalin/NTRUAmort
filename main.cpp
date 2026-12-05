@@ -699,9 +699,14 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     if( !summary ) return;
     print_failure_summary(threshold, model, keys);
     if( model ) {
+        // measured output rms, the rounding to Z_2N (model) and, with two keys, the measured switch noise
+        noise::Budget b = *model;
+        const bool tk = stats_two_key.count()>0;
+        b.V_2k = tk ? stats_two_key.rms()*stats_two_key.rms() : 0.0;
         const double r = stats_bootstrap.rms();
-        printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N): 2^%.1f alone, 2^%.1f in a sum of two\n",
-               noise::log2_pfail_lut(*model, r*r, q, 1.0), noise::log2_pfail_lut(*model, r*r, q, 2.0));
+        printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N%s): 2^%.1f alone, 2^%.1f in a sum of two\n",
+               tk ? " + measured two-key switch" : "",
+               noise::log2_pfail_lut(b, r*r, q, 1.0), noise::log2_pfail_lut(b, r*r, q, 2.0));
     }
     printf("LUT outputs decrypted to the wrong value: %zu/%zu (chain restarted %zu times)\n",
            lut_wrong, lut_outputs, lut_restarts);

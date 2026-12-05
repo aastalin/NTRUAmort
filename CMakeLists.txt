@@ -113,7 +113,7 @@ if(TWO_KEY)
     add_definitions(-DTWO_KEY)
 endif()
 if(NOT TWO_KEY_SIGMA STREQUAL "")
-    if(NOT TWO_KEY_SIGMA MATCHES "^[0-9]+([.][0-9]+)?$" OR TWO_KEY_SIGMA MATCHES "^0*([.][0-9]*)?$")
+    if(NOT TWO_KEY_SIGMA MATCHES "^[1-9][0-9]*([.][0-9]+)?$")
         message(FATAL_ERROR "TWO_KEY_SIGMA must be a number >= 1 (got '${TWO_KEY_SIGMA}'): below 1 most "
                             "switching-key noise is 0, i.e. the noiseless ratio F/f_s")
     endif()
