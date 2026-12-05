@@ -205,6 +205,8 @@ public:
     size_t p2_encv_per_coeff() const { return 6 + 7*(p2_layers2()-1) + (p2_has_last() ? 1 : 0); }
     std::vector<Poly> encrypt_onehot(bool bit, uint64_t delta);
     std::vector<Poly> encrypt_merged(bool bit);
+    P2Layer make_p2_layer(size_t layer, size_t digit, uint64_t delta);   // keys of one 2-bit layer, folded
+    static double p2_layer_noise_units();                                // 4, or 6 with K_0 derived
     void gen_bs_key_p2(uint64_t delta);
     bool has_p2_keys() const { return !p2_layers.empty(); }
     const std::vector<std::vector<P2Layer>>& get_p2_layers() const { return p2_layers; }

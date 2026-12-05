@@ -71,6 +71,46 @@ std::vector<Poly> AmortizedScheme::encrypt_merged(bool bit)
     return key;
 }
 
+double AmortizedScheme::p2_layer_noise_units()
+{
+#ifdef P2_DERIVE_K0
+    return 6.0;   // K_0 = g - K_1 - K_2 - K_3 carries three noises
+#else
+    return 4.0;
+#endif
+}
+
+AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(size_t layer, size_t digit, uint64_t delta)
+{
+    P2Layer key;
+#ifdef P2_DERIVE_K0
+    for( size_t v=1; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
+    // K_0 = g - K_1 - K_2 - K_3 encrypts [digit == 0] with noise -(e_1 + e_2 + e_3);
+    // NTT of the constant g_j is g_j in every slot
+    key.onehot[0] = create_poly_vector(l_Q, N, Q);
+    for( size_t j=0; j<l_Q; j++ ) {
+        const uint64_t g = gadget_Q.mat[j] % Q;
+        uint64_t* k0 = key.onehot[0][j].get_ntt_data();
+        const uint64_t* k1 = key.onehot[1][j].get_ntt_data();
+        const uint64_t* k2 = key.onehot[2][j].get_ntt_data();
+        const uint64_t* k3 = key.onehot[3][j].get_ntt_data();
+        for( size_t i=0; i<N; i++ ) k0[i] = (g + 3*Q - k1[i] - k2[i] - k3[i]) % Q;
+        key.onehot[0][j].mark_ntt_only();
+        key.onehot[0][j].release_coeff();
+    }
+#else
+    for( size_t v=0; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
+#endif
+    // only candidates with v*w >= 1 can wrap (first layer: v0 = 1, i.e. digits 2, 3)
+    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = encrypt_merged(v==digit);
+
+    for( size_t v=0; v<4; v++ ) {
+        fold_key(key.onehot[v], gadget_Q, Q, true);
+        if( !key.merged[v].empty() ) fold_key(key.merged[v], gadget_Q, Q, true);
+    }
+    return key;
+}
+
 void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 {
     const std::vector<size_t> pos  = sparse_key_positions(f);
@@ -92,37 +132,7 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 
     for( size_t k=0; k<hamming; k++ ) {
         const size_t sign_bit = (static_cast<const Poly&>(f)[pos[k]]==1) ? 0 : 1;   // as bsk_sgn
-
-        for( size_t m=0; m<a; m++ ) {
-            P2Layer& key = p2_layers[k][m];
-            const size_t digit = p2_digit(m, gaps[k], sign_bit);
-
-#ifdef P2_DERIVE_K0
-            for( size_t v=1; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
-            // K_0 = g - K_1 - K_2 - K_3 encrypts [digit == 0] with noise -(e_1 + e_2 + e_3);
-            // NTT of the constant g_j is g_j in every slot
-            key.onehot[0] = create_poly_vector(l_Q, N, Q);
-            for( size_t j=0; j<l_Q; j++ ) {
-                const uint64_t g = gadget_Q.mat[j] % Q;
-                uint64_t* k0 = key.onehot[0][j].get_ntt_data();
-                const uint64_t* k1 = key.onehot[1][j].get_ntt_data();
-                const uint64_t* k2 = key.onehot[2][j].get_ntt_data();
-                const uint64_t* k3 = key.onehot[3][j].get_ntt_data();
-                for( size_t i=0; i<N; i++ ) k0[i] = (g + 3*Q - k1[i] - k2[i] - k3[i]) % Q;
-                key.onehot[0][j].mark_ntt_only();
-                key.onehot[0][j].release_coeff();
-            }
-#else
-            for( size_t v=0; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
-#endif
-            // only candidates with v*w >= 1 can wrap (first layer: v0 = 1, i.e. digits 2, 3)
-            for( size_t v=(m==0 ? 2 : 1); v<4; v++ ) key.merged[v] = encrypt_merged(v==digit);
-
-            for( size_t v=0; v<4; v++ ) {
-                fold_key(key.onehot[v], gadget_Q, Q, true);
-                if( !key.merged[v].empty() ) fold_key(key.merged[v], gadget_Q, Q, true);
-            }
-        }
+        for( size_t m=0; m<a; m++ ) p2_layers[k][m] = make_p2_layer(m, p2_digit(m, gaps[k], sign_bit), delta);
 
         if( p2_has_last() ) {
             const bool bit = (gaps[k] >> (l_pos-1)) & 1;

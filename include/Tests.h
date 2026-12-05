@@ -519,18 +519,6 @@ inline void random_accumulators(AmortizedScheme& scheme, uint64_t* acc, std::vec
     }
 }
 
-inline AmortizedScheme::P2Layer p2_test_key(AmortizedScheme& scheme, size_t layer, size_t digit)
-{
-    AmortizedScheme::P2Layer key;
-    for( size_t v=0; v<4; v++ ) key.onehot[v] = scheme.encrypt_onehot(v==digit, (Q+2)/4);
-    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = scheme.encrypt_merged(v==digit);
-    for( size_t v=0; v<4; v++ ) {
-        AmortizedScheme::fold_key(key.onehot[v], scheme.gadget_Q, Q, true);
-        if( !key.merged[v].empty() ) AmortizedScheme::fold_key(key.merged[v], scheme.gadget_Q, Q, true);
-    }
-    return key;
-}
-
 inline void test_p2_layers(AmortizedScheme& scheme)
 {
     printf("  [p2] one layer: every output has the phase of the selected candidate (+ noise)\n");
@@ -539,7 +527,9 @@ inline void test_p2_layers(AmortizedScheme& scheme)
     std::vector<Poly> msgs;
     random_accumulators(scheme, acc.data(), msgs, gen);
 
-    const double model_var = 4.0*static_cast<double>(N)*acc_noise.variance()*noise::gadget_gamma2_sum(scheme.gadget_Q);
+    // per-layer noise: 4 external products (6 with K_0 derived), N s2 sum gamma_j^2 each
+    const double model_var = AmortizedScheme::p2_layer_noise_units()*static_cast<double>(N)*acc_noise.variance()
+                           * noise::gadget_gamma2_sum(scheme.gadget_Q);
     Poly scaled(n, q);
     for( size_t s=0; s<n; s++ ) scaled[s] = gen() % (2*N+1);
 
@@ -549,7 +539,7 @@ inline void test_p2_layers(AmortizedScheme& scheme)
         double s2 = 0, worst = 0;
         size_t cnt = 0, wrapped = 0;
         for( size_t digit=0; digit<4; digit++ ) {
-            auto key = p2_test_key(scheme, layer, digit);
+            auto key = scheme.make_p2_layer(layer, digit, (Q+2)/4);
             std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
             if( layer==0 ) scheme.p2_layer0(work.data(), scaled, key);
             else           scheme.p2_layer2(work.data(), layer, key);
