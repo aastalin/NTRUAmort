@@ -176,6 +176,17 @@ Poly NTRUScheme::decrypt(Poly& ct, uint64_t delta)
     return res;
 }
 
+Poly NTRUScheme::decrypt_msg(Poly& ct, uint64_t p)
+{
+    auto res = poly_mul(ct, f, *engine_q, n, q);
+    for( size_t i=0; i<res.size(); i++ ) {
+        // round(2p phase / q) mod 2p
+        const unsigned __int128 num = static_cast<unsigned __int128>(res[i])*(4*p) + q;
+        res[i] = static_cast<uint64_t>(num / (2*q)) % (2*p);
+    }
+    return res;
+}
+
 Poly NTRUScheme::nand(Poly& a, Poly&b)
 {
     assert(a.size()==b.size());
@@ -499,12 +510,13 @@ void AmortizedScheme::gen_sk_key()
 
     while( true ) {
         generate_random_ternary(f_acc);
-        f_acc *= 4; f_acc[0] += 1;
+        f_acc *= 2*msg_p; f_acc[0] += 1;   // P3-C: f_Q = 1 + 2p f' (p = 2: 1 + 4f', the binary scheme)
         if( !find_inverse(inv_ptr, f_acc, *engine_Q, workspace, N, Q) ) continue;
         f_acc.inverse_ntt_to_coeff(engine_Q.get());
         finv_acc.inverse_ntt_to_coeff(engine_Q.get());
         break;
     }
+    acc_key_ready = true;
 }
 
 void AmortizedScheme::gen_bs_key(uint64_t delta)
@@ -728,7 +740,7 @@ Poly AmortizedScheme::bootstrapping(Poly& ct)
 #endif
 }
 
-Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
+Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
@@ -736,7 +748,8 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
 
     Poly scaled = scale_to_exponent(ct);
 
-    std::vector<Poly> ACC(n, T);
+    std::vector<Poly> ACC(n, tv);
+    for( size_t k=first_wrapping_acc(); k<n; k++ ) ACC[k] = tv_wrap;
     std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
     std::vector<Poly> buf = create_poly_vector(n, N, Q);
 
@@ -750,7 +763,7 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
         PROF_CAT(prof::CAT_EXTKS);
         PROF_SEG(prof::SEG_MOVE);
         for( size_t k=0; k<n; k++ ) {
-            ACC[k] += Q_div_8;
+            ACC[k] += offset;
             modulusSwitching(res[k], ACC[k], q);
         }
     }
@@ -941,7 +954,7 @@ void AmortizedScheme::cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t 
     }
 }
 
-Poly AmortizedScheme::finalize_ntt(const uint64_t* acc)
+Poly AmortizedScheme::finalize_ntt(const uint64_t* acc, uint64_t offset)
 {
     std::vector<Poly> res = create_poly_vector(n, N, q);
     Poly coeff(N, Q);
@@ -954,13 +967,13 @@ Poly AmortizedScheme::finalize_ntt(const uint64_t* acc)
         }
         PROF_CAT(prof::CAT_EXTKS);
         PROF_SEG(prof::SEG_MOVE);
-        coeff += Q_div_8;
+        coeff += offset;
         modulusSwitching(res[k], coeff, q);
     }
     return keySwitching(res);
 }
 
-Poly AmortizedScheme::bootstrapping_ntt(Poly& ct)
+Poly AmortizedScheme::bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
@@ -971,13 +984,105 @@ Poly AmortizedScheme::bootstrapping_ntt(Poly& ct)
     intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(n*N);
     uint64_t* acc = acc_mem.data();
     uint64_t* buf = buf_mem.data();
-    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, T_ntt.data(), N*sizeof(uint64_t));
+    const size_t wrap = first_wrapping_acc();
+    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
 
     for( size_t k=0; k<hamming; k++ ) {
         sign_rotate_ntt(acc, scaled, bsk_sgn[k]);
         mpmul_ntt(acc, buf, bsk_pos[k], ksk_aut);
     }
-    return finalize_ntt(acc);
+    return finalize_ntt(acc, offset);
+}
+
+
+//---------------------------
+//   P3-C: multi-bit LUT
+//---------------------------
+//
+// Message m in Z_p (p = 2^k) with a padding bit: the base-ring phase is m q/(2p) + e with
+// |e| < q/(4p). Scaled to Z_2N it is m N/p (+ noise): a box of N/p exponents per message.
+// After the blind rotation the accumulator of slot K holds tv X^e, e the scaled phase of slot K,
+// so the constant coefficient c(e) = (tv X^e)_0 is the looked-up value; c(e + N) = -c(e).
+//
+// Wrapping: the accumulator that ends at slot K < s_max (s_max the highest position of f) starts
+// at index K + n - s_max. It receives the wrapped terms W first, then the automorphism aut
+// (X -> X^-1, with the key switch), then the other terms U; its phase exponent is e = U - W.
+// Started from tv it would end as aut(tv X^W) X^U = aut(tv X^-e), whose constant coefficient is
+// c(-e). Those accumulators therefore start from tv_wrap = aut(tv) and end as
+// aut(aut(tv) X^W) X^U = tv X^e. The NAND test vector is even (c(-e) = c(e)), which is why the
+// binary scheme never needed this; it still starts every accumulator from T (bit-exact).
+//
+// Every tv coefficient is an odd multiple of Q/(4p) and the offset Q/(4p) is added to every
+// coefficient at the end, so each coefficient of the final message is a multiple of Q/(2p)
+// whatever sign the rotations gave it. With f_Q = 1 + 2p f' the f' part then vanishes mod Q (up
+// to rounding), as Q/8 and f_Q = 1 + 4f' do for p = 2.
+//   e in [0, N - box/2) : L(round(e/box)) Q/(2p) - offset
+//   e in [N - box/2, N) : offset - L(0) Q/(2p), so that e + N (phases just below 0, message 0)
+//                         reads L(0) Q/(2p) - offset
+// The rest of [N - box/2, 2N - box/2) is the padding half of the circle (phase >= q/2 - q/(4p)):
+// it gives some multiple of Q/(2p), not a table entry.
+
+void AmortizedScheme::set_message_modulus(uint64_t p)
+{
+    if( acc_key_ready ) throw std::runtime_error("set_message_modulus() must come before gen_sk_key() (f_Q = 1 + 2p f')");
+    if( p<2 || (p & (p-1)) || p>N/2 ) throw std::runtime_error("message modulus p must be a power of two in [2, N/2]");
+    msg_p = p;
+}
+
+AmortizedScheme::Lut AmortizedScheme::make_lut(const std::vector<uint64_t>& table) const
+{
+    const uint64_t p = msg_p;
+    if( table.size()!=p ) throw std::runtime_error("make_lut: the table needs p entries");
+    for( auto v : table ) if( v>=p ) throw std::runtime_error("make_lut: table values must be < p");
+
+    // round(Q t / (4p)) mod Q for odd t (no ties: Q t is odd and 4p is even)
+    auto odd_multiple = [&](int64_t t) -> uint64_t {
+        const uint64_t a = static_cast<uint64_t>(t<0 ? -t : t);
+        const uint64_t r = static_cast<uint64_t>((static_cast<unsigned __int128>(Q)*a + 2*p) / (4*p)) % Q;
+        return (t<0 && r) ? Q-r : r;
+    };
+
+    const size_t box = N/p, half = box/2;
+    std::vector<uint64_t> c(N);
+    for( size_t e=0; e<N; e++ ) {
+        c[e] = (e+half < N) ? odd_multiple(2*static_cast<int64_t>(table[(e+half)/box]) - 1)
+                            : odd_multiple(1 - 2*static_cast<int64_t>(table[0]));
+    }
+
+    Lut lut;
+    lut.p = p;
+    lut.table = table;
+    lut.tv = Poly(N, Q);
+    lut.tv[0] = c[0];                                                // (tv X^0)_0 = tv_0
+    for( size_t j=1; j<N; j++ ) lut.tv[j] = c[N-j] ? Q-c[N-j] : 0;   // (tv X^e)_0 = -tv_{N-e}
+    lut.tv_ntt.assign(N, 0);
+    engine_Q->ComputeForward(lut.tv_ntt.data(), static_cast<const Poly&>(lut.tv).data(), 1, 1);
+    lut.tv_wrap = helper::automorphism(lut.tv, -1);
+    lut.tv_wrap_ntt.assign(N, 0);
+    engine_Q->ComputeForward(lut.tv_wrap_ntt.data(), static_cast<const Poly&>(lut.tv_wrap).data(), 1, 1);
+    lut.offset = (Q + 2*p) / (4*p);                                  // round(Q/(4p))
+    return lut;
+}
+
+size_t AmortizedScheme::first_wrapping_acc() const
+{
+    const auto pos = sparse_key_positions(f);   // decreasing; the gaps sum to pos[0] = s_max
+    if( pos.empty() ) throw std::runtime_error("first_wrapping_acc: no secret key");
+    return n - pos[0];
+}
+
+Poly AmortizedScheme::bootstrapping_lut(Poly& ct, const Lut& lut)
+{
+    if( lut.p!=msg_p || lut.tv_ntt.size()!=N ) {
+        throw std::runtime_error("bootstrapping_lut: the LUT was made for another message modulus");
+    }
+#if defined(LEGACY_BOOTSTRAP)
+    return bootstrapping_legacy(ct, lut);
+#elif defined(BLIND_ROTATION_P2)
+    return bootstrapping_p2(ct, lut);
+#else
+    return bootstrapping_ntt(ct, lut);
+#endif
 }
 
 void AmortizedScheme::autKeySwitching(Poly& res, Poly& ct)

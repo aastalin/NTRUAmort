@@ -13,6 +13,9 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   key sizes and the post-P0-A cost model
 * the exact acceptance probability p_acc of the keygen rejection rule and delta = -log2 p_acc
 * a joint-search scaffold and the inputs for the security estimators
+* P3-C (multi-bit LUT, messages in Z_p, f_Q = 1 + 2p f'): the f'-dependent terms with
+  Var(2p f'_i) = 4p^2 v, the LUT failure probability (half box q/(4p), plus the rounding of the
+  input to Z_2N), and the external key-switch gadget each p needs (`lut`)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -23,6 +26,7 @@ Subcommands (run `noise_model.py <cmd> -h` for the options):
     pacc              exact p_acc and delta of the rejection rule (+ the C++ experiment table)
     search            joint parameter search scaffold (P1 "重跑 joint search")
     estimator-inputs  ready-to-paste Sage snippets and a record template
+    lut               P3-C: noise and p_fail of 2^k-message lookup tables, and the KS gadget they need
     selftest          internal consistency checks of this script
 """
 
@@ -246,6 +250,11 @@ class Params:
     N: int = N_ACC
     v: float = V_FPRIME
     sigma2: float = SIGMA2_BASE
+    msg_bits: int = 1            # P3-C: messages in Z_p, p = 2^msg_bits (1 = the binary scheme)
+
+    @property
+    def p_msg(self) -> int:
+        return 1 << self.msg_bits
 
     @property
     def l_q(self) -> int:
@@ -304,6 +313,8 @@ class Params:
             raise InputError(f"need l_pos >= 0 (got {self.l_pos})")
         if min(self.s2, self.v, self.sigma2) < 0:
             raise InputError(f"variances must be >= 0 (got s2={self.s2:g}, v={self.v:g}, sigma2={self.sigma2:g})")
+        if not 1 <= self.msg_bits or self.p_msg > self.N // 2:
+            raise InputError(f"need 1 <= msg_bits and p = 2^msg_bits <= N/2 (got msg_bits={self.msg_bits})")
         for what, ws in (("accumulator", self.acc_widths), ("automorphism", self.aut_widths)):
             if not ws or min(ws) < 1:
                 raise InputError(f"{what} gadget needs at least one digit, every width >= 1 (got {ws})")
@@ -393,14 +404,16 @@ class Noise:
     model: str
     q: int
     scale: float          # (q/Q)^2
-    E_acc0: float         # 4 N v
+    E_acc0: float         # 4 N v  (P3-C: p^2 N v)
     dE_ep: float          # N s2 sum_j gamma2(w_j)
     n_ep: int             # number of dE_ep terms
     E_ksaut: float        # N s2 sum_j gamma2(w_aut_j)
     n_aut: int            # number of E_ksaut terms
-    E_ms: float           # 1 + 16 N v
+    E_ms: float           # 1 + 16 N v  (P3-C: 1 + 4p^2 N v)
     E_ks_gadget: float    # n N l_q gamma2(log2 B_q) sigma^2
-    E_ks_round: float     # N 4^drop/12 * 16 v
+    E_ks_round: float     # N 4^drop/12 * 16 v  (P3-C: * 4p^2 v)
+    p: int = 2            # P3-C message modulus
+    E_round: float = 0.0  # P3-C: rounding of the input phase to Z_2N, (q/2N)^2 h/12
 
     @property
     def bracket(self) -> float:
@@ -426,6 +439,11 @@ class Noise:
     def log2_pfail(self) -> float:
         return log2_pfail(self.q, self.E_out)
 
+    def log2_pfail_lut(self, kappa: float = 1.0) -> float:
+        """P3-C: an output read by the next bootstrap alone (kappa = 1) or in a sum of kappa
+        outputs fails when the input error leaves half a box: erfc(q/(4p) / sqrt(2 (kappa E_out + E_round)))."""
+        return log2_erfc(self.q / (4 * self.p) / math.sqrt(2.0 * (kappa * self.E_out + self.E_round)))
+
 
 def ep_terms(model: str, h: int, l_pos: int, *, odd_ksaut: bool = False,
              k0_derived: bool = False) -> tuple[int, int]:
@@ -447,20 +465,24 @@ def ep_terms(model: str, h: int, l_pos: int, *, odd_ksaut: bool = False,
     raise ValueError(f"unknown model {model!r}")
 
 
-def E_ks_terms(n: int, N: int, l_q: int, Bq: int, drop: int, sigma2: float, v: float) -> tuple[float, float]:
-    """External key switch: (gadget part n N l_q gamma2 sigma^2, rounding part N 4^drop/12 16 v)."""
-    return n * N * l_q * gamma2(log2_pow2(Bq)) * sigma2, N * (4 ** drop / 12) * 16 * v
+def E_ks_terms(n: int, N: int, l_q: int, Bq: int, drop: int, sigma2: float, v: float,
+               p_msg: int = 2) -> tuple[float, float]:
+    """External key switch: (gadget part n N l_q gamma2 sigma^2, rounding part N 4^drop/12 16 v);
+    with messages in Z_p the rounding part multiplies Var(2p f'_i) = 4p^2 v instead of 16 v."""
+    return n * N * l_q * gamma2(log2_pow2(Bq)) * sigma2, N * (4 ** drop / 12) * 4 * p_msg * p_msg * v
 
 
 def noise(p: Params, model: str = "corrected", *, odd_ksaut: bool = False,
           k0_derived: bool = False) -> Noise:
     """Output-noise budget of p under the paper / corrected (P0-C) / P2 model."""
     n_ep, n_aut = ep_terms(model, p.h, p.l_pos, odd_ksaut=odd_ksaut, k0_derived=k0_derived)
-    ks_g, ks_r = E_ks_terms(p.n, p.N, p.l_q, p.Bq, p.drop_q, p.sigma2, p.v)
-    return Noise(model=model, q=p.q, scale=(p.q / p.Q) ** 2, E_acc0=4 * p.N * p.v,
+    ks_g, ks_r = E_ks_terms(p.n, p.N, p.l_q, p.Bq, p.drop_q, p.sigma2, p.v, p.p_msg)
+    fv = 4 * p.p_msg * p.p_msg * p.v          # Var(2p f'_i): 16 v for the binary scheme
+    return Noise(model=model, q=p.q, scale=(p.q / p.Q) ** 2, E_acc0=p.N * fv / 4,
                  dE_ep=p.N * p.s2 * sum(map(gamma2, p.acc_widths)), n_ep=n_ep,
                  E_ksaut=p.N * p.s2 * sum(map(gamma2, p.aut_widths)), n_aut=n_aut,
-                 E_ms=1 + 16 * p.N * p.v, E_ks_gadget=ks_g, E_ks_round=ks_r)
+                 E_ms=1 + p.N * fv, E_ks_gadget=ks_g, E_ks_round=ks_r,
+                 p=p.p_msg, E_round=(p.q / (2 * p.N)) ** 2 * p.h / 12)
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +981,18 @@ def min_lq(p: Params, model: str, target: float, bases=KS_BASES, **kw):
     return best
 
 
+def min_lq_lut(p: Params, model: str, target: float, kappa: float = 1.0, bases=KS_BASES, **kw):
+    """P3-C: smallest external-KS gadget length l_q meeting the LUT target (see min_lq)."""
+    best = None
+    for B in bases:
+        for drop in range((p.q - 1).bit_length()):
+            pp = replace(p, Bq=B, drop_q=drop)
+            v = noise(pp, model, **kw).log2_pfail_lut(kappa)
+            if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
+                best = (pp.l_q, B, drop, v)
+    return best
+
+
 # ---------------------------------------------------------------------------
 # tables
 # ---------------------------------------------------------------------------
@@ -1297,6 +1331,9 @@ def params_from_args(a) -> Params:
         p = replace(p, drop_q=a.drop)
     if a.Bq is not None or a.drop is not None:
         mods.append(f"KS gadget ({p.Bq},{p.drop_q})")
+    if getattr(a, "msg_bits", None) is not None and a.msg_bits != p.msg_bits:
+        p = replace(p, msg_bits=a.msg_bits)
+        mods.append(f"LUT on Z_{p.p_msg}")
     p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
     p.check()
     return p
@@ -1311,7 +1348,9 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
         params=asdict(p) | {"l_q": p.l_q, "L_Q": p.L_Q, "L_aut": p.L_aut, "R_pos": p.R},
         warnings=p.warnings(),
         noise={m: asdict(r) | {"bracket": r.bracket, "E_br": r.E_br, "E_ks": r.E_ks, "E_out": r.E_out,
-                               "sigma": r.sigma, "log2_pfail": r.log2_pfail} for m, r in res.items()},
+                               "sigma": r.sigma, "log2_pfail": r.log2_pfail,
+                               "log2_pfail_lut": r.log2_pfail_lut(1.0), "log2_pfail_lut_sum2": r.log2_pfail_lut(2.0)}
+               for m, r in res.items()},
         counts={"external_products": ext_products_per_msg(p),
                 "transforms": {s: transforms_per_msg(p, s) for s in schemes},
                 "macs": {s: macs_per_msg(p, s) for s in schemes},
@@ -1342,23 +1381,31 @@ def cmd_eval(a) -> int:
     def row(label, formula, fn, fmt="{:,.1f}"):
         return [label, formula] + [fmt.format(fn(res[m])) for m in models]
 
+    fv = "16 v" if p.msg_bits == 1 else f"4p^2 v, p={p.p_msg}"
     rows = [
         row("(q/Q)^2", "", lambda r: r.scale, "{:.6g}"),
-        row("E_ACC0", "4 N v", lambda r: r.E_acc0),
+        row("E_ACC0", "4 N v" if p.msg_bits == 1 else "p^2 N v", lambda r: r.E_acc0),
         row("dE_ep", "N s2 sum_j gamma2(w_j)", lambda r: r.dE_ep),
         row("  # dE_ep terms", "h(l_pos+1) | h(l_pos+1) | h(4a+b)", lambda r: r.n_ep, "{:,}"),
         row("E_ksaut", "N s2 sum_j gamma2(w_aut_j)", lambda r: r.E_ksaut),
         row("  # E_ksaut terms", "h l_pos | 1 | 0 (1: odd layer + --p2-odd-ksaut)", lambda r: r.n_aut, "{:,}"),
         row("bracket", "E_ACC0 + #ep dE_ep + #aut E_ksaut", lambda r: r.bracket),
         row("(q/Q)^2 bracket", "blind rotation, scaled to q", lambda r: r.E_br),
-        row("E_ms", "1 + 16 N v", lambda r: r.E_ms),
+        row("E_ms", f"1 + N ({fv})", lambda r: r.E_ms),
         row("E_ks gadget", "n N l_q gamma2(log2 B_q) sigma^2", lambda r: r.E_ks_gadget),
-        row("E_ks rounding", "N 4^drop/12 * 16 v", lambda r: r.E_ks_round),
+        row("E_ks rounding", f"N 4^drop/12 * {fv}", lambda r: r.E_ks_round),
         row("E_out", "", lambda r: r.E_out),
         row("sigma", "sqrt(E_out)", lambda r: r.sigma),
         row("threshold", "q/16 - 5/4", lambda r: threshold(p.q)),
         row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: r.log2_pfail, "{:.3f}"),
     ]
+    if p.msg_bits > 1:
+        rows += [
+            row("LUT half box", "q/(4p)", lambda r: r.q / (4 * r.p), "{:,.1f}"),
+            row("E_round", "(q/2N)^2 h/12", lambda r: r.E_round),
+            row("LUT log2 p_fail", "erfc(q/(4p) / sqrt(2 (E_out + E_round)))", lambda r: r.log2_pfail_lut(1.0), "{:.3f}"),
+            row("  sum of 2 outputs", "erfc(q/(4p) / sqrt(2 (2 E_out + E_round)))", lambda r: r.log2_pfail_lut(2.0), "{:.3f}"),
+        ]
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
 
@@ -1776,6 +1823,54 @@ def cmd_estimator_inputs(a) -> int:
 # selftest
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# lut (P3-C)
+# ---------------------------------------------------------------------------
+
+LUT_ACCS = (("paper", None), ("VAR2", 2.0), ("VAR4", 4.0), ("VAR8", 8.0))
+
+
+def cmd_lut(a) -> int:
+    """P3-C: lookup tables on Z_p, p = 2^k. For each base ring, accumulator set and blind
+    rotation (P0 = 1-bit CMux, corrected model; P2 with E_ksaut once for an odd last layer):
+    sigma and p_fail with the preset external-KS gadget, and the shortest KS gadget reaching
+    2^-64 / 2^-100 with its cost per message relative to the binary scheme on the same set.
+    k = 1 rows use the NAND formula (q/16 - 5/4); k >= 2 rows the LUT one (half box q/(4p),
+    kappa outputs summed, plus the rounding of the input to Z_2N)."""
+    ns = [a.n] if a.n else list(NS_DOC)
+    bits = parse_int_list(a.msg_bits) if a.msg_bits else [1, 2, 3]
+    targets = (-64.0, -100.0)
+    rows = []
+    for n in ns:
+        for acc_name, s2 in LUT_ACCS:
+            base = paper_params(n) if s2 is None else p1_params(n, s2)
+            for label, model, scheme, kw in (("P0", "corrected", "p0a", {}), ("P2", "p2", "p2", {"odd_ksaut": True})):
+                ckw = {"odd_ksaut": True} if scheme == "p2" else {}
+                ref_cost = cost_per_msg(base, scheme, **ckw)
+                for k in bits:
+                    p = replace(base, msg_bits=k)
+                    p.check()
+                    r = noise(p, model, **kw)
+                    lp = r.log2_pfail_lut(a.kappa) if k > 1 else r.log2_pfail
+                    cells = []
+                    for t in targets:
+                        best = min_lq_lut(p, model, t, a.kappa, **kw) if k > 1 else min_lq(p, model, t, **kw)
+                        if best is None:
+                            cells.append("unreachable")
+                            continue
+                        l, B, drop, v = best
+                        c = cost_per_msg(replace(p, Bq=B, drop_q=drop), scheme, **ckw)
+                        cells.append(f"l_q={l} ({B},{drop}) {v:.0f} cost {c / ref_cost:.3f}x")
+                    rows.append([str(n), acc_name, label, str(p.p_msg), f"{r.sigma:,.0f}",
+                                 f"{p.q / (4 * p.p_msg) if k > 1 else threshold(p.q):,.0f}",
+                                 f"({p.Bq},{p.l_q},{p.drop_q}) {lp:.1f}", *cells])
+    print(f"P3-C lookup tables (kappa={a.kappa:g}; k=1 rows: binary NAND formula). Cost: the model of the appendix "
+          f"per message, relative to the binary scheme with the preset KS gadget on the same set.")
+    print_table(["n", "acc", "BR", "p", "sigma", "threshold", "preset KS (B,l_q,drop) log2 p_fail",
+                 "for 2^-64", "for 2^-100"], rows)
+    return 0
+
+
 def cmd_selftest(a) -> int:
     fails = []
 
@@ -1825,6 +1920,14 @@ def cmd_selftest(a) -> int:
         expect(False, "preprocessor: unsupported condition raises")
     except ValueError:
         expect(True, "preprocessor: unsupported condition raises")
+    for n in NS_DOC:   # P3-C: msg_bits = 1 is the binary model, and p scales the three f' terms by p^2/4
+        b1, b2_ = noise(paper_params(n)), noise(replace(paper_params(n), msg_bits=2))
+        expect(b1.E_acc0 == 4 * N_ACC * V_FPRIME and b1.E_ms == 1 + 16 * N_ACC * V_FPRIME,
+               f"n={n} msg_bits=1: E_ACC0 = 4Nv, E_ms = 1 + 16Nv")
+        expect(abs(b2_.E_acc0 - 4 * b1.E_acc0) < 1e-6 and abs(b2_.E_ks_round - 4 * b1.E_ks_round) < 1e-6
+               and b2_.E_ks_gadget == b1.E_ks_gadget, f"n={n} p=4: f' terms x4, KS gadget term unchanged")
+    expect(round(noise(replace(paper_params(2048), msg_bits=2), "corrected").sigma) == 6589,
+           "n=2048 p=4 corrected sigma == C++ NoiseModel.h (6589, printed by the [lut] test)")
     for n in NS_DOC:
         p = p1_params(n, 8.0)
         a2, b2 = p.layers
@@ -1878,6 +1981,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--p2", action="store_true", help="also evaluate the P2 model and counts")
     e.add_argument("--p2-odd-ksaut", action="store_true", help="P2: add E_ksaut once if the last layer is 1-bit")
     e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at load time (6 units per layer)")
+    e.add_argument("--msg-bits", type=int, help="P3-C: messages in Z_p, p = 2^k (default 1, the binary scheme)")
     e.add_argument("--json", action="store_true")
     e.set_defaults(func=cmd_eval)
 
@@ -1918,6 +2022,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     x = sub.add_parser("estimator-inputs", help="Sage snippets and a record template for the estimators")
     x.set_defaults(func=cmd_estimator_inputs)
+
+    lt = sub.add_parser("lut", help="P3-C: 2^k-message lookup tables: noise, p_fail and the KS gadget they need")
+    lt.add_argument("--n", type=int, choices=NS_DOC)
+    lt.add_argument("--msg-bits", help="comma list of message bits k, p = 2^k (default 1,2,3)")
+    lt.add_argument("--kappa", type=float, default=1.0,
+                    help="outputs summed at the next bootstrap's input (default 1: an output read alone)")
+    lt.set_defaults(func=cmd_lut)
 
     st = sub.add_parser("selftest", help="internal consistency checks")
     st.set_defaults(func=cmd_selftest)

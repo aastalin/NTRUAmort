@@ -1,8 +1,10 @@
 #ifndef UTIL_H_
 #define UTIL_H_
 
+#include <algorithm>
 #include <cmath>
 #include <random>
+#include <vector>
 #include <chrono>
 #include <optional>
 #include <hexl/hexl.hpp>
@@ -156,6 +158,29 @@ inline Poly generate_random_binary(size_t size, uint64_t mod) {
 
     for( size_t i=0; i<size; i++ ) poly[i] = dist(gen);
     return poly;
+}
+
+// P3-C: random messages in Z_p, and random lookup tables Z_p -> Z_p (a permutation keeps the
+// messages of a chain of bootstraps uniform)
+inline Poly generate_random_message(size_t size, uint64_t mod, uint64_t p) {
+    Poly poly(size, mod);
+    static std::mt19937_64 gen(std::random_device{}());
+    std::uniform_int_distribution<uint64_t> dist(0, p-1);
+    for( size_t i=0; i<size; i++ ) poly[i] = dist(gen);
+    return poly;
+}
+
+inline std::vector<uint64_t> random_lut_table(uint64_t p, bool permutation) {
+    static std::mt19937_64 gen(std::random_device{}());
+    std::vector<uint64_t> t(p);
+    if( permutation ) {
+        for( uint64_t i=0; i<p; i++ ) t[i] = i;
+        std::shuffle(t.begin(), t.end(), gen);
+    } else {
+        std::uniform_int_distribution<uint64_t> dist(0, p-1);
+        for( auto& v : t ) v = dist(gen);
+    }
+    return t;
 }
 
 inline void generate_random_ternary(Poly& poly) {

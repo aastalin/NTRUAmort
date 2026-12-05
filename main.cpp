@@ -16,6 +16,13 @@ const int iter = BENCH_ITERS;   // timed bootstraps per BOOTSTRAP run (cmake -DB
 #ifndef FAIL_TRIALS
 #define FAIL_TRIALS 100
 #endif
+
+// P3-C: message bits k (cmake -DMSG_BITS=k). 1 = the binary NAND experiments; k >= 2 = lookup
+// tables on Z_p, p = 2^k, with a padding bit
+#ifndef MSG_BITS
+#define MSG_BITS 1
+#endif
+const uint64_t MSG_P = uint64_t(1) << MSG_BITS;
 const char* BOLD_CYAN  = "\033[1;36m";
 const char* BOLD_WHITE = "\033[1;37m";
 const char* BR_YELLOW  = "\033[93m";
@@ -190,6 +197,10 @@ void print_parameter_report(AmortizedScheme& scheme)
 #else
     printf("  blind rotation: P0 (NTT-domain accumulators, 1-bit CMux), %zu EncV per key coefficient\n", l_pos+1);
 #endif
+#if MSG_BITS > 1
+    printf("  messages (P3-C): Z_%lu with a padding bit, phase m q/(2p); accumulator key f_Q = 1 + %lu f'\n",
+           scheme.message_modulus(), 2*scheme.message_modulus());
+#endif
 
     const double MiB = 1024.0*1024.0;
     const double ct_b   = static_cast<double>(n)*8;
@@ -205,12 +216,21 @@ void print_parameter_report(AmortizedScheme& scheme)
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, (bsk_b+aut_b+ksk_b)/MiB);
 
     auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                               acc_noise.variance());
+                               acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
     noise::print(model, q);
 #if defined(BLIND_ROTATION_P2)
-    const double lp = noise::log2_pfail(model.E_p2, q);
+    const double E_build = model.E_p2;
+    const char* model_name = "P2 model";
 #else
-    const double lp = noise::log2_pfail(model.E_corrected, q);
+    const double E_build = model.E_corrected;
+    const char* model_name = "corrected model";
+#endif
+#if MSG_BITS > 1
+    noise::print_lut(model, E_build, q, model_name);
+    const double lp = noise::log2_pfail_lut(model, E_build, q, 1.0);
+#else
+    (void)model_name;
+    const double lp = noise::log2_pfail(E_build, q);
 #endif
     if( lp > -64.0 ) {
         printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
@@ -244,6 +264,7 @@ void benchmark_amortized_bootstrapping()
     printf("\n%s%s%s\n", BR_YELLOW, "Key Generation ...", RESET);
 
     auto t0 = timer.GetElapsedMicroseconds();
+    scheme.set_message_modulus(MSG_P);
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
     scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
@@ -266,6 +287,24 @@ void benchmark_amortized_bootstrapping()
 
     printf("\n%s%s%s\n", BR_YELLOW, "Sampling ...", RESET);
 
+#if MSG_BITS > 1
+    // P3-C: random messages in Z_p and a random lookup table
+    (void)delta_q;
+    const uint64_t delta_m = AmortizedScheme::msg_delta(q, MSG_P);
+    Poly pt = generate_random_message(n, q, MSG_P);
+    const auto lut = scheme.make_lut(random_lut_table(MSG_P, false));
+    printf("  LUT on Z_%lu:", MSG_P);
+    for( auto v : lut.table ) printf(" %lu", v);
+    printf("\n");
+
+    Poly gt(n, q);
+    for( size_t i=0; i<n; i++ ) gt[i] = lut.table[pt[i]];
+
+    auto t2 = timer.GetElapsedMicroseconds();
+    auto out = scheme.encrypt(pt, delta_m);
+    auto t3 = timer.GetElapsedMicroseconds();
+    auto t4 = t3;
+#else
     Poly pt_a = generate_random_binary(n, q);
     Poly pt_b = generate_random_binary(n, q);
 
@@ -279,6 +318,7 @@ void benchmark_amortized_bootstrapping()
     auto t3 = timer.GetElapsedMicroseconds();
     auto out = scheme.nand(ct_a, ct_b);
     auto t4 = timer.GetElapsedMicroseconds();
+#endif
 
     printf("\n%s%s%d%s%s\n", BR_YELLOW, "Bootstrapping (iteration: ", iter, ") ...", RESET);
 
@@ -293,20 +333,29 @@ void benchmark_amortized_bootstrapping()
     auto t5 = timer.GetElapsedMicroseconds();
     for( size_t i=0; i<iter; i++ ) {
         auto s = timer.GetElapsedMicroseconds();
+#if MSG_BITS > 1
+        bs = scheme.bootstrapping_lut(out, lut);
+#else
         bs = scheme.bootstrapping(out);
+#endif
         t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
 
+#if MSG_BITS > 1
+    auto res = scheme.decrypt_msg(bs, MSG_P);
+    double t_encrypt = (double)(t3-t2);
+#else
     auto f   = scheme.get_sk();
     auto res = poly_mul(bs, f, n, q);
     for( size_t i=0; i<res.size(); i++ ) {
         res[i] = ((4*res[i] + q/2) / q ) % 2;
     }
+    double t_encrypt = (double)(t3-t2)/2.0;
+#endif
 
     bool is_passed = equal(gt, res);
     double t_keygen  = (double)(t1-t0);
-    double t_encrypt = (double)(t3-t2)/2.0;
     double t_he_nand = (double)(t4-t3);
     double t_bs      = (double)(t6-t5);
 
@@ -316,9 +365,13 @@ void benchmark_amortized_bootstrapping()
 
     printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "KeyGen", RESET, t_keygen, t_keygen/1000.0);
     printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Encrypt", RESET, t_encrypt, t_encrypt/1000.0);
+#if MSG_BITS > 1
+    (void)t_he_nand;
+    printf("%s%s (LUT on Z_%lu, n=%d):%s\n", BOLD_WHITE, "Bootstrap", MSG_P, iter, RESET);
+#else
     printf("%s%-20s%s | %12.2f | %12.4f\n", YELLOW, "Hom. NAND", RESET, t_he_nand, t_he_nand/1000.0);
-
     printf("%s%s (n=%d):%s\n", BOLD_WHITE, "Bootstrap", iter, RESET);
+#endif
     printf("  %-18s | %12.2f | %12.4f\n", "Latency", t_bs/iter, (t_bs/iter)/1000.0);
     printf("  %-18s | %12.2f | %12.4f\n", "Amortized", t_bs/(n*iter), (t_bs/(n*iter))/1000.0);
     if( iter>1 ) {
@@ -398,6 +451,8 @@ std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m
     return errs;
 }
 
+void print_failure_summary(double threshold, const noise::Budget* model, size_t keys);
+
 template <typename Scheme>
 void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::Budget* model=nullptr,
                   bool summary=true, size_t keys=1)
@@ -435,7 +490,11 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
     printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
            key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
     if( !summary ) return;
+    print_failure_summary(threshold, model, keys);
+}
 
+void print_failure_summary(double threshold, const noise::Budget* model, size_t keys)
+{
     printf("\n=== Empirical noise (%zu samples, %zu key set%s; pooled) ===\n", stats_bootstrap.count(), keys, keys>1 ? "s" : "");
     if( keys==1 ) printf("(one key set: the mean and the Gaussian p_fail describe this key; pool several with -DFAIL_KEYS=k)\n");
     stats_fresh.print    ("fresh    ", threshold);
@@ -466,6 +525,81 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
         stats_bootstrap.pr_fail_empirical());
 }
 
+#if MSG_BITS > 1
+// P3-C: error of a ciphertext of m in Z_p (phase centre round(q m/(2p)))
+std::vector<int64_t> lut_noise(AmortizedScheme& scheme, Poly& c, const Poly& m, uint64_t p)
+{
+    auto r = scheme.phase(c);
+    std::vector<int64_t> errs(n);
+    const int64_t qq = static_cast<int64_t>(q);
+    for( size_t i=0; i<n; i++ ) {
+        const int64_t centre = static_cast<int64_t>((q*m[i] + p) / (2*p));
+        int64_t e = (static_cast<int64_t>(r[i]) - centre) % qq;
+        if( e >  qq/2 ) e -= qq;
+        if( e < -qq/2 ) e += qq;
+        errs[i] = e;
+    }
+    return errs;
+}
+
+size_t lut_wrong = 0, lut_outputs = 0, lut_restarts = 0;
+
+// P3-C: a chain of LUT bootstraps. From the second trial on, the input is the previous output, so
+// every bootstrap but the first reads bootstrapped noise, as in a real circuit. Random
+// permutations keep the messages uniform; every output is decrypted and checked (a wrong output
+// restarts the chain from a fresh encryption, so one failure does not spread).
+void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, const noise::Budget* model,
+                      bool summary, size_t keys)
+{
+    NoiseStats key_stats;   // this key set only
+    const uint64_t p = scheme.message_modulus();
+    const uint64_t delta_m = AmortizedScheme::msg_delta(q, p);
+
+    auto fresh = [&](Poly& msg, Poly& ct) {
+        msg = generate_random_message(n, q, p);
+        ct  = scheme.encrypt(msg, delta_m);
+        auto err_fresh = lut_noise(scheme, ct, msg, p);
+        stats_fresh.record_vector(err_fresh);
+        for( auto e:err_fresh ) stats_fresh.track_failure(e, threshold);
+    };
+    Poly msg(n, q), ct(n, q), gt(n, q);
+    fresh(msg, ct);
+    for( size_t i=0; i<TRIALS; i++ ) {
+        const auto lut = scheme.make_lut(random_lut_table(p, true));
+        Poly bs = scheme.bootstrapping_lut(ct, lut);
+        for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
+
+        auto err_bs = lut_noise(scheme, bs, gt, p);
+        stats_bootstrap.record_vector(err_bs);
+        key_stats.record_vector(err_bs);
+        for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
+
+        auto dec = scheme.decrypt_msg(bs, p);
+        size_t wrong = 0;
+        for( size_t j=0; j<n; j++ ) wrong += (dec[j]!=gt[j]);
+        lut_wrong += wrong;
+        lut_outputs += n;
+        if( wrong ) { ++lut_restarts; fresh(msg, ct); }
+        else        { msg = gt; ct = bs; }
+
+        if( (i+1)%100 == 0 ) {
+            printf("  trial %lu/%lu\n", i+1, TRIALS);
+        }
+    }
+    printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
+           key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
+    if( !summary ) return;
+    print_failure_summary(threshold, model, keys);
+    if( model ) {
+        const double r = stats_bootstrap.rms();
+        printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N): 2^%.1f alone, 2^%.1f in a sum of two\n",
+               noise::log2_pfail_lut(*model, r*r, q, 1.0), noise::log2_pfail_lut(*model, r*r, q, 2.0));
+    }
+    printf("LUT outputs decrypted to the wrong value: %zu/%zu (chain restarted %zu times)\n",
+           lut_wrong, lut_outputs, lut_restarts);
+}
+#endif
+
 #ifndef FAIL_KEYS
 #define FAIL_KEYS 1
 #endif
@@ -482,6 +616,7 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         uint64_t delta_Q   = (Q+2) / 4;
         uint64_t delta_evk = (5*q+4) / 8;
 
+        scheme.set_message_modulus(MSG_P);
         scheme.gen_sk_key();
         scheme.gen_evk_key(delta_evk);
         scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
@@ -497,9 +632,13 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         printf("\n  key set %zu / %zu\n", k+1, keys);
 
         auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                                   acc_noise.variance());
+                                   acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
         const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
+#if MSG_BITS > 1
+        failure_test_lut(scheme, trials, threshold, &model, k+1==keys, keys);
+#else
         failure_test(scheme, trials, threshold, &model, k+1==keys, keys);
+#endif
     }
 }
 
@@ -619,6 +758,7 @@ void run_size_amortized_measurement() {
 
     {
         AmortizedScheme scheme;
+        scheme.set_message_modulus(MSG_P);
         scheme.gen_sk_key();
         scheme.gen_evk_key((5*q+4) / 8);
         scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
@@ -643,7 +783,8 @@ int main() {
 #elif defined(FAILURE_PROBABILITY)
 
   #if defined(CONFIG_AMORTIZED_1024) || defined(CONFIG_AMORTIZED_2048) || defined(CONFIG_AMORTIZED_4096) || defined(CONFIG_AMORTIZED_8192) 
-    failure_amortized_test(FAIL_TRIALS, static_cast<double>(q)/16.0);
+    // NAND: q/16 per output (paper); LUT (P3-C): half a box, q/(4p)
+    failure_amortized_test(FAIL_TRIALS, MSG_BITS > 1 ? static_cast<double>(q)/(4.0*MSG_P) : static_cast<double>(q)/16.0);
   #else
     failure_native_test(FAIL_TRIALS, static_cast<double>(q)/16.0);
   #endif

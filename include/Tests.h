@@ -728,6 +728,145 @@ inline void test_p2_end_to_end(AmortizedScheme& scheme)
 }
 
 
+//---------------------------
+//   P3-C: multi-bit LUT
+//---------------------------
+
+// nearest multiple of Q/(2p) to v: index u in [0, 2p) and distance |v - round(u Q/(2p))| (mod Q)
+inline std::pair<uint64_t, int64_t> nearest_step(uint64_t v, uint64_t p) {
+    const uint64_t u = static_cast<uint64_t>((static_cast<unsigned __int128>(v)*(4*p) + Q) / (2*Q)) % (2*p);
+    const uint64_t centre = static_cast<uint64_t>((static_cast<unsigned __int128>(u)*Q + p) / (2*p)) % Q;
+    int64_t d = static_cast<int64_t>(v) - static_cast<int64_t>(centre);
+    if( d >  static_cast<int64_t>(Q/2) ) d -= static_cast<int64_t>(Q);
+    if( d < -static_cast<int64_t>(Q/2) ) d += static_cast<int64_t>(Q);
+    return { u, d<0 ? -d : d };
+}
+
+// (tv X^e)_0 + offset for every e in [0, 2N): L(m) Q/(2p) on the box of each message m, and a
+// multiple of Q/(2p) (within rounding) everywhere, so that 2p f' times it vanishes mod Q
+inline void test_lut_test_vector()
+{
+    printf("  [lut] test vector: (tv X^e)_0 + offset for all e in [0, 2N), p = 2, 4, 8, 16\n");
+    std::mt19937_64 gen(11);
+    for( uint64_t p : {2ULL, 4ULL, 8ULL, 16ULL} ) {
+        AmortizedScheme s;   // the test vector needs no keys
+        s.set_message_modulus(p);
+        std::vector<uint64_t> table(p);
+        for( auto& v : table ) v = gen() % p;
+        const auto lut = s.make_lut(table);
+
+        const size_t box = N/p;
+        bool in_box = true, steps = true;
+        int64_t worst = 0;
+        Poly rot(N, Q);
+        for( size_t e=0; e<2*N; e++ ) {
+            helper::rotate(rot, lut.tv, static_cast<int64_t>(e));
+            const uint64_t v = (static_cast<const Poly&>(rot)[0] + lut.offset) % Q;
+            const auto [u, dist] = nearest_step(v, p);
+            worst = std::max(worst, dist);
+            steps &= (dist<=1);
+            const size_t m = ((e + box/2) % (2*N)) / box;   // message box; m >= p: padding half
+            if( m<p ) in_box &= (u==table[m]);
+        }
+        char msg[200];
+        snprintf(msg, sizeof(msg), "p=%lu: every box reads its table entry, every exponent a multiple of Q/(2p) "
+                 "(max rounding %ld)", static_cast<unsigned long>(p), static_cast<long>(worst));
+        check(in_box && steps, msg);
+    }
+    bool threw = false;
+    try { AmortizedScheme s; s.set_message_modulus(3); } catch( const std::exception& ) { threw = true; }
+    check(threw, "p not a power of two is rejected");
+}
+
+// output error of a LUT bootstrap: rms over the slots and the number of wrong decryptions
+inline std::pair<double, size_t> lut_output_check(AmortizedScheme& s, Poly& out, const Poly& expect, uint64_t p)
+{
+    auto dec = s.decrypt_msg(out, p);
+    auto ph  = s.phase(out);
+    size_t wrong = 0;
+    double ss = 0;
+    for( size_t i=0; i<n; i++ ) {
+        wrong += (dec[i]!=expect[i]);
+        const uint64_t centre = (q*expect[i] + p) / (2*p);
+        int64_t e = static_cast<int64_t>(static_cast<const Poly&>(ph)[i]) - static_cast<int64_t>(centre);
+        e %= static_cast<int64_t>(q);
+        if( e >  static_cast<int64_t>(q/2) ) e -= static_cast<int64_t>(q);
+        if( e < -static_cast<int64_t>(q/2) ) e += static_cast<int64_t>(q);
+        ss += static_cast<double>(e)*e;
+    }
+    return { std::sqrt(ss/n), wrong };
+}
+
+// p = 2 on the binary keys (f_Q = 1 + 4f'): a table bootstrap with the LUT encoding
+inline void test_lut_binary(AmortizedScheme& scheme)
+{
+    printf("  [lut] p=2 on the binary keys: NOT and constant tables\n");
+    for( const auto& table : { std::vector<uint64_t>{1, 0}, std::vector<uint64_t>{1, 1} } ) {
+        const auto lut = scheme.make_lut(table);
+        Poly m = generate_random_message(n, q, 2);
+        auto ct = scheme.encrypt(m, AmortizedScheme::msg_delta(q, 2));
+        Poly out = scheme.bootstrapping_ntt(ct, lut);
+        Poly expect(n, q);
+        for( size_t i=0; i<n; i++ ) expect[i] = table[m[i]];
+        const auto [rms, wrong] = lut_output_check(scheme, out, expect, 2);
+        char msg[200];
+        snprintf(msg, sizeof(msg), "table {%lu,%lu}: %zu/%lu outputs wrong (output rms %.0f)",
+                 static_cast<unsigned long>(table[0]), static_cast<unsigned long>(table[1]), wrong,
+                 static_cast<unsigned long>(n), rms);
+        check(wrong==0, msg);
+    }
+}
+
+// p > 2 end to end: keys with f_Q = 1 + 2p f'; random messages and a random table through the P0
+// path, the original path (bit-exact), P2 (same decryption), and a second bootstrap that reads the
+// first one's output (bootstrapped input noise). Output rms against the p-aware noise model.
+inline void test_lut_end_to_end(uint64_t p)
+{
+    printf("  [lut] end to end, p=%lu: f_Q = 1 + %lu f', P0 == original path, P2, chained bootstrap\n",
+           static_cast<unsigned long>(p), static_cast<unsigned long>(2*p));
+    AmortizedScheme s;
+    s.set_message_modulus(p);
+    keygen_amortized(s);
+    bool threw = false;
+    try { s.set_message_modulus(2); } catch( const std::exception& ) { threw = true; }
+    check(threw, "set_message_modulus() after the accumulator key is rejected");
+
+    const auto model = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q,
+                                     acc_noise.variance(), 0.5, 0.5, p);
+    Poly m = generate_random_message(n, q, p);
+    auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+    const auto L1 = s.make_lut(random_lut_table(p, false));
+    const auto L2 = s.make_lut(random_lut_table(p, false));
+    Poly e1(n, q), e2(n, q);
+    for( size_t i=0; i<n; i++ ) { e1[i] = L1.table[m[i]]; e2[i] = L2.table[e1[i]]; }
+
+    Poly out = s.bootstrapping_ntt(ct, L1);
+    const auto [rms1, wrong1] = lut_output_check(s, out, e1, p);
+    const double ratio = rms1/std::sqrt(model.E_corrected);
+    char msg[240];
+    snprintf(msg, sizeof(msg), "P0 path: %zu/%lu outputs wrong; output rms / corrected model (p=%lu) = %.3f "
+             "(model sigma %.0f, half box %.0f)", wrong1, static_cast<unsigned long>(n),
+             static_cast<unsigned long>(p), ratio, std::sqrt(model.E_corrected), q/(4.0*p));
+    check(wrong1==0 && ratio>0.8 && ratio<1.15, msg);
+
+    Poly out_legacy = s.bootstrapping_legacy(ct, L1);
+    check(hash_words(static_cast<const Poly&>(out_legacy).data(), n)==hash_words(static_cast<const Poly&>(out).data(), n),
+          "original path with the same test vector and offset: identical ciphertext");
+
+    Poly out2 = s.bootstrapping_ntt(out, L2);
+    const auto [rms2, wrong2] = lut_output_check(s, out2, e2, p);
+    snprintf(msg, sizeof(msg), "second bootstrap of the output: %zu/%lu outputs wrong (rms %.0f)",
+             wrong2, static_cast<unsigned long>(n), rms2);
+    check(wrong2==0, msg);
+
+    s.gen_bs_key_p2((Q+2)/4);
+    Poly out_p2 = s.bootstrapping_p2(ct, L1);
+    const auto [rms3, wrong3] = lut_output_check(s, out_p2, e1, p);
+    snprintf(msg, sizeof(msg), "P2 path: %zu/%lu outputs wrong; output rms / P2 model = %.3f",
+             wrong3, static_cast<unsigned long>(n), rms3/std::sqrt(model.E_p2));
+    check(wrong3==0, msg);
+}
+
 inline int run_all()
 {
     printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
@@ -745,6 +884,9 @@ inline int run_all()
     test_p2_small_m(scheme);
     test_p2_last_layer(scheme);
     test_p2_end_to_end(scheme);
+    test_lut_test_vector();
+    test_lut_binary(scheme);
+    test_lut_end_to_end(4);
 
     printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

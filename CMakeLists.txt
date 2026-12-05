@@ -4,8 +4,8 @@ project(AmortNTRU)
 set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 20)
 
-# Options added with the P0/P1/P2 changes (ACC_*, KS_PARAM, FAIL_TRIALS, LEGACY_BOOTSTRAP,
-# ENABLE_P2, P2_DERIVE_K0) apply only to the cmake run that passes them: they are read once
+# Options added with the P0-P3 changes (ACC_*, KS_PARAM, FAIL_TRIALS, LEGACY_BOOTSTRAP,
+# ENABLE_P2, P2_DERIVE_K0, MSG_BITS, ...) apply only to the cmake run that passes them: they are read once
 # and removed from the cache, so re-running `cmake .` without them goes back to the defaults
 # instead of silently reusing an earlier experiment's parameters. (ENABLE_PROFILE and
 # ENABLE_MEMORY_CHECK keep their original, cached behaviour.)
@@ -83,6 +83,18 @@ if(FAIL_TRIALS LESS 100)
     message(WARNING "FAIL_TRIALS=${FAIL_TRIALS}: the doc asks for at least 100 NAND + bootstrap runs per parameter set")
 endif()
 add_definitions(-DFAIL_TRIALS=${FAIL_TRIALS})
+
+# P3-C: message bits k of the BOOTSTRAP / FAILURE_PROBABILITY experiments. 1 = binary NAND
+# (default, unchanged); k >= 2 = random lookup tables on Z_p, p = 2^k, with a padding bit
+# (accumulator key f_Q = 1 + 2p f'). TEST covers p = 2, 4, 8 whatever this is.
+run_option(MSG_BITS "1")
+if(NOT MSG_BITS MATCHES "^[1-9]$")
+    message(FATAL_ERROR "MSG_BITS must be 1..9 (got '${MSG_BITS}')")
+endif()
+if(MSG_BITS GREATER 1 AND NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+    message(FATAL_ERROR "MSG_BITS > 1 (P3-C lookup tables) needs an amortized parameter set")
+endif()
+add_definitions(-DMSG_BITS=${MSG_BITS})
 
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     add_definitions(-DREJECT_SAMPLING)
@@ -168,7 +180,7 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
     message(WARNING "ENABLE_P2 with the paper accumulator (Q = 925,697): P2 doubles the blind-rotation noise and "
                     "the predicted p_fail misses 2^-64 (n=2048: 2^-48). P2 is meant on top of P1: use ACC_PARAM=VAR8 (or VAR4).")
 endif()
-message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0}; "
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS}; "
                "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 
 if(LEGACY_BOOTSTRAP)

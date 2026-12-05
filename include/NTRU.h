@@ -59,6 +59,9 @@ public:
     /* basic */
     Poly encrypt(Poly& data, uint64_t delta);
     Poly decrypt(Poly& ct, uint64_t delta);
+    // P3-C: message m in Z_p with a padding bit, phase m q/(2p) + e; returns round(2p phase/q) mod 2p
+    // (a value >= p means the padding bit is set, i.e. |e| reached q/(4p) or the message was >= p)
+    Poly decrypt_msg(Poly& ct, uint64_t p);
     Poly nand(Poly& a, Poly&b);
 
     /* accumulator */
@@ -143,7 +146,22 @@ public:
         std::array<std::vector<Poly>, 4> merged;   // (e + g [digit == v] f_Q(X^-1)) / f_Q; empty where unused
     };
 
+    /* P3-C: test vector of a lookup table L: Z_p -> Z_p (messages with a padding bit) */
+    struct Lut {
+        uint64_t p = 0;                  // message modulus the table was made for
+        std::vector<uint64_t> table;     // L(m), m < p
+        Poly tv;                         // test vector (coefficients): odd multiples of Q/(4p)
+        std::vector<uint64_t> tv_ntt;    // NTT(tv)
+        Poly tv_wrap;                    // tv(X^-1): start of the accumulators that wrap (see make_lut)
+        std::vector<uint64_t> tv_wrap_ntt;
+        uint64_t offset = 0;             // round(Q/(4p)), added to every coefficient before the modulus switch
+    };
+
 private:
+    /* P3-C: message modulus p = 2^k; the accumulator key is f_Q = 1 + 2p f' */
+    uint64_t msg_p = 2;
+    bool acc_key_ready = false;
+
     /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
     std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
     std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of an odd last 1-bit layer
@@ -199,7 +217,9 @@ public:
     void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
     void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                    const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {});
-    Poly finalize_ntt(const uint64_t* acc);   // INTT, + Q/8, modulus switch, external key switch
+    // INTT, + offset (Q/8 for NAND, Q/(4p) for a LUT) to every coefficient, modulus switch, external key switch
+    Poly finalize_ntt(const uint64_t* acc) { return finalize_ntt(acc, Q_div_8); }
+    Poly finalize_ntt(const uint64_t* acc, uint64_t offset);
     void cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
                         const std::vector<Poly>& bsk, const std::vector<Poly>& ksk);
 
@@ -224,13 +244,33 @@ public:
     static size_t p2_digit(size_t layer, size_t gap, size_t sign_bit);   // digit of a key coefficient in a 2-bit layer
     void p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key);
     void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key);
-    Poly bootstrapping_p2(Poly& ct);
+    // accumulators j < first_wrapping_acc() start from tv, the others (they wrap) from tv_wrap;
+    // the NAND test vector is even, so the binary scheme uses T for both
+    Poly bootstrapping_p2(Poly& ct) { return bootstrapping_p2(ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_p2(Poly& ct, const Lut& lut) { return bootstrapping_p2(ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset); }
+    Poly bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
+
+    /* P3-C: multi-bit LUT. Messages m in Z_p, p = 2^k, with a padding bit: phase m q/(2p) (+ noise
+       below q/(4p)). The bootstrap returns an encryption of L(m) with the same encoding. Only the
+       accumulator key (f_Q = 1 + 2p f'), the test vector and the final offset depend on p. */
+    void set_message_modulus(uint64_t p);   // before gen_sk_key(); p = 2 (default) is the binary scheme
+    uint64_t message_modulus() const { return msg_p; }
+    static uint64_t msg_delta(uint64_t mod, uint64_t p) { return (mod + p) / (2*p); }   // round(mod/(2p))
+    Lut make_lut(const std::vector<uint64_t>& table) const;
+    Poly bootstrapping_lut(Poly& ct, const Lut& lut);   // P0, P2 or LEGACY path, like bootstrapping()
+    // the accumulator that starts at index j is shifted by s_max (highest position of f) in total,
+    // so it wraps (exactly once) iff j >= n - s_max
+    size_t first_wrapping_acc() const;
 
     /* bootstrapping */
     Poly scale_to_exponent(const Poly& ct) const;
     Poly bootstrapping(Poly& ct);          // P0-A path; the original one with -DLEGACY_BOOTSTRAP
-    Poly bootstrapping_ntt(Poly& ct);
-    Poly bootstrapping_legacy(Poly& ct);
+    Poly bootstrapping_ntt(Poly& ct) { return bootstrapping_ntt(ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_ntt(Poly& ct, const Lut& lut) { return bootstrapping_ntt(ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset); }
+    Poly bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
+    Poly bootstrapping_legacy(Poly& ct) { return bootstrapping_legacy(ct, T, T, Q_div_8); }
+    Poly bootstrapping_legacy(Poly& ct, const Lut& lut) { return bootstrapping_legacy(ct, lut.tv, lut.tv_wrap, lut.offset); }
+    Poly bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset);
     void autKeySwitching(Poly& res, Poly& ct);
 
     /* Analysis */

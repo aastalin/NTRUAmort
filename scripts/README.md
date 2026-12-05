@@ -6,6 +6,7 @@
 - 主迴圈 transform 次數（legacy／P0-A／P2）、逐點乘加、EncV 數、金鑰大小、P0-A 之後的成本模型
 - Rejection sampling 的精確 p_acc 與 δ = −log2 p_acc（大整數，和 C++ keygen 同一條規則，含最後一項）
 - Joint search 骨架、estimator 的輸入與紀錄樣板
+- P3-C 多位元 LUT：訊息在 Z_p（p = 2^k）時的雜訊、p_fail，以及各參數組需要的 external KS gadget（`lut`）
 
 只用 Python 3 標準函式庫（3.13 測過），不需安裝套件。**本程式不估任何安全度**：β 和 λ0 一律要用原版 Sage script 跑。
 
@@ -25,6 +26,8 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 python3 scripts/noise_model.py pacc --n 2048 --h 46 --lpos 7 [--mc 100000]
 python3 scripts/noise_model.py search --n 2048 [--p2] [--security-csv sec.csv] [--max-ksk-mib 120]
 python3 scripts/noise_model.py estimator-inputs     # Sage 片段與紀錄樣板
+python3 scripts/noise_model.py lut [--n 2048] [--msg-bits 1,2,3] [--kappa 1]   # P3-C：LUT 的雜訊與需要的 KS gadget
+python3 scripts/noise_model.py eval --preset paper-2048 --msg-bits 2     # 單組參數的 LUT 預算（p=4）
 python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉）
 ```
 
@@ -43,6 +46,16 @@ Cost   = [h n (ℓ_pos+1) L_Q + n + h (2^ℓ_pos − 1) L_aut] C_N + (N ℓ_q + 
 ```
 
 ℓ_q 的算法和 C++ `helper::init_gadget` 相同：ℓ = ceil((bit_width(mod−1) − drop) / log2 B)。
+
+P3-C（訊息在 Z_p、f_Q = 1 + 2p·f′）：和 f′ 有關的三項，把 Var(4f′_i) = 16v 換成 Var(2p·f′_i) = 4p²v：
+
+```
+E_ACC0 = p² N v    E_ms = 1 + 4p² N v    E_ks 的捨入項 = N 4^drop/12 · 4p² v      （p = 2 時就是上面的式子）
+E_round = (q/2N)² h/12                     輸入相位捨入到 Z_2N 的誤差（論文模型沒有這一項）
+LUT p_fail = erfc( (q/(4p)) / sqrt(2 (κ E_out + E_round)) )
+```
+
+q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相加而成：輸出直接當輸入時 κ = 1，兩個輸出相加（例如 p = 4 時用 a + b 做二輸入閘）時 κ = 2。`lut` 對每個 n、accumulator 組（paper、VAR2／4／8）、blind rotation（P0 用修正版模型，P2 用 P2 模型並把奇數層的 E_ksaut 算一次，和 C++ 相同）和 p，列出目前 KS gadget 下的 σ 與 p_fail，以及達到 2^-64、2^-100 所需最短的 KS gadget，和它相對二元版本的每 message 成本。k = 1 那幾列用 NAND 的公式。
 
 ## `tables` 的比對規則
 

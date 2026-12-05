@@ -300,7 +300,7 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
     }
 }
 
-Poly AmortizedScheme::bootstrapping_p2(Poly& ct)
+Poly AmortizedScheme::bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
 {
     if( !has_p2_keys() ) throw std::runtime_error("P2 keys missing: call gen_bs_key_p2()");
     // ksk_aut is used only by an odd last 1-bit layer; the merged keys replace it everywhere else
@@ -312,7 +312,8 @@ Poly AmortizedScheme::bootstrapping_p2(Poly& ct)
     intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(p2_has_last() ? n*N : 0);
     uint64_t* acc = acc_mem.data();
     uint64_t* buf = buf_mem.data();
-    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, T_ntt.data(), N*sizeof(uint64_t));
+    const size_t wrap = first_wrapping_acc();
+    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
 
     const size_t a = p2_layers2();
     for( size_t k=0; k<hamming; k++ ) {
@@ -323,5 +324,5 @@ Poly AmortizedScheme::bootstrapping_p2(Poly& ct)
             std::swap(acc, buf);
         }
     }
-    return finalize_ntt(acc);
+    return finalize_ntt(acc, offset);
 }
