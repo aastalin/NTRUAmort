@@ -1096,14 +1096,19 @@ void AmortizedScheme::set_two_key(bool on)
     two_key_on = on;
 }
 
-// K_l = (e_l + B^l F) / f_s in NTT form; e_l rounded Gaussian of standard deviation sigma_e.
-// Base 2 uses NAF digits at switch time (mean 0); other bases the balanced digits (mean -1/2).
-void AmortizedScheme::gen_two_key_ksk(double sigma_e, uint64_t base)
+// K_l = (e_l + 2^l F) / f_s in NTT form, l < bit_width(q-1); e_l rounded Gaussian of standard
+// deviation sigma_e. The switch decomposes with NAF digits (mean 0). Balanced digits of a larger
+// base were dropped: their top digit is far from uniform (mean down to about -B/4 for these q), so
+// the switch error became mostly a fixed per-key offset and exceeded n l gamma^2 sigma_e^2.
+// sigma_e >= 1: below that most e_l are 0 and K_l is the forbidden noiseless ratio 2^l F / f_s.
+void AmortizedScheme::gen_two_key_ksk(double sigma_e)
 {
     if( !two_key_on ) throw std::runtime_error("gen_two_key_ksk: call set_two_key(true) before gen_sk_key()");
     if( !acc_key_ready ) throw std::runtime_error("gen_two_key_ksk: call gen_sk_key() first");
-    if( !(sigma_e>0.0) || sigma_e>static_cast<double>(q)/64.0 ) throw std::runtime_error("gen_two_key_ksk: sigma_e out of range");
-    gadget_2k = helper::init_gadget(base, q, 0);
+    if( !(sigma_e>=1.0) || sigma_e>static_cast<double>(q)/64.0 ) {
+        throw std::runtime_error("gen_two_key_ksk: sigma_e must be in [1, q/64]");
+    }
+    gadget_2k = helper::init_gadget(2, q, 0);
     sigma_2k = sigma_e;
 
     static std::mt19937_64 gen = make_seeded_rng();
@@ -1133,10 +1138,10 @@ Poly AmortizedScheme::key_switch_to_sparse(Poly& ct)
     if( ksk_2k.empty() || ksk_2k.size()!=gadget_2k.L ) throw std::runtime_error("two-key switching key missing: call gen_two_key_ksk()");
     auto engine = engine_q.get();
     std::vector<Poly> digits = create_poly_vector(gadget_2k.L, n, q);
-    if( gadget_2k.logb==1 ) helper::naf_decomposition(digits, ct);
-    else                    helper::gadget_decomposition(digits, ct, gadget_2k);
+    helper::naf_decomposition(digits, ct);
 
     // products < q^2 < 2^46 and at most 32 digits: the sum stays below 2^51, one reduction
+    // (mul_u32 needs both factors below 2^32: q < 2^32 is checked in gen_ks_key)
     std::vector<uint64_t> acc(n, 0);
     for( size_t l=0; l<gadget_2k.L; l++ ) {
         const uint64_t* d = digits[l].get_ntt_data(engine);

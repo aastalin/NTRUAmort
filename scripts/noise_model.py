@@ -254,8 +254,7 @@ class Params:
     v: float = V_FPRIME
     sigma2: float = SIGMA2_BASE
     msg_bits: int = 1            # P3-C: messages in Z_p, p = 2^msg_bits (1 = the binary scheme)
-    tk_sigma: float = 0.0        # P3-A: noise sigma_e of the F -> f_s switching key (0 = one key)
-    tk_base_log: int = 1         # P3-A: log2 of its gadget base (1: NAF digits)
+    tk_sigma: float = 0.0        # P3-A: noise sigma_e of the F -> f_s switching key (0 = one key; base 2, NAF)
 
     @property
     def p_msg(self) -> int:
@@ -492,7 +491,7 @@ def noise(p: Params, model: str = "corrected", *, odd_ksaut: bool = False,
                  E_ksaut=p.N * p.s2 * sum(map(gamma2, p.aut_widths)), n_aut=n_aut,
                  E_ms=1 + p.N * fv, E_ks_gadget=ks_g, E_ks_round=ks_r,
                  p=p.p_msg, E_round=(p.q / (2 * p.N)) ** 2 * p.h / 12,
-                 V_2k=two_key_variance(p.n, p.q, p.tk_sigma, p.tk_base_log))
+                 V_2k=two_key_variance(p.n, p.q, p.tk_sigma))
 
 
 @lru_cache(maxsize=None)
@@ -501,14 +500,9 @@ def naf_weight_mean(q: int) -> float:
     return 2 * sum((x ^ (3 * x)).bit_count() for x in range(1, q // 2 + 1)) / q
 
 
-def two_key_digits(q: int, base_log: int) -> float:
-    """sum_l E[d_l^2] of the F -> f_s switch: NAF for base 2, balanced l gamma^2 otherwise."""
-    return naf_weight_mean(q) if base_log == 1 else gadget_len(q, 1 << base_log) * gamma2(base_log)
-
-
-def two_key_variance(n: int, q: int, sigma_e: float, base_log: int = 1) -> float:
-    """P3-A: V_2k = n * sum_l E[d_l^2] * sigma_e^2 (0 without two keys)."""
-    return n * two_key_digits(q, base_log) * sigma_e * sigma_e if sigma_e > 0 else 0.0
+def two_key_variance(n: int, q: int, sigma_e: float) -> float:
+    """P3-A: V_2k = n W sigma_e^2 with W the mean NAF weight (base-2 switch; 0 without two keys)."""
+    return n * naf_weight_mean(q) * sigma_e * sigma_e if sigma_e > 0 else 0.0
 
 
 def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, **kw) -> float:
@@ -1442,7 +1436,7 @@ def cmd_eval(a) -> int:
         row("E_out", "", lambda r: r.E_out),
         row("sigma", "sqrt(E_out)", lambda r: r.sigma),
         row("threshold", "q/16 - 5/4", lambda r: threshold(p.q)),
-        row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: r.log2_pfail, "{:.3f}"),
+        row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: log2_pfail(p.q, r.E_out), "{:.3f}"),
     ]
     if p.tk_sigma > 0:
         rows += [
@@ -1851,17 +1845,20 @@ def cmd_estimator_inputs(a) -> int:
     print("```\n")
 
     print("## 3. P3-A two keys: inputs for the dense user key F and the sparse key f_s\n")
-    print("With -DTWO_KEY=ON the users' ciphertexts, evk and the external KSK are under a dense ternary F (variance")
-    print("2/3; the narrower side of those NTRU instances is the ternary noise, variance 0.5). The sparse key f_s")
-    print("only appears in K_l = (e_l + 2^l F) / f_s: the best sample is K_0, an NTRU instance with secret f_s and")
-    print("error e_0 + F (variance sigma_e^2 + 2/3); K_l - 2^l K_0 has the larger error e_l - 2^l e_0. sigma_e below")
-    print("is the largest value keeping the predicted p_fail at 2^-64 for the VAR8 accumulator on the P0 path")
-    print("(scripts/noise_model.py twokey; the C++ report prints the value of each build). Rounded Gaussian e_l.\n")
+    print("With -DTWO_KEY=ON the users' ciphertexts, evk and the external KSK are under a dense ternary F, sampled")
+    print("like the noise (P(0) = 1/2, variance 0.5), so key and noise have the same width. The sparse key f_s only")
+    print("appears in K_l = (e_l + 2^l F) / f_s, l < L = bit_width(q-1): K_0 is an NTRU sample with secret f_s and")
+    print("error e_0 + F (variance sigma_e^2 + 1/2); K_l - 2 K_(l-1) = (e_l - 2 e_(l-1)) / f_s adds L-1 more ring")
+    print("samples with error sigma_e sqrt 5. So record two Lattice Estimator runs per set: K_0 alone (m = n, error")
+    print("sigma_e) and a conservative bound giving the attacker all L n samples at the smallest error (m = L n,")
+    print("error sigma_e). sigma_e below is the largest value keeping the predicted p_fail at 2^-64 for the VAR8")
+    print("accumulator on the P0 path (scripts/noise_model.py twokey; the C++ report prints the value of each")
+    print("build). e_l are rounded Gaussians.\n")
     print("```sage")
     print('load("estimator.sage")   # DvW')
     for n in NS_DOC:
         p = paper_params(n)
-        print(f"{dvw.format(q=p.q, n=n, var=0.5)}   # n={n}: user key F (dense ternary), input = ternary noise 0.5")
+        print(f"{dvw.format(q=p.q, n=n, var=0.5)}   # n={n}: user key F (ternary, P(0)=1/2) and its noise: both 0.5")
     tk_rows = []
     for n in NS_DOC:
         for h in (paper_params(n).h, TWO_KEY_H[n]):
@@ -1869,12 +1866,17 @@ def cmd_estimator_inputs(a) -> int:
             sig = two_key_sigma_for(pp, "corrected", -64.0)
             tk_rows.append((n, pp, h, sig))
             print(f"{dvw.format(q=pp.q, n=n, var=repr(h / n))}   # n={n}: f_s weight h={h} (key h/n narrower than "
-                  f"sigma_e^2 + 2/3 = {sig * sig + 2 / 3:.0f})")
+                  f"sigma_e^2 + 1/2 = {sig * sig + 0.5:.0f})")
     print("from estimator import *   # Lattice Estimator")
     for n, pp, h, sig in tk_rows:
-        print(f"fs_{n}_h{h} = LWE.Parameters(n={n}, q={pp.q}, Xs=ND.SparseTernary(n={n}, p={h // 2}, m={h - h // 2}), "
-              f"Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={n}, tag=\"ntru-amort-twokey-fs-n{n}-h{h}\")")
-        print(f"LWE.estimate(fs_{n}_h{h})   # sigma_e = {sig:.2f} = 2^{math.log2(sig):.2f}, q/sigma_e = 2^{math.log2(pp.q / sig):.2f}")
+        L = gadget_len(pp.q, 2)
+        xs = f"Xs=ND.SparseTernary(n={n}, p={h // 2}, m={h - h // 2})"
+        print(f"fs_{n}_h{h} = LWE.Parameters(n={n}, q={pp.q}, {xs}, Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={n}, "
+              f"tag=\"ntru-amort-twokey-fs-n{n}-h{h}-K0\")")
+        print(f"LWE.estimate(fs_{n}_h{h})   # K_0 alone; sigma_e = {sig:.2f} = 2^{math.log2(sig):.2f}, q/sigma_e = 2^{math.log2(pp.q / sig):.2f}")
+        print(f"fs_{n}_h{h}_all = LWE.Parameters(n={n}, q={pp.q}, {xs}, Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={L * n}, "
+              f"tag=\"ntru-amort-twokey-fs-n{n}-h{h}-all\")")
+        print(f"LWE.estimate(fs_{n}_h{h}_all)   # conservative: all L={L} ring samples at the smallest error")
     print("```\n")
 
     print("## 4. Record template (fill every ____ from the original tools)\n")
@@ -1892,11 +1894,16 @@ def cmd_estimator_inputs(a) -> int:
         rows.append([f"paper n={n}", "base", n, 2 * n, f"{p.q:,}", f"{math.log2(p.q):.2f}",
                      f"{p.h / n:.5f} (h/n={p.h}/{n}; noise 0.5)", "narrower side (key), halves not rescaled",
                      "____", "____", "____", f"{delta_bits(acc, tot):.3f} (R_pos=2^{p.l_pos})", "____", "____"])
+    for n in NS_DOC:
+        p = paper_params(n)
+        rows.append([f"two-key F n={n}", "base (user key F)", n, 2 * n, f"{p.q:,}", f"{math.log2(p.q):.2f}",
+                     "0.5 (F and noise both P(0)=1/2)", "none: halves alike", "____", "____", "n/a", "n/a", "n/a", "____"])
     for n, pp, h, sig in tk_rows:
         acc, _, tot = pacc(n, h, pp.R)
         rows.append([f"two-key f_s n={n} h={h}", "base (sparse key)", n, 2 * n, f"{pp.q:,}", f"{math.log2(pp.q):.2f}",
                      f"{h / n:.5f} (h/n; error sigma_e={sig:.1f})", "narrower side (key), halves not rescaled",
-                     "____", "____", "____", f"{delta_bits(acc, tot):.3f} (R_pos=2^{pp.l_pos})", "____", "____"])
+                     "____", "____", "____ (K_0) / ____ (all K_l)", f"{delta_bits(acc, tot):.3f} (R_pos=2^{pp.l_pos})",
+                     "____", "____"])
     print_table(hdr, rows)
     return 0
 
@@ -1978,7 +1985,7 @@ def cmd_twokey(a) -> int:
                     for t in (-64.0, -100.0):
                         sig = two_key_sigma_for(ph, model, t, a.msg_bits > 1, **kw)
                         cells.append(f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f})" if sig >= 1 else "none")
-                    doc_sig = math.sqrt(2 * r.E_out / (n * two_key_digits(ph.q, 1)))
+                    doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
                     lp_doc = lp_doc.log2_pfail_lut(1.0) if a.msg_bits > 1 else lp_doc.log2_pfail
                     rows.append([str(n), acc_name, label, str(h), str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",

@@ -86,7 +86,8 @@ add_definitions(-DFAIL_TRIALS=${FAIL_TRIALS})
 
 # P3-C: message bits k of the BOOTSTRAP / FAILURE_PROBABILITY experiments. 1 = binary NAND
 # (default, unchanged); k >= 2 = random lookup tables on Z_p, p = 2^k, with a padding bit
-# (accumulator key f_Q = 1 + 2p f'). TEST covers p = 2, 4, 8 whatever this is.
+# (accumulator key f_Q = 1 + 2p f'). Whatever this is, TEST checks the test vector for
+# p = 2..16 and runs p = 2 (binary keys) and p = 4 end to end.
 run_option(MSG_BITS "1")
 if(NOT MSG_BITS MATCHES "^[1-9]$")
     message(FATAL_ERROR "MSG_BITS must be 1..9 (got '${MSG_BITS}')")
@@ -98,13 +99,12 @@ add_definitions(-DMSG_BITS=${MSG_BITS})
 
 # P3-A: two keys. TWO_KEY=ON: users' ciphertexts, the NAND key and the external KSK under a
 # dense ternary key F, the blind rotation under the sparse key f_s, one F -> f_s gadget key
-# switch per bootstrap. TWO_KEY_SIGMA: standard deviation of the switching-key noise (default:
-# the largest that keeps the predicted p_fail at 2^-64); TWO_KEY_BASE_LOG: log2 of its gadget
-# base (default 1, as in the design note). HAMMING: weight h of the sparse key (amortized sets;
-# the note's 35/26/23 assume two keys).
+# switch per bootstrap (base 2, NAF digits). TWO_KEY_SIGMA: standard deviation of the
+# switching-key noise, >= 1 (default: the largest that keeps the predicted p_fail at 2^-64; a set
+# without that room is an error). HAMMING: weight h of the sparse key (amortized sets; the note's
+# 35/26/23 assume two keys).
 run_option(TWO_KEY OFF)
 run_option(TWO_KEY_SIGMA "")
-run_option(TWO_KEY_BASE_LOG "1")
 run_option(HAMMING "")
 if(TWO_KEY)
     if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
@@ -113,24 +113,25 @@ if(TWO_KEY)
     add_definitions(-DTWO_KEY)
 endif()
 if(NOT TWO_KEY_SIGMA STREQUAL "")
-    if(NOT TWO_KEY_SIGMA MATCHES "^[0-9]+([.][0-9]+)?$" OR TWO_KEY_SIGMA MATCHES "^0+([.]0*)?$")
-        message(FATAL_ERROR "TWO_KEY_SIGMA must be a positive number (got '${TWO_KEY_SIGMA}')")
+    if(NOT TWO_KEY_SIGMA MATCHES "^[0-9]+([.][0-9]+)?$" OR TWO_KEY_SIGMA MATCHES "^0*([.][0-9]*)?$")
+        message(FATAL_ERROR "TWO_KEY_SIGMA must be a number >= 1 (got '${TWO_KEY_SIGMA}'): below 1 most "
+                            "switching-key noise is 0, i.e. the noiseless ratio F/f_s")
     endif()
     if(NOT TWO_KEY)
         message(WARNING "TWO_KEY_SIGMA only matters with TWO_KEY=ON")
     endif()
     add_definitions(-DTWO_KEY_SIGMA=${TWO_KEY_SIGMA})
 endif()
-if(NOT TWO_KEY_BASE_LOG MATCHES "^[1-9]$")
-    message(FATAL_ERROR "TWO_KEY_BASE_LOG must be 1..9 (got '${TWO_KEY_BASE_LOG}')")
-endif()
-add_definitions(-DTWO_KEY_BASE_LOG=${TWO_KEY_BASE_LOG})
 if(NOT HAMMING STREQUAL "")
     if(NOT HAMMING MATCHES "^[1-9][0-9]*$")
         message(FATAL_ERROR "HAMMING must be a positive integer (got '${HAMMING}')")
     endif()
     if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
         message(FATAL_ERROR "HAMMING applies to the amortized parameter sets")
+    endif()
+    string(REGEX MATCH "[0-9]+$" _param_n "${PARAM}")
+    if(HAMMING GREATER _param_n)
+        message(FATAL_ERROR "HAMMING=${HAMMING} exceeds n=${_param_n}")
     endif()
     if(NOT TWO_KEY)
         message(WARNING "HAMMING=${HAMMING} without TWO_KEY: a lighter sparse key is then the users' key itself; "

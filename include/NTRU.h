@@ -272,14 +272,14 @@ public:
 
     /* P3-A: two keys. Users' ciphertexts, the NAND key and the external KSK (the target of the
        bootstrap) are under a dense ternary base key F, kept in f; the blind rotation uses a sparse
-       key f_s. Before the blind rotation one gadget key switch moves the input from F to f_s with
-         K_l = (e_l + B^l F) / f_s,   e_l of standard deviation sigma_e,
-       so f_s is only seen through noise sigma_e. It adds n l gamma^2(log2 B) sigma_e^2 to the
-       input noise. Never switch with the noiseless ratio F / f_s: it would move every low-noise
-       ciphertext under F, and the KSK, to f_s. */
+       key f_s. Before the blind rotation one base-2 gadget key switch moves the input from F to f_s:
+         K_l = (e_l + 2^l F) / f_s,   e_l of standard deviation sigma_e >= 1,
+       so f_s is only seen through noise sigma_e. With NAF digits it adds n W sigma_e^2 to the input
+       noise, W the mean NAF weight mod q (about l/3). Never switch with the noiseless ratio F / f_s:
+       it would move every low-noise ciphertext under F, and the KSK, to f_s. */
     void set_two_key(bool on);                         // before gen_sk_key()
     bool two_key() const { return two_key_on; }
-    void gen_two_key_ksk(double sigma_e, uint64_t base);
+    void gen_two_key_ksk(double sigma_e);
     Poly key_switch_to_sparse(Poly& ct);               // c' with c' f_s = c F + sum_l d_l e_l
     const Poly& bs_key() const { return two_key_on ? f_s : f; }   // sparse key of the blind rotation
     Poly phase_bs(Poly& c) { return poly_mul(c, two_key_on ? f_s : f, *engine_q, n, q); }

@@ -30,7 +30,7 @@ python3 scripts/noise_model.py estimator-inputs     # Sage 片段與紀錄樣板
 python3 scripts/noise_model.py lut [--n 2048] [--msg-bits 1,2,3] [--kappa 1]   # P3-C：LUT 的雜訊與需要的 KS gadget
 python3 scripts/noise_model.py eval --preset paper-2048 --msg-bits 2     # 單組參數的 LUT 預算（p=4）
 python3 scripts/noise_model.py twokey [--n 2048] [--msg-bits 1]          # P3-A：各組的最大 σ_e、q/σ_e、較小的 h
-python3 scripts/noise_model.py eval --preset paper-2048 --acc 8 --two-key-sigma 64   # 單組參數加上 two-key
+python3 scripts/noise_model.py eval --preset paper-2048 --acc 8 --two-key-sigma 64   # 單組參數加上 two-key（base 2、NAF）
 python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉）
 ```
 
@@ -65,7 +65,7 @@ V_2k = n · W · σ_e²       W = Σ_l E[d_l²]；base 2 用 NAF digit，W 是�
 NAND：p_fail = erfc((q/16 − 5/4) / sqrt(2 (E_out + V_2k/4)))      LUT：分母的變異數加上 V_2k
 ```
 
-NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out（每個輸出 q/16），獨立的 key switch 雜訊加在這個和上。base 2 不用一般的平衡 digit {−1, 0}：它的平均是 −1/2，乘上固定的 e_l 之後，每個係數會留下隨金鑰而定的偏移（單一金鑰下 RMS 可以差到 ±35%）。NAF 的 digit 在 {−1, 0, 1}、平均 0，W 也從 ℓ/2 降到約 ℓ/3。
+NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out（每個輸出 q/16），獨立的 key switch 雜訊加在這個和上。base 2 不用一般的平衡 digit {−1, 0}：它的平均是 −1/2，乘上固定的 e_l 之後，每個係數會留下隨金鑰而定的偏移（單一金鑰下 RMS 可以差到 ±35%）。NAF 的 digit 在 {−1, 0, 1}、平均 0，W 也從 ℓ/2 降到約 ℓ/3。更大的 base 一樣有這個問題，而且最高位 digit 很不均勻（平均可到 −B/4），所以程式只用 base 2。
 
 `twokey` 對每個 n、accumulator 組、blind rotation 和 h（論文的 h 與文件的 35／26／23），列出達到 2^-64 和 2^-100 時 σ_e 的上限、對應的 q/σ_e，以及文件的經驗法則（V_2k = 2·E_out）會得到的 p_fail。`delta` 欄是 rejection sampling 的 δ，h 變小時會變大。
 

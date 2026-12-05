@@ -60,54 +60,72 @@ LWE.estimate(base_8192)
 
 ## 3. P3-A two keys: inputs for the dense user key F and the sparse key f_s
 
-With -DTWO_KEY=ON the users' ciphertexts, evk and the external KSK are under a dense ternary F (variance
-2/3; the narrower side of those NTRU instances is the ternary noise, variance 0.5). The sparse key f_s
-only appears in K_l = (e_l + 2^l F) / f_s: the best sample is K_0, an NTRU instance with secret f_s and
-error e_0 + F (variance sigma_e^2 + 2/3); K_l - 2^l K_0 has the larger error e_l - 2^l e_0. sigma_e below
-is the largest value keeping the predicted p_fail at 2^-64 for the VAR8 accumulator on the P0 path
-(scripts/noise_model.py twokey; the C++ report prints the value of each build). Rounded Gaussian e_l.
+With -DTWO_KEY=ON the users' ciphertexts, evk and the external KSK are under a dense ternary F, sampled
+like the noise (P(0) = 1/2, variance 0.5), so key and noise have the same width. The sparse key f_s only
+appears in K_l = (e_l + 2^l F) / f_s, l < L = bit_width(q-1): K_0 is an NTRU sample with secret f_s and
+error e_0 + F (variance sigma_e^2 + 1/2); K_l - 2 K_(l-1) = (e_l - 2 e_(l-1)) / f_s adds L-1 more ring
+samples with error sigma_e sqrt 5. So record two Lattice Estimator runs per set: K_0 alone (m = n, error
+sigma_e) and a conservative bound giving the attacker all L n samples at the smallest error (m = L n,
+error sigma_e). sigma_e below is the largest value keeping the predicted p_fail at 2^-64 for the VAR8
+accumulator on the P0 path (scripts/noise_model.py twokey; the C++ report prints the value of each
+build). e_l are rounded Gaussians.
 
 ```sage
 load("estimator.sage")   # DvW
-combined_attack_prob(946177, 2048, 0.5, ntru="circulant", fixed_tours=8)   # n=2048: user key F (dense ternary), input = ternary noise 0.5
-combined_attack_prob(1892353, 4096, 0.5, ntru="circulant", fixed_tours=8)   # n=4096: user key F (dense ternary), input = ternary noise 0.5
-combined_attack_prob(5767169, 8192, 0.5, ntru="circulant", fixed_tours=8)   # n=8192: user key F (dense ternary), input = ternary noise 0.5
-combined_attack_prob(946177, 2048, 0.0224609375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=46 (key h/n narrower than sigma_e^2 + 2/3 = 5149)
-combined_attack_prob(946177, 2048, 0.01708984375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=35 (key h/n narrower than sigma_e^2 + 2/3 = 5836)
-combined_attack_prob(1892353, 4096, 0.0078125, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=32 (key h/n narrower than sigma_e^2 + 2/3 = 14561)
-combined_attack_prob(1892353, 4096, 0.00634765625, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=26 (key h/n narrower than sigma_e^2 + 2/3 = 15454)
-combined_attack_prob(5767169, 8192, 0.003173828125, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=26 (key h/n narrower than sigma_e^2 + 2/3 = 57137)
-combined_attack_prob(5767169, 8192, 0.0028076171875, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=23 (key h/n narrower than sigma_e^2 + 2/3 = 59275)
+combined_attack_prob(946177, 2048, 0.5, ntru="circulant", fixed_tours=8)   # n=2048: user key F (ternary, P(0)=1/2) and its noise: both 0.5
+combined_attack_prob(1892353, 4096, 0.5, ntru="circulant", fixed_tours=8)   # n=4096: user key F (ternary, P(0)=1/2) and its noise: both 0.5
+combined_attack_prob(5767169, 8192, 0.5, ntru="circulant", fixed_tours=8)   # n=8192: user key F (ternary, P(0)=1/2) and its noise: both 0.5
+combined_attack_prob(946177, 2048, 0.0224609375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=46 (key h/n narrower than sigma_e^2 + 1/2 = 5149)
+combined_attack_prob(946177, 2048, 0.01708984375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=35 (key h/n narrower than sigma_e^2 + 1/2 = 5836)
+combined_attack_prob(1892353, 4096, 0.0078125, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=32 (key h/n narrower than sigma_e^2 + 1/2 = 14561)
+combined_attack_prob(1892353, 4096, 0.00634765625, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=26 (key h/n narrower than sigma_e^2 + 1/2 = 15453)
+combined_attack_prob(5767169, 8192, 0.003173828125, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=26 (key h/n narrower than sigma_e^2 + 1/2 = 57136)
+combined_attack_prob(5767169, 8192, 0.0028076171875, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=23 (key h/n narrower than sigma_e^2 + 1/2 = 59275)
 from estimator import *   # Lattice Estimator
-fs_2048_h46 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.76), m=2048, tag="ntru-amort-twokey-fs-n2048-h46")
-LWE.estimate(fs_2048_h46)   # sigma_e = 71.76 = 2^6.17, q/sigma_e = 2^13.69
-fs_2048_h35 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=17, m=18), Xe=ND.DiscreteGaussian(stddev=76.39), m=2048, tag="ntru-amort-twokey-fs-n2048-h35")
-LWE.estimate(fs_2048_h35)   # sigma_e = 76.39 = 2^6.26, q/sigma_e = 2^13.60
-fs_4096_h32 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.67), m=4096, tag="ntru-amort-twokey-fs-n4096-h32")
-LWE.estimate(fs_4096_h32)   # sigma_e = 120.67 = 2^6.91, q/sigma_e = 2^13.94
-fs_4096_h26 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=124.31), m=4096, tag="ntru-amort-twokey-fs-n4096-h26")
-LWE.estimate(fs_4096_h26)   # sigma_e = 124.31 = 2^6.96, q/sigma_e = 2^13.89
-fs_8192_h26 = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=239.03), m=8192, tag="ntru-amort-twokey-fs-n8192-h26")
-LWE.estimate(fs_8192_h26)   # sigma_e = 239.03 = 2^7.90, q/sigma_e = 2^14.56
-fs_8192_h23 = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=11, m=12), Xe=ND.DiscreteGaussian(stddev=243.46), m=8192, tag="ntru-amort-twokey-fs-n8192-h23")
-LWE.estimate(fs_8192_h23)   # sigma_e = 243.46 = 2^7.93, q/sigma_e = 2^14.53
+fs_2048_h46 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.76), m=2048, tag="ntru-amort-twokey-fs-n2048-h46-K0")
+LWE.estimate(fs_2048_h46)   # K_0 alone; sigma_e = 71.76 = 2^6.17, q/sigma_e = 2^13.69
+fs_2048_h46_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.76), m=40960, tag="ntru-amort-twokey-fs-n2048-h46-all")
+LWE.estimate(fs_2048_h46_all)   # conservative: all L=20 ring samples at the smallest error
+fs_2048_h35 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=17, m=18), Xe=ND.DiscreteGaussian(stddev=76.39), m=2048, tag="ntru-amort-twokey-fs-n2048-h35-K0")
+LWE.estimate(fs_2048_h35)   # K_0 alone; sigma_e = 76.39 = 2^6.26, q/sigma_e = 2^13.60
+fs_2048_h35_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=17, m=18), Xe=ND.DiscreteGaussian(stddev=76.39), m=40960, tag="ntru-amort-twokey-fs-n2048-h35-all")
+LWE.estimate(fs_2048_h35_all)   # conservative: all L=20 ring samples at the smallest error
+fs_4096_h32 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.67), m=4096, tag="ntru-amort-twokey-fs-n4096-h32-K0")
+LWE.estimate(fs_4096_h32)   # K_0 alone; sigma_e = 120.67 = 2^6.91, q/sigma_e = 2^13.94
+fs_4096_h32_all = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.67), m=86016, tag="ntru-amort-twokey-fs-n4096-h32-all")
+LWE.estimate(fs_4096_h32_all)   # conservative: all L=21 ring samples at the smallest error
+fs_4096_h26 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=124.31), m=4096, tag="ntru-amort-twokey-fs-n4096-h26-K0")
+LWE.estimate(fs_4096_h26)   # K_0 alone; sigma_e = 124.31 = 2^6.96, q/sigma_e = 2^13.89
+fs_4096_h26_all = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=124.31), m=86016, tag="ntru-amort-twokey-fs-n4096-h26-all")
+LWE.estimate(fs_4096_h26_all)   # conservative: all L=21 ring samples at the smallest error
+fs_8192_h26 = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=239.03), m=8192, tag="ntru-amort-twokey-fs-n8192-h26-K0")
+LWE.estimate(fs_8192_h26)   # K_0 alone; sigma_e = 239.03 = 2^7.90, q/sigma_e = 2^14.56
+fs_8192_h26_all = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=239.03), m=188416, tag="ntru-amort-twokey-fs-n8192-h26-all")
+LWE.estimate(fs_8192_h26_all)   # conservative: all L=23 ring samples at the smallest error
+fs_8192_h23 = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=11, m=12), Xe=ND.DiscreteGaussian(stddev=243.46), m=8192, tag="ntru-amort-twokey-fs-n8192-h23-K0")
+LWE.estimate(fs_8192_h23)   # K_0 alone; sigma_e = 243.46 = 2^7.93, q/sigma_e = 2^14.53
+fs_8192_h23_all = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=11, m=12), Xe=ND.DiscreteGaussian(stddev=243.46), m=188416, tag="ntru-amort-twokey-fs-n8192-h23-all")
+LWE.estimate(fs_8192_h23_all)   # conservative: all L=23 ring samples at the smallest error
 ```
 
 ## 4. Record template (fill every ____ from the original tools)
 
-| set                     | ring              | ring degree | lattice dim | modulus    | log2 mod | input variance                     | scaling                                  | beta (original Sage) | P[DSD first] | lambda0 (Lattice Est.) | delta (exact, this script) | lambda0 - delta | tool commit / date |
-|-------------------------|-------------------|-------------|-------------|------------|----------|------------------------------------|------------------------------------------|----------------------|--------------|------------------------|----------------------------|-----------------|--------------------|
-| acc s2=0.5              | accumulator       | 1024        | 2048        | 925,697    | 19.82    | 0.5 (noise s2; key var 8)          | none: both halves noise                  | ____ (port 335.3)    | ____         | n/a                    | n/a                        | n/a             | ____               |
-| acc s2=2                | accumulator       | 1024        | 2048        | 5,308,417  | 22.34    | 2 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                    | n/a                        | n/a             | ____               |
-| acc s2=4                | accumulator       | 1024        | 2048        | 11,778,049 | 23.49    | 4 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.6)    | ____         | n/a                    | n/a                        | n/a             | ____               |
-| acc s2=8                | accumulator       | 1024        | 2048        | 25,417,729 | 24.60    | 8 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                    | n/a                        | n/a             | ____               |
-| paper n=1024            | base              | 1024        | 2048        | 796,673    | 19.60    | 0.07617 (h/n=78/1024; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 0.700 (R_pos=2^6)          | ____            | ____               |
-| paper n=2048            | base              | 2048        | 4096        | 946,177    | 19.85    | 0.02246 (h/n=46/2048; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 4.829 (R_pos=2^7)          | ____            | ____               |
-| paper n=4096            | base              | 4096        | 8192        | 1,892,353  | 20.85    | 0.00781 (h/n=32/4096; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 0.724 (R_pos=2^9)          | ____            | ____               |
-| paper n=8192            | base              | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n=26/8192; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 1.457 (R_pos=2^10)         | ____            | ____               |
-| two-key f_s n=2048 h=46 | base (sparse key) | 2048        | 4096        | 946,177    | 19.85    | 0.02246 (h/n; error sigma_e=71.8)  | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 4.829 (R_pos=2^7)          | ____            | ____               |
-| two-key f_s n=2048 h=35 | base (sparse key) | 2048        | 4096        | 946,177    | 19.85    | 0.01709 (h/n; error sigma_e=76.4)  | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 9.444 (R_pos=2^7)          | ____            | ____               |
-| two-key f_s n=4096 h=32 | base (sparse key) | 4096        | 8192        | 1,892,353  | 20.85    | 0.00781 (h/n; error sigma_e=120.7) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 0.724 (R_pos=2^9)          | ____            | ____               |
-| two-key f_s n=4096 h=26 | base (sparse key) | 4096        | 8192        | 1,892,353  | 20.85    | 0.00635 (h/n; error sigma_e=124.3) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 1.453 (R_pos=2^9)          | ____            | ____               |
-| two-key f_s n=8192 h=26 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n; error sigma_e=239.0) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 1.457 (R_pos=2^10)         | ____            | ____               |
-| two-key f_s n=8192 h=23 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00281 (h/n; error sigma_e=243.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 2.071 (R_pos=2^10)         | ____            | ____               |
+| set                     | ring              | ring degree | lattice dim | modulus    | log2 mod | input variance                     | scaling                                  | beta (original Sage) | P[DSD first] | lambda0 (Lattice Est.)      | delta (exact, this script) | lambda0 - delta | tool commit / date |
+|-------------------------|-------------------|-------------|-------------|------------|----------|------------------------------------|------------------------------------------|----------------------|--------------|-----------------------------|----------------------------|-----------------|--------------------|
+| acc s2=0.5              | accumulator       | 1024        | 2048        | 925,697    | 19.82    | 0.5 (noise s2; key var 8)          | none: both halves noise                  | ____ (port 335.3)    | ____         | n/a                         | n/a                        | n/a             | ____               |
+| acc s2=2                | accumulator       | 1024        | 2048        | 5,308,417  | 22.34    | 2 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                         | n/a                        | n/a             | ____               |
+| acc s2=4                | accumulator       | 1024        | 2048        | 11,778,049 | 23.49    | 4 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.6)    | ____         | n/a                         | n/a                        | n/a             | ____               |
+| acc s2=8                | accumulator       | 1024        | 2048        | 25,417,729 | 24.60    | 8 (noise s2; key var 8)            | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                         | n/a                        | n/a             | ____               |
+| paper n=1024            | base              | 1024        | 2048        | 796,673    | 19.60    | 0.07617 (h/n=78/1024; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                        | 0.700 (R_pos=2^6)          | ____            | ____               |
+| paper n=2048            | base              | 2048        | 4096        | 946,177    | 19.85    | 0.02246 (h/n=46/2048; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                        | 4.829 (R_pos=2^7)          | ____            | ____               |
+| paper n=4096            | base              | 4096        | 8192        | 1,892,353  | 20.85    | 0.00781 (h/n=32/4096; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                        | 0.724 (R_pos=2^9)          | ____            | ____               |
+| paper n=8192            | base              | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n=26/8192; noise 0.5)   | narrower side (key), halves not rescaled | ____                 | ____         | ____                        | 1.457 (R_pos=2^10)         | ____            | ____               |
+| two-key F n=2048        | base (user key F) | 2048        | 4096        | 946,177    | 19.85    | 0.5 (F and noise both P(0)=1/2)    | none: halves alike                       | ____                 | ____         | n/a                         | n/a                        | n/a             | ____               |
+| two-key F n=4096        | base (user key F) | 4096        | 8192        | 1,892,353  | 20.85    | 0.5 (F and noise both P(0)=1/2)    | none: halves alike                       | ____                 | ____         | n/a                         | n/a                        | n/a             | ____               |
+| two-key F n=8192        | base (user key F) | 8192        | 16384       | 5,767,169  | 22.46    | 0.5 (F and noise both P(0)=1/2)    | none: halves alike                       | ____                 | ____         | n/a                         | n/a                        | n/a             | ____               |
+| two-key f_s n=2048 h=46 | base (sparse key) | 2048        | 4096        | 946,177    | 19.85    | 0.02246 (h/n; error sigma_e=71.8)  | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 4.829 (R_pos=2^7)          | ____            | ____               |
+| two-key f_s n=2048 h=35 | base (sparse key) | 2048        | 4096        | 946,177    | 19.85    | 0.01709 (h/n; error sigma_e=76.4)  | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 9.444 (R_pos=2^7)          | ____            | ____               |
+| two-key f_s n=4096 h=32 | base (sparse key) | 4096        | 8192        | 1,892,353  | 20.85    | 0.00781 (h/n; error sigma_e=120.7) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 0.724 (R_pos=2^9)          | ____            | ____               |
+| two-key f_s n=4096 h=26 | base (sparse key) | 4096        | 8192        | 1,892,353  | 20.85    | 0.00635 (h/n; error sigma_e=124.3) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 1.453 (R_pos=2^9)          | ____            | ____               |
+| two-key f_s n=8192 h=26 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n; error sigma_e=239.0) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 1.457 (R_pos=2^10)         | ____            | ____               |
+| two-key f_s n=8192 h=23 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00281 (h/n; error sigma_e=243.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 2.071 (R_pos=2^10)         | ____            | ____               |
