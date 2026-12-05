@@ -1,4 +1,5 @@
 #include <iostream>
+#include <type_traits>
 #include "NTRU.h"
 #include "NoiseModel.h"
 #ifdef ENABLE_PROFILE
@@ -23,6 +24,16 @@ const int iter = BENCH_ITERS;   // timed bootstraps per BOOTSTRAP run (cmake -DB
 #define MSG_BITS 1
 #endif
 const uint64_t MSG_P = uint64_t(1) << MSG_BITS;
+
+// P3-A: two keys (cmake -DTWO_KEY=ON); sigma_e of the switching key (0 = the largest one that
+// keeps the predicted p_fail at 2^-64) and log2 of its gadget base
+#ifndef TWO_KEY_SIGMA
+#define TWO_KEY_SIGMA 0
+#endif
+#ifndef TWO_KEY_BASE_LOG
+#define TWO_KEY_BASE_LOG 1
+#endif
+const double TWO_KEY_TARGET = -64.0;
 const char* BOLD_CYAN  = "\033[1;36m";
 const char* BOLD_WHITE = "\033[1;37m";
 const char* BR_YELLOW  = "\033[93m";
@@ -165,6 +176,55 @@ bool needs_ksk_aut(const AmortizedScheme& scheme) {
 }
 
 
+// model of this build: P2 or the corrected one, with the message modulus and the two-key switch
+noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
+{
+    auto b = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
+                           acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
+    if( scheme.two_key() && scheme.two_key_sigma()>0 ) {
+        b.V_2k = noise::two_key_variance(n, scheme.two_key_gadget(), scheme.two_key_sigma(), q);
+    }
+#if defined(BLIND_ROTATION_P2)
+    if( E_build ) *E_build = b.E_p2;
+#else
+    if( E_build ) *E_build = b.E_corrected;
+#endif
+    return b;
+}
+
+// keygen steps shared by every experiment: message modulus and two-key mode before gen_sk_key()
+void pre_keygen(AmortizedScheme& scheme)
+{
+    scheme.set_message_modulus(MSG_P);
+#ifdef TWO_KEY
+    scheme.set_two_key(true);
+#endif
+}
+
+// P3-A: the F -> f_s switching key, after gen_gadget_matrix(); sigma_e set or chosen from the model
+void setup_two_key(AmortizedScheme& scheme)
+{
+#ifdef TWO_KEY
+    const uint64_t base = uint64_t(1) << TWO_KEY_BASE_LOG;
+    double sigma = TWO_KEY_SIGMA;
+    if( !(sigma>0) ) {
+        double E_build = 0;
+        auto b = build_model(scheme, &E_build);
+        const auto g = helper::init_gadget(base, q, 0);
+        sigma = noise::two_key_sigma_for(b, E_build, n, g, q, TWO_KEY_TARGET, MSG_BITS>1);
+        if( !(sigma>=1.0) ) {
+            printf("  %sWARNING: no room for the two-key switch at p_fail 2^%.0f; using sigma_e = 1%s\n",
+                   RED, TWO_KEY_TARGET, RESET);
+            sigma = 1.0;
+        }
+    }
+    scheme.gen_two_key_ksk(sigma, base);
+#else
+    (void)scheme;
+#endif
+}
+
+
 //---------------------------
 //   Parameter report (doc: "measurement and reporting")
 //---------------------------
@@ -215,22 +275,32 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, (bsk_b+aut_b+ksk_b)/MiB);
 
-    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                               acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
+    double E_build = 0;
+    auto model = build_model(scheme, &E_build);
     noise::print(model, q);
 #if defined(BLIND_ROTATION_P2)
-    const double E_build = model.E_p2;
     const char* model_name = "P2 model";
 #else
-    const double E_build = model.E_corrected;
     const char* model_name = "corrected model";
 #endif
+    if( scheme.two_key() ) {
+        const auto& g = scheme.two_key_gadget();
+        printf("  two keys (P3-A): users and the external KSK under a dense ternary F; blind rotation under a sparse f_s (h=%lu)\n", hamming);
+        printf("    switch F -> f_s: base 2^%lu, l=%zu digits (%s), sigma_e=%.2f (2^%.2f, %s), V_2k = %.4g (sigma %.1f)\n",
+               g.logb, g.L, g.logb==1 ? "NAF" : "balanced", scheme.two_key_sigma(), std::log2(scheme.two_key_sigma()),
+               TWO_KEY_SIGMA>0 ? "set with TWO_KEY_SIGMA" : "largest within the p_fail target", model.V_2k, std::sqrt(model.V_2k));
+        printf("    %s: p_fail with the switch 2^%.1f (without 2^%.1f); q/sigma_e = 2^%.2f\n", model_name,
+               MSG_BITS>1 ? noise::log2_pfail_lut(model, E_build, q, 1.0) : noise::log2_pfail_nand(model, E_build, q),
+               MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
+                          : noise::log2_pfail(E_build, q),
+               std::log2(static_cast<double>(q)/scheme.two_key_sigma()));
+    }
 #if MSG_BITS > 1
     noise::print_lut(model, E_build, q, model_name);
     const double lp = noise::log2_pfail_lut(model, E_build, q, 1.0);
 #else
     (void)model_name;
-    const double lp = noise::log2_pfail(E_build, q);
+    const double lp = noise::log2_pfail_nand(model, E_build, q);
 #endif
     if( lp > -64.0 ) {
         printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
@@ -239,6 +309,15 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
     printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
            N, Q, acc_noise.variance());
+    if( scheme.two_key() ) {
+        const double se = scheme.two_key_sigma();
+        printf("    base ring, user key F (dense ternary): DvW estimator n=%lu, q=%lu, variance 0.5 (ternary noise, narrower than F)\n", n, q);
+        printf("    base ring, sparse key f_s: Lattice Estimator n=%lu, q=%lu, secret sparse ternary weight %lu, "
+               "error Gaussian sigma_e=%.2f, about n samples per key K_l (%zu keys)\n", n, q, hamming, se, scheme.two_key_gadget().L);
+        printf("    base ring, sparse key f_s: DvW estimator n=%lu, q=%lu, variance min(h/n, sigma_e^2 + 2/3) = %.4f\n", n, q,
+               std::min(static_cast<double>(hamming)/static_cast<double>(n), se*se + 2.0/3.0));
+        return;
+    }
     printf("    base ring, DvW estimator: n=%lu, q=%lu, variance h/n = %.4f (sparse key)\n",
            n, q, static_cast<double>(hamming)/static_cast<double>(n));
     printf("    base ring, Lattice Estimator: n=%lu, q=%lu, secret sparse ternary weight %lu, error ternary (var 0.5)\n",
@@ -264,10 +343,11 @@ void benchmark_amortized_bootstrapping()
     printf("\n%s%s%s\n", BR_YELLOW, "Key Generation ...", RESET);
 
     auto t0 = timer.GetElapsedMicroseconds();
-    scheme.set_message_modulus(MSG_P);
+    pre_keygen(scheme);
     scheme.gen_sk_key();
     scheme.gen_evk_key(delta_evk);
     scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+    setup_two_key(scheme);
 #ifdef BLIND_ROTATION_P2
     scheme.gen_bs_key_p2(delta_Q);
 #else
@@ -430,6 +510,25 @@ void amortized_key_distribution()
 
 NoiseStats stats_fresh;
 NoiseStats stats_bootstrap;
+NoiseStats stats_two_key;   // P3-A: noise added by the switch F -> f_s
+
+// P3-A: error of the switch, phase under f_s of the switched ciphertext minus the phase under F
+inline void record_two_key_noise(AmortizedScheme& scheme, Poly& ct)
+{
+    if( !scheme.two_key() ) return;
+    Poly sw = scheme.key_switch_to_sparse(ct);
+    auto a = scheme.phase_bs(sw);
+    auto b = scheme.phase(ct);
+    std::vector<int64_t> errs(n);
+    const int64_t qq = static_cast<int64_t>(q);
+    for( size_t i=0; i<n; i++ ) {
+        int64_t e = (static_cast<int64_t>(a[i]) - static_cast<int64_t>(b[i])) % qq;
+        if( e >  qq/2 ) e -= qq;
+        if( e < -qq/2 ) e += qq;
+        errs[i] = e;
+    }
+    stats_two_key.record_vector(errs);
+}
 
 template <typename Scheme>
 std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m, uint64_t q, uint64_t delta)
@@ -475,6 +574,7 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
         for( auto e:err_fresh ) stats_fresh.track_failure(e, threshold);
 
         auto out = scheme.nand(ct_a, ct_b);
+        if constexpr( std::is_same_v<Scheme, AmortizedScheme> ) record_two_key_noise(scheme, out);
         auto bs  = scheme.bootstrapping(out);
         for( size_t j=0; j<n; j++ ) gt[j] = (pt_a[j]+pt_b[j])<2 ? 1 : 0;
 
@@ -511,6 +611,12 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
                "  (this build: 1-bit CMux; compare with corrected)"
 #endif
                );
+    }
+
+    if( stats_two_key.count() && model ) {
+        printf("[two-key switch] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f; rms / model sqrt(V_2k) = %.3f\n",
+               stats_two_key.count(), stats_two_key.mean(), stats_two_key.sigma(), stats_two_key.rms(),
+               stats_two_key.max_abs(), stats_two_key.rms()/std::sqrt(model->V_2k));
     }
 
     printf("\n--- Empirical failure rates ---\n");
@@ -566,6 +672,7 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     fresh(msg, ct);
     for( size_t i=0; i<TRIALS; i++ ) {
         const auto lut = scheme.make_lut(random_lut_table(p, true));
+        record_two_key_noise(scheme, ct);
         Poly bs = scheme.bootstrapping_lut(ct, lut);
         for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
 
@@ -616,10 +723,11 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         uint64_t delta_Q   = (Q+2) / 4;
         uint64_t delta_evk = (5*q+4) / 8;
 
-        scheme.set_message_modulus(MSG_P);
+        pre_keygen(scheme);
         scheme.gen_sk_key();
         scheme.gen_evk_key(delta_evk);
         scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+        setup_two_key(scheme);
 #ifdef BLIND_ROTATION_P2
         scheme.gen_bs_key_p2(delta_Q);
 #else
@@ -631,8 +739,7 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         if( k==0 ) print_parameter_report(scheme);
         printf("\n  key set %zu / %zu\n", k+1, keys);
 
-        auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                                   acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
+        auto model = build_model(scheme);
         const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
 #if MSG_BITS > 1
         failure_test_lut(scheme, trials, threshold, &model, k+1==keys, keys);
@@ -743,8 +850,13 @@ void measure_amortized(AmortizedScheme& scheme) {
         printf("  bsk (P2)       : %10zu bytes = %8.2f MB\n", p2_bytes, p2_bytes / 1024.0 / 1024.0);
     }
 
+    size_t two_key_bytes = scheme.two_key_ksk_bytes();
+    if( two_key_bytes ) {
+        printf("  two-key KSK    : %10zu bytes = %8.2f MB\n", two_key_bytes, two_key_bytes / 1024.0 / 1024.0);
+    }
+
     size_t bsk_total = bsk_pos_bytes + bsk_sgn_bytes + p2_bytes;
-    size_t total = bsk_total + ksk_aut_bytes + ksk_bytes;
+    size_t total = bsk_total + ksk_aut_bytes + ksk_bytes + two_key_bytes;
     printf("  BSK total      : %10zu bytes = %8.2f MB\n",
            bsk_total, bsk_total / 1024.0 / 1024.0);
     printf("  All keys       : %10zu bytes = %8.2f MB\n",
@@ -758,10 +870,11 @@ void run_size_amortized_measurement() {
 
     {
         AmortizedScheme scheme;
-        scheme.set_message_modulus(MSG_P);
+        pre_keygen(scheme);
         scheme.gen_sk_key();
         scheme.gen_evk_key((5*q+4) / 8);
         scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+        setup_two_key(scheme);
 #ifdef BLIND_ROTATION_P2
         scheme.gen_bs_key_p2((Q+2) / 4);
 #else

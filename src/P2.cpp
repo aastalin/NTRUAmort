@@ -111,7 +111,8 @@ static inline void derive_p0(uint64_t* p0, const uint64_t* c, const uint64_t* p1
 
 void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 {
-    const std::vector<size_t> pos  = sparse_key_positions(f);
+    const Poly& sk = bs_key();   // P3-A: the sparse key (f, or f_s in two-key mode)
+    const std::vector<size_t> pos  = sparse_key_positions(sk);
     const std::vector<size_t> gaps = sparse_key_gaps(pos);
     assert(static_cast<size_t>(hamming)==pos.size());
 
@@ -129,7 +130,7 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
     p2_last.assign(hamming, std::vector<Poly>());
 
     for( size_t k=0; k<hamming; k++ ) {
-        const size_t sign_bit = (static_cast<const Poly&>(f)[pos[k]]==1) ? 0 : 1;   // as bsk_sgn
+        const size_t sign_bit = (sk[pos[k]]==1) ? 0 : 1;   // as bsk_sgn
         for( size_t m=0; m<a; m++ ) p2_layers[k][m] = make_p2_layer(m, p2_digit(m, gaps[k], sign_bit), delta);
 
         if( p2_has_last() ) {
@@ -307,7 +308,7 @@ Poly AmortizedScheme::bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const u
     if( p2_has_last() && ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
     prepare_ntt_keys();   // folds ksk_aut if present; P2 keys are folded when generated
 
-    Poly scaled = scale_to_exponent(ct);
+    Poly scaled = scale_to_exponent(bs_input(ct));
 
     intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(p2_has_last() ? n*N : 0);
     uint64_t* acc = acc_mem.data();

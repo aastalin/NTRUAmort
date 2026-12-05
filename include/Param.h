@@ -42,7 +42,11 @@ struct NoiseDist {
     static uint64_t n = 1024;
     static uint64_t amortized_bq    = 1ULL<<1;   // l_q = 15
     static uint64_t amortized_dropq = 5;
+#ifdef HAMMING_OVERRIDE
+    static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 78)
+#else
     static uint64_t hamming = 78;
+#endif
     static size_t   l_pos = 6;
     #define PAPER_AUT_WIDTHS 2,2,2,2,2,2,2,2,2,2   // B_aut = 4
 
@@ -58,7 +62,11 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 7
     static uint64_t amortized_dropq = 6;
 #endif
+#ifdef HAMMING_OVERRIDE
+    static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 46)
+#else
     static uint64_t hamming = 46;
+#endif
     static size_t   l_pos = 7;
     #define PAPER_AUT_WIDTHS 3,3,3,3,3,3,3         // B_aut = 8
 
@@ -74,7 +82,11 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 8
     static uint64_t amortized_dropq = 5;
 #endif
+#ifdef HAMMING_OVERRIDE
+    static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 32)
+#else
     static uint64_t hamming = 32;
+#endif
     static size_t   l_pos = 9;
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 
@@ -90,7 +102,11 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<4;   // l_q = 4
     static uint64_t amortized_dropq = 7;
 #endif
+#ifdef HAMMING_OVERRIDE
+    static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 26)
+#else
     static uint64_t hamming = 26;
+#endif
     static size_t   l_pos = 10;
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 

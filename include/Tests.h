@@ -867,6 +867,111 @@ inline void test_lut_end_to_end(uint64_t p)
     check(wrong3==0, msg);
 }
 
+//---------------------------
+//   P3-A: two keys
+//---------------------------
+
+// F -> f_s switch: c' f_s - c F = sum_l d_l e_l, variance n l gamma^2 sigma_e^2; then NAND and a
+// LUT end to end with users under F and the blind rotation under f_s (P0 and P2 paths)
+inline void test_two_key()
+{
+    const double sigma_e = 40.0;
+    printf("  [twokey] dense user key F, sparse bootstrapping key f_s, switch with sigma_e=%.0f (base 2)\n", sigma_e);
+    AmortizedScheme s;
+    s.set_two_key(true);
+    s.gen_sk_key();
+    s.gen_evk_key((5*q+4)/8);
+    s.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+    s.gen_two_key_ksk(sigma_e, 2);
+    s.gen_bs_key((Q+2)/4);
+    s.gen_ks_key();
+    s.gen_automorphism_ks_key();
+
+    size_t wF = 0, ws = 0;
+    for( size_t i=0; i<n; i++ ) { wF += (s.get_sk()[i]!=0); ws += (s.bs_key()[i]!=0); }
+    const auto gaps = sparse_key_gaps(sparse_key_positions(s.bs_key()));
+    char msg[240];
+    snprintf(msg, sizeof(msg), "F dense (weight %zu of %lu), f_s sparse (weight %zu = h) and accepted at R_pos=2^%zu",
+             wF, static_cast<unsigned long>(n), ws, l_pos);
+    check(wF > n/2 && ws==hamming && sparse_key_accepted(gaps, size_t(1) << l_pos), msg);
+
+    // the switch on uniform ciphertexts: error = phase under f_s - phase under F
+    std::mt19937_64 gen(5);
+    double ss = 0;
+    size_t cnt = 0;
+    for( int t=0; t<4; t++ ) {
+        Poly c = random_poly(n, q, gen);
+        Poly sw = s.key_switch_to_sparse(c);
+        auto a = s.phase_bs(sw);
+        auto b = s.phase(c);
+        for( size_t i=0; i<n; i++ ) {
+            int64_t e = (static_cast<int64_t>(a[i]) - static_cast<int64_t>(b[i])) % static_cast<int64_t>(q);
+            if( e >  static_cast<int64_t>(q/2) ) e -= static_cast<int64_t>(q);
+            if( e < -static_cast<int64_t>(q/2) ) e += static_cast<int64_t>(q);
+            ss += static_cast<double>(e)*e;
+            cnt++;
+        }
+    }
+    const double model = noise::two_key_variance(n, s.two_key_gadget(), sigma_e, q);
+    const double ratio = std::sqrt(ss/cnt)/std::sqrt(model);
+    snprintf(msg, sizeof(msg), "switch error rms / model sqrt(n W sigma_e^2) = %.3f (l=%zu, NAF weight W=%.3f, model sigma %.0f)",
+             ratio, s.two_key_gadget().L, helper::naf_weight_mean(q), std::sqrt(model));
+    check(ratio>0.95 && ratio<1.05, msg);
+
+    // NAF digits: sum_l 2^l d_l = centred x, digits in {-1,0,1}, no two adjacent nonzeros
+    {
+        Poly c = random_poly(n, q, gen);
+        std::vector<Poly> d = create_poly_vector(s.two_key_gadget().L, n, q);
+        helper::naf_decomposition(d, c);
+        bool ok = true;
+        for( size_t j=0; j<n; j++ ) {
+            int64_t x = 0, prev = 0;
+            for( size_t l=s.two_key_gadget().L; l-->0; ) {
+                const uint64_t v = static_cast<const Poly&>(d[l])[j];
+                const int64_t dl = v==0 ? 0 : (v==1 ? 1 : (v==q-1 ? -1 : 99));
+                ok &= (dl!=99) && !(dl!=0 && prev!=0);
+                prev = dl;
+                x = 2*x + dl;
+            }
+            const int64_t cx = static_cast<int64_t>(c[j]) > static_cast<int64_t>(q/2) ? static_cast<int64_t>(c[j]) - static_cast<int64_t>(q) : static_cast<int64_t>(c[j]);
+            ok &= (x==cx);
+        }
+        check(ok, "NAF digits: in {-1,0,1}, non-adjacent, sum 2^l d_l = centred x");
+    }
+
+    // NAND end to end on the P0 path; output noise is that of the one-key scheme
+    const uint64_t delta_q = (q+2)/4;
+    Poly pt_a = generate_random_binary(n, q);
+    Poly pt_b = generate_random_binary(n, q);
+    auto ct_a = s.encrypt(pt_a, delta_q);
+    auto ct_b = s.encrypt(pt_b, delta_q);
+    auto ct   = s.nand(ct_a, ct_b);
+    Poly expect(n, q);
+    for( size_t i=0; i<n; i++ ) expect[i] = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
+    Poly bs = s.bootstrapping_ntt(ct);
+    const auto [rms, wrong] = lut_output_check(s, bs, expect, 2);
+    auto bmodel = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, acc_noise.variance());
+    snprintf(msg, sizeof(msg), "NAND under F, bootstrapped under f_s: %zu/%lu wrong; output rms / corrected model = %.3f",
+             wrong, static_cast<unsigned long>(n), rms/std::sqrt(bmodel.E_corrected));
+    check(wrong==0, msg);
+
+    // the original path with the same keys: identical ciphertext (both switch first)
+    Poly bs_legacy = s.bootstrapping_legacy(ct);
+    check(hash_words(static_cast<const Poly&>(bs_legacy).data(), n)==hash_words(static_cast<const Poly&>(bs).data(), n),
+          "original path with two keys: identical ciphertext");
+
+    // P2 keys from f_s
+    s.gen_bs_key_p2((Q+2)/4);
+    Poly bs2 = s.bootstrapping_p2(ct);
+    const auto [rms2, wrong2] = lut_output_check(s, bs2, expect, 2);
+    snprintf(msg, sizeof(msg), "P2 path with two keys: %zu/%lu wrong (rms %.0f)", wrong2, static_cast<unsigned long>(n), rms2);
+    check(wrong2==0, msg);
+
+    bool threw = false;
+    try { AmortizedScheme t; t.gen_sk_key(); t.set_two_key(true); } catch( const std::exception& ) { threw = true; }
+    check(threw, "set_two_key() after gen_sk_key() is rejected");
+}
+
 inline int run_all()
 {
     printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
@@ -887,6 +992,7 @@ inline int run_all()
     test_lut_test_vector();
     test_lut_binary(scheme);
     test_lut_end_to_end(4);
+    test_two_key();
 
     printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

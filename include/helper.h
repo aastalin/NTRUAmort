@@ -2,6 +2,7 @@
 #define HELPER_H_
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <string>
 #include "Util.h"
@@ -360,6 +361,45 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
             out[i][j] = digit - thres_i + (borrow*mod);
         }
     }
+}
+
+// P3-A: non-adjacent form of the centred x in (-mod/2, mod/2): x = sum_l 2^l d_l with
+// d_l in {-1, 0, 1}. vec.size() = bit_width(mod-1) digits always suffice. Unlike the balanced
+// base-2 digits {-1, 0} (mean -1/2), NAF digits have mean 0 (NAF(-x) = -NAF(x)) and
+// E[d^2] about 1/3, so a key switch with them has no key-dependent offset per coefficient.
+inline void naf_decomposition(std::vector<Poly>& vec, const Poly& src)
+{
+    const size_t len = src.size();
+    const uint64_t mod = src.mod();
+    const size_t L = vec.size();
+    if( L==0 || L>64 ) throw std::runtime_error("naf_decomposition: bad digit count");
+    uint64_t* out[64];
+    for( size_t l=0; l<L; l++ ) {
+        if( vec[l].size()!=len ) throw std::runtime_error("naf_decomposition: output poly mismatch");
+        out[l] = vec[l].data();
+    }
+    const uint64_t* in = src.data();
+    for( size_t j=0; j<len; j++ ) {
+        int64_t x = (in[j] > mod/2) ? static_cast<int64_t>(in[j]) - static_cast<int64_t>(mod) : static_cast<int64_t>(in[j]);
+        for( size_t l=0; l<L; l++ ) {
+            const int64_t d = (x & 1) ? 2 - (x & 3) : 0;   // x & 3 = x mod 4, also for negative x
+            x = (x - d) / 2;
+            out[l][j] = (d<0) ? mod-1 : static_cast<uint64_t>(d);
+        }
+        if( x!=0 ) throw std::runtime_error("naf_decomposition: too few digits");
+    }
+}
+
+// P3-A: mean NAF weight sum_l d_l^2 of a uniform x mod `mod`, centred; weight(x) = popcount(x ^ 3x)
+inline double naf_weight_mean(uint64_t mod)
+{
+    static std::vector<std::pair<uint64_t, double>> cache;
+    for( const auto& c : cache ) if( c.first==mod ) return c.second;
+    uint64_t total = 0;
+    for( uint64_t x=1; x<=mod/2; x++ ) total += static_cast<uint64_t>(std::popcount(x ^ (3*x)));
+    const double w = 2.0*static_cast<double>(total)/static_cast<double>(mod);   // x and -x, plus x = 0
+    cache.emplace_back(mod, w);
+    return w;
 }
 
 // Digits j0..L-1 of an exact gadget (drop==0) written to out + (j-j0)*len, as values

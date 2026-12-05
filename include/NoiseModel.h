@@ -24,6 +24,13 @@
 //   or in a sum of kappa outputs, fails when the input error leaves half a box, q/(4p); the
 //   input is also rounded to Z_2N, which adds E_round = (q/2N)^2 h/12 (not in the paper model):
 //     p_fail = erfc(q/(4p) / sqrt(2 (kappa E_out + E_round)))
+//
+//   P3-A (two keys): the switch F -> f_s of the bootstrap input adds
+//     V_2k = n l gamma^2(log2 B) sigma_e^2      (l digits of base B, key noise sigma_e)
+//   For B = 2 the switch uses NAF digits (mean 0): l gamma^2 is replaced by the mean NAF weight
+//   of a centred uniform x mod q (about l/3).
+//   NAND: the paper's formula bounds the sum of the two inputs by 4 E_out (q/16 per output), so
+//   the independent switch noise enters as E_eff = E_out + V_2k/4; LUT: kappa E_out + E_round + V_2k.
 //---------------------------------------------------------------------------
 
 #include <cmath>
@@ -51,6 +58,8 @@ struct Budget {
     // P3-C
     uint64_t p = 2;        // message modulus
     double E_round = 0;    // rounding of the input phase to Z_2N, (q/2N)^2 h/12
+    // P3-A
+    double V_2k = 0;       // two-key switch of the bootstrap input (0 with one key)
 };
 
 inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h, size_t lpos,
@@ -102,9 +111,37 @@ inline double log2_pfail(double E, uint64_t q_) {
     return log2_erfc_threshold(static_cast<double>(q_)/16.0 - 1.25, E);
 }
 
+// P3-A: NAND with the two-key switch (E_eff = E_out + V_2k/4; = log2_pfail with one key)
+inline double log2_pfail_nand(const Budget& b, double E_out, uint64_t q_) {
+    return log2_pfail(E_out + b.V_2k/4.0, q_);
+}
+
 // P3-C: a LUT output read by the next bootstrap (kappa outputs summed), see the header comment
 inline double log2_pfail_lut(const Budget& b, double E_out, uint64_t q_, double kappa=1.0) {
-    return log2_erfc_threshold(static_cast<double>(q_)/(4.0*static_cast<double>(b.p)), kappa*E_out + b.E_round);
+    return log2_erfc_threshold(static_cast<double>(q_)/(4.0*static_cast<double>(b.p)), kappa*E_out + b.E_round + b.V_2k);
+}
+
+// P3-A: variance of the two-key switch (NAF digits for base 2)
+inline double two_key_variance(size_t n_, const helper::Gadget& g, double sigma_e, uint64_t q_) {
+    const double digits = (g.logb==1) ? helper::naf_weight_mean(q_)
+                                      : static_cast<double>(g.L)*gamma2(static_cast<uint32_t>(g.logb));
+    return static_cast<double>(n_)*digits*sigma_e*sigma_e;
+}
+
+// P3-A: the largest sigma_e whose switch noise keeps p_fail <= 2^target (0 if E_out alone misses it)
+inline double two_key_sigma_for(const Budget& b, double E_out, size_t n_, const helper::Gadget& g, uint64_t q_,
+                                double target, bool lut)
+{
+    Budget t = b;
+    auto lp = [&](double V) { t.V_2k = V; return lut ? log2_pfail_lut(t, E_out, q_, 1.0) : log2_pfail_nand(t, E_out, q_); };
+    if( lp(0.0) > target ) return 0.0;
+    double lo = 0.0, hi = 1.0;
+    while( lp(hi) <= target ) hi *= 2.0;
+    for( int it=0; it<200; it++ ) {
+        const double mid = 0.5*(lo+hi);
+        (lp(mid) <= target ? lo : hi) = mid;
+    }
+    return std::sqrt(lo / two_key_variance(n_, g, 1.0, q_));
 }
 
 inline void print(const Budget& b, uint64_t q_) {

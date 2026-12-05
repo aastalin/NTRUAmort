@@ -16,6 +16,8 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
 * P3-C (multi-bit LUT, messages in Z_p, f_Q = 1 + 2p f'): the f'-dependent terms with
   Var(2p f'_i) = 4p^2 v, the LUT failure probability (half box q/(4p), plus the rounding of the
   input to Z_2N), and the external key-switch gadget each p needs (`lut`)
+* P3-A (two keys): the noise V_2k of the F -> f_s switch (NAF digits for base 2), its place in
+  the failure probability, and the largest sigma_e each set allows (`twokey`)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -27,6 +29,7 @@ Subcommands (run `noise_model.py <cmd> -h` for the options):
     search            joint parameter search scaffold (P1 "重跑 joint search")
     estimator-inputs  ready-to-paste Sage snippets and a record template
     lut               P3-C: noise and p_fail of 2^k-message lookup tables, and the KS gadget they need
+    twokey            P3-A: largest switching-key noise sigma_e per set, q/sigma_e, smaller h
     selftest          internal consistency checks of this script
 """
 
@@ -251,6 +254,8 @@ class Params:
     v: float = V_FPRIME
     sigma2: float = SIGMA2_BASE
     msg_bits: int = 1            # P3-C: messages in Z_p, p = 2^msg_bits (1 = the binary scheme)
+    tk_sigma: float = 0.0        # P3-A: noise sigma_e of the F -> f_s switching key (0 = one key)
+    tk_base_log: int = 1         # P3-A: log2 of its gadget base (1: NAF digits)
 
     @property
     def p_msg(self) -> int:
@@ -414,6 +419,7 @@ class Noise:
     E_ks_round: float     # N 4^drop/12 * 16 v  (P3-C: * 4p^2 v)
     p: int = 2            # P3-C message modulus
     E_round: float = 0.0  # P3-C: rounding of the input phase to Z_2N, (q/2N)^2 h/12
+    V_2k: float = 0.0     # P3-A: noise of the F -> f_s switch of the bootstrap input
 
     @property
     def bracket(self) -> float:
@@ -437,12 +443,15 @@ class Noise:
 
     @property
     def log2_pfail(self) -> float:
-        return log2_pfail(self.q, self.E_out)
+        """NAND; with two keys the switch noise enters as E_out + V_2k/4 (the paper's formula
+        bounds the sum of the two inputs by 4 E_out)."""
+        return log2_pfail(self.q, self.E_out + self.V_2k / 4)
 
     def log2_pfail_lut(self, kappa: float = 1.0) -> float:
         """P3-C: an output read by the next bootstrap alone (kappa = 1) or in a sum of kappa
-        outputs fails when the input error leaves half a box: erfc(q/(4p) / sqrt(2 (kappa E_out + E_round)))."""
-        return log2_erfc(self.q / (4 * self.p) / math.sqrt(2.0 * (kappa * self.E_out + self.E_round)))
+        outputs fails when the input error leaves half a box:
+        erfc(q/(4p) / sqrt(2 (kappa E_out + E_round + V_2k)))."""
+        return log2_erfc(self.q / (4 * self.p) / math.sqrt(2.0 * (kappa * self.E_out + self.E_round + self.V_2k)))
 
 
 def ep_terms(model: str, h: int, l_pos: int, *, odd_ksaut: bool = False,
@@ -482,7 +491,40 @@ def noise(p: Params, model: str = "corrected", *, odd_ksaut: bool = False,
                  dE_ep=p.N * p.s2 * sum(map(gamma2, p.acc_widths)), n_ep=n_ep,
                  E_ksaut=p.N * p.s2 * sum(map(gamma2, p.aut_widths)), n_aut=n_aut,
                  E_ms=1 + p.N * fv, E_ks_gadget=ks_g, E_ks_round=ks_r,
-                 p=p.p_msg, E_round=(p.q / (2 * p.N)) ** 2 * p.h / 12)
+                 p=p.p_msg, E_round=(p.q / (2 * p.N)) ** 2 * p.h / 12,
+                 V_2k=two_key_variance(p.n, p.q, p.tk_sigma, p.tk_base_log))
+
+
+@lru_cache(maxsize=None)
+def naf_weight_mean(q: int) -> float:
+    """P3-A: mean NAF weight sum_l d_l^2 of a uniform x mod q, centred (weight(x) = popcount(x ^ 3x))."""
+    return 2 * sum((x ^ (3 * x)).bit_count() for x in range(1, q // 2 + 1)) / q
+
+
+def two_key_digits(q: int, base_log: int) -> float:
+    """sum_l E[d_l^2] of the F -> f_s switch: NAF for base 2, balanced l gamma^2 otherwise."""
+    return naf_weight_mean(q) if base_log == 1 else gadget_len(q, 1 << base_log) * gamma2(base_log)
+
+
+def two_key_variance(n: int, q: int, sigma_e: float, base_log: int = 1) -> float:
+    """P3-A: V_2k = n * sum_l E[d_l^2] * sigma_e^2 (0 without two keys)."""
+    return n * two_key_digits(q, base_log) * sigma_e * sigma_e if sigma_e > 0 else 0.0
+
+
+def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, **kw) -> float:
+    """P3-A: the largest sigma_e with p_fail <= 2^target (0 if the one-key scheme misses it)."""
+    def lp(sig):
+        r = noise(replace(p, tk_sigma=sig), model, **kw)
+        return r.log2_pfail_lut(1.0) if lut else r.log2_pfail
+    if lp(0.0) > target:
+        return 0.0
+    lo, hi = 0.0, 1.0
+    while lp(hi) <= target:
+        hi *= 2
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if lp(mid) <= target else (lo, mid)
+    return lo
 
 
 # ---------------------------------------------------------------------------
@@ -1334,6 +1376,9 @@ def params_from_args(a) -> Params:
     if getattr(a, "msg_bits", None) is not None and a.msg_bits != p.msg_bits:
         p = replace(p, msg_bits=a.msg_bits)
         mods.append(f"LUT on Z_{p.p_msg}")
+    if getattr(a, "two_key_sigma", None):
+        p = replace(p, tk_sigma=a.two_key_sigma)
+        mods.append(f"two keys sigma_e={a.two_key_sigma:g}")
     p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
     p.check()
     return p
@@ -1399,6 +1444,11 @@ def cmd_eval(a) -> int:
         row("threshold", "q/16 - 5/4", lambda r: threshold(p.q)),
         row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: r.log2_pfail, "{:.3f}"),
     ]
+    if p.tk_sigma > 0:
+        rows += [
+            row("V_2k (two keys)", "n W sigma_e^2 (W = mean NAF weight)", lambda r: r.V_2k),
+            row("NAND log2 p_fail", "erfc(thr / sqrt(2 (E_out + V_2k/4)))", lambda r: r.log2_pfail, "{:.3f}"),
+        ]
     if p.msg_bits > 1:
         rows += [
             row("LUT half box", "q/(4p)", lambda r: r.q / (4 * r.p), "{:,.1f}"),
@@ -1871,6 +1921,44 @@ def cmd_lut(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# twokey (P3-A)
+# ---------------------------------------------------------------------------
+
+TWO_KEY_H = {2048: 35, 4096: 26, 8192: 23}   # the design note's smaller weights
+
+
+def cmd_twokey(a) -> int:
+    """P3-A: for each base ring, accumulator set, blind rotation and weight h: the largest
+    sigma_e of the switching key that keeps p_fail at 2^-64 / 2^-100 (NAF digits, base 2), the
+    q/sigma_e it gives the sparse key, and the doc's rule of thumb (V_2k = 2 E_out)."""
+    ns = [a.n] if a.n else list(NS_DOC)
+    rows = []
+    for n in ns:
+        for acc_name, s2 in LUT_ACCS:
+            base = paper_params(n) if s2 is None else p1_params(n, s2)
+            for h in (base.h, TWO_KEY_H[n]):
+                ph = replace(base, h=h, msg_bits=a.msg_bits)
+                acc, _, tot = pacc(n, h, ph.R)
+                for label, model, kw in (("P0", "corrected", {}), ("P2", "p2", {"odd_ksaut": True})):
+                    r = noise(ph, model, **kw)
+                    cells = []
+                    for t in (-64.0, -100.0):
+                        sig = two_key_sigma_for(ph, model, t, a.msg_bits > 1, **kw)
+                        cells.append(f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f})" if sig >= 1 else "none")
+                    doc_sig = math.sqrt(2 * r.E_out / (n * two_key_digits(ph.q, 1)))
+                    lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
+                    lp_doc = lp_doc.log2_pfail_lut(1.0) if a.msg_bits > 1 else lp_doc.log2_pfail
+                    rows.append([str(n), acc_name, label, str(h), str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
+                                 f"{r.sigma:,.0f}", *cells, f"{doc_sig:.1f} -> 2^{lp_doc:.1f}"])
+    print(f"P3-A two keys (base-2 NAF switch, messages Z_{1 << a.msg_bits}). sigma_e: largest switching-key noise "
+          f"meeting the p_fail target; 'none' if the one-key set already misses it. Last column: the note's rule of "
+          f"thumb V_2k = 2 E_out and the p_fail it gives.")
+    print_table(["n", "acc", "BR", "h", "ext.prod/msg", "delta", "sigma_out", "sigma_e @2^-64", "sigma_e @2^-100",
+                 "rule V=2E_out"], rows)
+    return 0
+
+
 def cmd_selftest(a) -> int:
     fails = []
 
@@ -1928,6 +2016,19 @@ def cmd_selftest(a) -> int:
                and b2_.E_ks_gadget == b1.E_ks_gadget, f"n={n} p=4: f' terms x4, KS gadget term unchanged")
     expect(round(noise(replace(paper_params(2048), msg_bits=2), "corrected").sigma) == 6589,
            "n=2048 p=4 corrected sigma == C++ NoiseModel.h (6589, printed by the [lut] test)")
+    for qq in (97, 946_177):   # P3-A: NAF weight by popcount(x ^ 3x) == digit-by-digit NAF
+        def naf_w(x):
+            w = 0
+            while x:
+                if x & 1:
+                    x -= 2 - (x & 3)
+                    w += 1
+                x //= 2
+            return w
+        brute = sum(naf_w(abs(x if x <= qq // 2 else x - qq)) for x in range(qq)) / qq
+        expect(abs(naf_weight_mean(qq) - brute) < 1e-12, f"NAF weight mean of {qq} by popcount(x^3x) == digit loop")
+    expect(abs(two_key_variance(2048, 946_177, 40.0) - 2048 * naf_weight_mean(946_177) * 1600) < 1e-6
+           and noise(paper_params(2048)).V_2k == 0.0, "two-key variance n W sigma_e^2; 0 with one key")
     for n in NS_DOC:
         p = p1_params(n, 8.0)
         a2, b2 = p.layers
@@ -1982,6 +2083,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--p2-odd-ksaut", action="store_true", help="P2: add E_ksaut once if the last layer is 1-bit")
     e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at load time (6 units per layer)")
     e.add_argument("--msg-bits", type=int, help="P3-C: messages in Z_p, p = 2^k (default 1, the binary scheme)")
+    e.add_argument("--two-key-sigma", type=float, help="P3-A: sigma_e of the F -> f_s switching key (base 2, NAF)")
     e.add_argument("--json", action="store_true")
     e.set_defaults(func=cmd_eval)
 
@@ -2029,6 +2131,11 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--kappa", type=float, default=1.0,
                     help="outputs summed at the next bootstrap's input (default 1: an output read alone)")
     lt.set_defaults(func=cmd_lut)
+
+    tk = sub.add_parser("twokey", help="P3-A: largest switching-key noise sigma_e per set and q/sigma_e")
+    tk.add_argument("--n", type=int, choices=NS_DOC)
+    tk.add_argument("--msg-bits", type=int, default=1, help="P3-C message bits (default 1: NAND)")
+    tk.set_defaults(func=cmd_twokey)
 
     st = sub.add_parser("selftest", help="internal consistency checks")
     st.set_defaults(func=cmd_selftest)

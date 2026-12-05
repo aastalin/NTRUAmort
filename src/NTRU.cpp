@@ -475,7 +475,7 @@ Poly NativeScheme::bootstrapping(Poly& ct)
 
 /* Amortized Scheme */
 
-AmortizedScheme::AmortizedScheme() : NTRUScheme()
+AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
 {
     ntt_tab.init(*engine_Q, N, Q);
 
@@ -493,16 +493,29 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme()
 void AmortizedScheme::gen_sk_key()
 {
     std::vector<uint64_t> workspace(n);
-    uint64_t* f_ptr = finv.get_ntt_data();
+    // P3-A: in two-key mode the sparse key is f_s, and f holds the dense user key F
+    Poly& sk     = two_key_on ? f_s : f;
+    Poly& sk_inv = two_key_on ? f_s_inv : finv;
+    uint64_t* f_ptr = sk_inv.get_ntt_data();
 
     const size_t B = size_t(1) << l_pos;
     while( true ) {
-        generate_sparse_ternary(f, hamming);
-        if( !find_inverse(f_ptr, f, *engine_q, workspace, n, q) ) continue;
-        f.inverse_ntt_to_coeff(engine_q.get());
-        if( !sparse_key_accepted(sparse_key_gaps(sparse_key_positions(f)), B) ) continue;
-        finv.inverse_ntt_to_coeff(engine_q.get());
+        generate_sparse_ternary(sk, hamming);
+        if( !find_inverse(f_ptr, sk, *engine_q, workspace, n, q) ) continue;
+        sk.inverse_ntt_to_coeff(engine_q.get());
+        if( !sparse_key_accepted(sparse_key_gaps(sparse_key_positions(sk)), B) ) continue;
+        sk_inv.inverse_ntt_to_coeff(engine_q.get());
         break;
+    }
+    if( two_key_on ) {
+        uint64_t* F_ptr = finv.get_ntt_data();
+        while( true ) {
+            generate_random_ternary(f);
+            if( !find_inverse(F_ptr, f, *engine_q, workspace, n, q) ) continue;
+            f.inverse_ntt_to_coeff(engine_q.get());
+            finv.inverse_ntt_to_coeff(engine_q.get());
+            break;
+        }
     }
 
     workspace.resize(N);
@@ -523,7 +536,8 @@ void AmortizedScheme::gen_bs_key(uint64_t delta)
 {
     printf("Reject Sampling: h=%ld, L_pos=%ld, B=%u\n", hamming, l_pos, (1<<l_pos));
 
-    const std::vector<size_t> idx  = sparse_key_positions(f);
+    const Poly& sk = bs_key();   // P3-A: the sparse key (f, or f_s in two-key mode)
+    const std::vector<size_t> idx  = sparse_key_positions(sk);
     const std::vector<size_t> gaps = sparse_key_gaps(idx);
     assert(static_cast<size_t>(hamming)==idx.size());
 
@@ -542,7 +556,7 @@ void AmortizedScheme::gen_bs_key(uint64_t delta)
             bsk_pos[i][j] = encryptVec(v, delta);
             val >>= 1;
         }
-        auto v = (f[idx[i]]==1) ? v0 : v1;
+        auto v = (sk[idx[i]]==1) ? v0 : v1;
         bsk_sgn[i] = encryptVec(v, delta);
     }
 
@@ -746,7 +760,7 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly&
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
     if( keys_folded ) restore_legacy_keys();
 
-    Poly scaled = scale_to_exponent(ct);
+    Poly scaled = scale_to_exponent(bs_input(ct));
 
     std::vector<Poly> ACC(n, tv);
     for( size_t k=first_wrapping_acc(); k<n; k++ ) ACC[k] = tv_wrap;
@@ -979,7 +993,7 @@ Poly AmortizedScheme::bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const 
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
     if( !keys_folded ) prepare_ntt_keys();
 
-    Poly scaled = scale_to_exponent(ct);
+    Poly scaled = scale_to_exponent(bs_input(ct));
 
     intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(n*N);
     uint64_t* acc = acc_mem.data();
@@ -1064,9 +1078,73 @@ AmortizedScheme::Lut AmortizedScheme::make_lut(const std::vector<uint64_t>& tabl
     return lut;
 }
 
+//---------------------------
+//   P3-A: two keys
+//---------------------------
+
+void AmortizedScheme::set_two_key(bool on)
+{
+    if( acc_key_ready ) throw std::runtime_error("set_two_key() must come before gen_sk_key()");
+    two_key_on = on;
+}
+
+// K_l = (e_l + B^l F) / f_s in NTT form; e_l rounded Gaussian of standard deviation sigma_e.
+// Base 2 uses NAF digits at switch time (mean 0); other bases the balanced digits (mean -1/2).
+void AmortizedScheme::gen_two_key_ksk(double sigma_e, uint64_t base)
+{
+    if( !two_key_on ) throw std::runtime_error("gen_two_key_ksk: call set_two_key(true) before gen_sk_key()");
+    if( !acc_key_ready ) throw std::runtime_error("gen_two_key_ksk: call gen_sk_key() first");
+    if( !(sigma_e>0.0) || sigma_e>static_cast<double>(q)/64.0 ) throw std::runtime_error("gen_two_key_ksk: sigma_e out of range");
+    gadget_2k = helper::init_gadget(base, q, 0);
+    sigma_2k = sigma_e;
+
+    static std::mt19937_64 gen(std::random_device{}());
+    std::normal_distribution<double> gauss(0.0, sigma_e);
+    const int64_t qq = static_cast<int64_t>(q);
+
+    auto engine = engine_q.get();
+    uint64_t* fs_inv_ntt = f_s_inv.get_ntt_data(engine);
+    const Poly& F = f;
+    Poly e(n, q);
+    ksk_2k.assign(gadget_2k.L, std::vector<uint64_t>(n));
+    for( size_t l=0; l<gadget_2k.L; l++ ) {
+        const uint64_t g = gadget_2k.mat[l] % q;
+        for( size_t i=0; i<n; i++ ) {
+            int64_t v = std::llround(gauss(gen)) % qq;
+            if( v<0 ) v += qq;
+            const uint64_t gF = static_cast<uint64_t>((static_cast<unsigned __int128>(g)*F[i]) % q);
+            e[i] = (static_cast<uint64_t>(v) + gF) % q;
+        }
+        intel::hexl::EltwiseMultMod(ksk_2k[l].data(), e.get_ntt_data(engine), fs_inv_ntt, n, q, 1);
+    }
+}
+
+// c' = sum_l d_l K_l with c = sum_l B^l d_l: c' f_s = sum_l d_l e_l + c F
+Poly AmortizedScheme::key_switch_to_sparse(Poly& ct)
+{
+    if( ksk_2k.empty() || ksk_2k.size()!=gadget_2k.L ) throw std::runtime_error("two-key switching key missing: call gen_two_key_ksk()");
+    auto engine = engine_q.get();
+    std::vector<Poly> digits = create_poly_vector(gadget_2k.L, n, q);
+    if( gadget_2k.logb==1 ) helper::naf_decomposition(digits, ct);
+    else                    helper::gadget_decomposition(digits, ct, gadget_2k);
+
+    // products < q^2 < 2^46 and at most 32 digits: the sum stays below 2^51, one reduction
+    std::vector<uint64_t> acc(n, 0);
+    for( size_t l=0; l<gadget_2k.L; l++ ) {
+        const uint64_t* d = digits[l].get_ntt_data(engine);
+        const uint64_t* k = ksk_2k[l].data();
+        for( size_t i=0; i<n; i++ ) acc[i] += helper::mul_u32(d[i], k[i]);
+    }
+    Poly res(n, q);
+    uint64_t* r = res.get_ntt_data();
+    for( size_t i=0; i<n; i++ ) r[i] = red_q.reduce(acc[i]);
+    res.inverse_ntt_to_coeff(engine);
+    return res;
+}
+
 size_t AmortizedScheme::first_wrapping_acc() const
 {
-    const auto pos = sparse_key_positions(f);   // decreasing; the gaps sum to pos[0] = s_max
+    const auto pos = sparse_key_positions(bs_key());   // decreasing; the gaps sum to pos[0] = s_max
     if( pos.empty() ) throw std::runtime_error("first_wrapping_acc: no secret key");
     return n - pos[0];
 }

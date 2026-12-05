@@ -96,6 +96,49 @@ if(MSG_BITS GREATER 1 AND NOT PARAM IN_LIST CONFIGS_AMORTIZED)
 endif()
 add_definitions(-DMSG_BITS=${MSG_BITS})
 
+# P3-A: two keys. TWO_KEY=ON: users' ciphertexts, the NAND key and the external KSK under a
+# dense ternary key F, the blind rotation under the sparse key f_s, one F -> f_s gadget key
+# switch per bootstrap. TWO_KEY_SIGMA: standard deviation of the switching-key noise (default:
+# the largest that keeps the predicted p_fail at 2^-64); TWO_KEY_BASE_LOG: log2 of its gadget
+# base (default 1, as in the design note). HAMMING: weight h of the sparse key (amortized sets;
+# the note's 35/26/23 assume two keys).
+run_option(TWO_KEY OFF)
+run_option(TWO_KEY_SIGMA "")
+run_option(TWO_KEY_BASE_LOG "1")
+run_option(HAMMING "")
+if(TWO_KEY)
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "TWO_KEY needs an amortized parameter set")
+    endif()
+    add_definitions(-DTWO_KEY)
+endif()
+if(NOT TWO_KEY_SIGMA STREQUAL "")
+    if(NOT TWO_KEY_SIGMA MATCHES "^[0-9]+([.][0-9]+)?$" OR TWO_KEY_SIGMA MATCHES "^0+([.]0*)?$")
+        message(FATAL_ERROR "TWO_KEY_SIGMA must be a positive number (got '${TWO_KEY_SIGMA}')")
+    endif()
+    if(NOT TWO_KEY)
+        message(WARNING "TWO_KEY_SIGMA only matters with TWO_KEY=ON")
+    endif()
+    add_definitions(-DTWO_KEY_SIGMA=${TWO_KEY_SIGMA})
+endif()
+if(NOT TWO_KEY_BASE_LOG MATCHES "^[1-9]$")
+    message(FATAL_ERROR "TWO_KEY_BASE_LOG must be 1..9 (got '${TWO_KEY_BASE_LOG}')")
+endif()
+add_definitions(-DTWO_KEY_BASE_LOG=${TWO_KEY_BASE_LOG})
+if(NOT HAMMING STREQUAL "")
+    if(NOT HAMMING MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "HAMMING must be a positive integer (got '${HAMMING}')")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "HAMMING applies to the amortized parameter sets")
+    endif()
+    if(NOT TWO_KEY)
+        message(WARNING "HAMMING=${HAMMING} without TWO_KEY: a lighter sparse key is then the users' key itself; "
+                        "the design note's smaller weights assume the two-key mode")
+    endif()
+    add_definitions(-DHAMMING_OVERRIDE=${HAMMING})
+endif()
+
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     add_definitions(-DREJECT_SAMPLING)
 elseif(SELECTED_FUNC STREQUAL "FAILURE_PROBABILITY")
@@ -180,7 +223,7 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
     message(WARNING "ENABLE_P2 with the paper accumulator (Q = 925,697): P2 doubles the blind-rotation noise and "
                     "the predicted p_fail misses 2^-64 (n=2048: 2^-48). P2 is meant on top of P1: use ACC_PARAM=VAR8 (or VAR4).")
 endif()
-message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS}; "
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING}; "
                "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 
 if(LEGACY_BOOTSTRAP)

@@ -162,6 +162,14 @@ private:
     uint64_t msg_p = 2;
     bool acc_key_ready = false;
 
+    /* P3-A: two keys (f holds the dense user key F, f_s the sparse bootstrapping key) */
+    bool two_key_on = false;
+    Poly f_s, f_s_inv;
+    helper::Gadget gadget_2k;
+    std::vector<std::vector<uint64_t>> ksk_2k;   // [l] NTT((e_l + B^l F) / f_s)
+    double sigma_2k = 0;
+    Poly bs_input(Poly& ct) { return two_key_on ? key_switch_to_sparse(ct) : ct; }
+
     /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
     std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
     std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of an odd last 1-bit layer
@@ -261,6 +269,23 @@ public:
     // the accumulator that starts at index j is shifted by s_max (highest position of f) in total,
     // so it wraps (exactly once) iff j >= n - s_max
     size_t first_wrapping_acc() const;
+
+    /* P3-A: two keys. Users' ciphertexts, the NAND key and the external KSK (the target of the
+       bootstrap) are under a dense ternary base key F, kept in f; the blind rotation uses a sparse
+       key f_s. Before the blind rotation one gadget key switch moves the input from F to f_s with
+         K_l = (e_l + B^l F) / f_s,   e_l of standard deviation sigma_e,
+       so f_s is only seen through noise sigma_e. It adds n l gamma^2(log2 B) sigma_e^2 to the
+       input noise. Never switch with the noiseless ratio F / f_s: it would move every low-noise
+       ciphertext under F, and the KSK, to f_s. */
+    void set_two_key(bool on);                         // before gen_sk_key()
+    bool two_key() const { return two_key_on; }
+    void gen_two_key_ksk(double sigma_e, uint64_t base);
+    Poly key_switch_to_sparse(Poly& ct);               // c' with c' f_s = c F + sum_l d_l e_l
+    const Poly& bs_key() const { return two_key_on ? f_s : f; }   // sparse key of the blind rotation
+    Poly phase_bs(Poly& c) { return poly_mul(c, two_key_on ? f_s : f, *engine_q, n, q); }
+    double two_key_sigma() const { return sigma_2k; }
+    const helper::Gadget& two_key_gadget() const { return gadget_2k; }
+    size_t two_key_ksk_bytes() const { return ksk_2k.size()*n*sizeof(uint64_t); }
 
     /* bootstrapping */
     Poly scale_to_exponent(const Poly& ct) const;
