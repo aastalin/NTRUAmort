@@ -1,5 +1,8 @@
 #include <iostream>
 #include "NTRU.h"
+#ifdef ENABLE_PROFILE
+#include "ProfileReport.h"
+#endif
 
 const int iter = 1;
 const char* BOLD_CYAN  = "\033[1;36m";
@@ -66,6 +69,7 @@ void benchmark_native_bootstrapping()
 
 #ifdef ENABLE_PROFILE
     scheme.reset_ep_count();
+    prof::reset();
 #endif
 
     auto t5 = timer.GetElapsedMicroseconds();
@@ -111,6 +115,8 @@ void benchmark_native_bootstrapping()
     if( ep_aut )   printf("  %-18s | %12lu\n", "  - autKeySwitch (l_aut)", ep_aut);
     if( ep_ks )    printf("  %-18s | %12lu\n", "  - keySwitch (l_q)", ep_ks);
     printf("  %-18s | %12.4f\n", "Amortized / slot", (double)ep_total/(double)n);
+    prof::print_report(t_bs, static_cast<double>(n*iter),
+                       static_cast<double>(scheme.get_ep_count()-scheme.get_ep_count_ks()), N, Q, n, q);
 #endif
 
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
@@ -174,6 +180,7 @@ void benchmark_amortized_bootstrapping()
 
 #ifdef ENABLE_PROFILE
     scheme.reset_ep_count();
+    prof::reset();
 #endif
 
     auto t5 = timer.GetElapsedMicroseconds();
@@ -219,6 +226,8 @@ void benchmark_amortized_bootstrapping()
     if( ep_aut )   printf("  %-18s | %12lu\n", "  - autKS (l_aut)", ep_aut);
     if( ep_ks )    printf("  %-18s | %12lu\n", "  - extKS (l_q)", ep_ks);
     printf("  %-18s | %12.4f\n", "Amortized / slot", (double)ep_total/(double)n);
+    prof::print_report(t_bs, static_cast<double>(n*iter),
+                       static_cast<double>(scheme.get_ep_count_sign()+scheme.get_ep_count_mpmul()), N, Q, n, q);
 #endif
 
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);

@@ -16,6 +16,8 @@ NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc
 
     tmp_Q = Poly(N, Q);
     tmp_q = Poly(n, q);
+
+    prof::set_acc_modulus(Q);
 }
 
 
@@ -125,7 +127,11 @@ void NTRUScheme::external_product_ntt(Poly& cu, std::vector<Poly>& cv, std::vect
     ++ep_count;
 #endif
 
-    helper::gadget_decomposition(vec, cu, gadget_Q);
+    {
+        PROF_SEG(prof::SEG_DECOMP);
+        PROF_COUNT_DECOMP(Q, 1);
+        helper::gadget_decomposition(vec, cu, gadget_Q);
+    }
 
     uint64_t* tmp_ptr = tmp_Q.get_ntt_data();
     uint64_t* res_ptr = cu.get_ntt_data();
@@ -134,14 +140,17 @@ void NTRUScheme::external_product_ntt(Poly& cu, std::vector<Poly>& cv, std::vect
     {
         uint64_t* a_ptr = vec[0].get_ntt_data(engine);
         uint64_t* b_ptr = cv[0].get_ntt_data(engine);
+        PROF_SEG(prof::SEG_MAC);
         intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, N, Q, 1);
     }
     for( size_t i=1; i<l_Q; i++ ) {
         uint64_t* a_ptr = vec[i].get_ntt_data(engine);
         uint64_t* b_ptr = cv[i].get_ntt_data(engine);
+        PROF_SEG(prof::SEG_MAC);
         intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, N, Q, 1);
         intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, N, Q);
     }
+    PROF_COUNT_MAC(Q, l_Q);
     cu.mark_ntt_only();
 }
 
@@ -179,6 +188,7 @@ void NTRUScheme::modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod)
 
 Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
 {
+    PROF_CAT(prof::CAT_EXTKS);
     std::vector<Poly> decomp = create_poly_vector(l_q, n, q);
     Poly pi(n,q), res(n, q);
 
@@ -189,13 +199,16 @@ Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
     for( size_t i=0; i<N; i++ ) {
 
         uint64_t* ptr = pi.data();
-        if( i==0 ) {
-            for( size_t k=0; k<n; k++ ) ptr[k] = ct[k].data()[0];
-        } else {
-            for( size_t k=0; k<n; k++ ) {
-                const uint64_t* row = ct[k].data();
-                uint64_t v = row[N-i];
-                ptr[k] = (v==0) ? 0 : (q-v);
+        {
+            PROF_SEG(prof::SEG_MOVE);
+            if( i==0 ) {
+                for( size_t k=0; k<n; k++ ) ptr[k] = ct[k].data()[0];
+            } else {
+                for( size_t k=0; k<n; k++ ) {
+                    const uint64_t* row = ct[k].data();
+                    uint64_t v = row[N-i];
+                    ptr[k] = (v==0) ? 0 : (q-v);
+                }
             }
         }
 
@@ -203,13 +216,19 @@ Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
         ++ep_count; ++ep_count_ks;
 #endif
 
-        helper::gadget_decomposition(decomp, pi, gadget_q);
+        {
+            PROF_SEG(prof::SEG_DECOMP);
+            PROF_COUNT_DECOMP(q, 1);
+            helper::gadget_decomposition(decomp, pi, gadget_q);
+        }
         for( size_t j=0; j<l_q; j++ ) {
             uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
             uint64_t* b_ptr = ksk[i][j].get_ntt_data(engine);
+            PROF_SEG(prof::SEG_MAC);
             intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, n, q, 1);
             intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, q);
         }
+        PROF_COUNT_MAC(q, l_q);
     }
     res.inverse_ntt_to_coeff(engine);
     return res;
@@ -332,9 +351,15 @@ Poly NativeScheme::bootstrapping(Poly& ct)
             int64_t ci = helper::rotated_coeff(conjugated, k, i);
             if( ci==0 ) continue;
 
-            cmux(buffer, tmp_Q, ci, bsk0[i], bsk1[i]);
+            PROF_CAT(prof::CAT_CMUX);
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                cmux(buffer, tmp_Q, ci, bsk0[i], bsk1[i]);
+            }
             external_product(ACC, buffer, vec);
         }
+        PROF_CAT(prof::CAT_EXTKS);
+        PROF_SEG(prof::SEG_MOVE);
         ACC += Q_div_8;
         modulusSwitching(res[k], ACC, q);
     }
@@ -483,6 +508,7 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64
 
 void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk)
 {
+    PROF_CAT(prof::CAT_SIGN);
     auto len = ACC.size();
     std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
     auto engine = engine_Q.get();
@@ -494,9 +520,12 @@ void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<
         int64_t val = (c>Q/2) ? static_cast<int64_t>(c)-static_cast<int64_t>(Q) : static_cast<int64_t>(c);
         if( val==0 ) continue;
 
-        helper::rotate(p,   ACC[k],  val);
-        helper::rotate(out, ACC[k], -val);
-        intel::hexl::EltwiseSubMod(out.data(), out.data(), p.data(), N, Q);
+        {
+            PROF_SEG(prof::SEG_MOVE);
+            helper::rotate(p,   ACC[k],  val);
+            helper::rotate(out, ACC[k], -val);
+            intel::hexl::EltwiseSubMod(out.data(), out.data(), p.data(), N, Q);
+        }
 
 #ifdef ENABLE_PROFILE
         ++ep_count_sign;
@@ -506,6 +535,7 @@ void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<
 
         uint64_t* p_ptr   = p.get_ntt_data(engine);
         uint64_t* out_ptr = out.get_ntt_data();
+        PROF_SEG(prof::SEG_MOVE);
         intel::hexl::EltwiseAddMod(out_ptr, out_ptr, p_ptr, N, Q);
         std::swap(ACC[k], out);
     }
@@ -516,7 +546,10 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
 {
     auto len = ACC.size();
     auto engine = engine_Q.get();
-    for( size_t j=0; j<len; j++ ) ACC[j].get_ntt_data(engine);
+    {
+        PROF_CAT(prof::CAT_CONV);
+        for( size_t j=0; j<len; j++ ) ACC[j].get_ntt_data(engine);
+    }
 
     Poly conj(N, Q);
     uint64_t* conj_ptr = conj.get_ntt_data();
@@ -525,16 +558,26 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
         size_t rot = 1ULL << i;
 
         for( size_t j=0; j<rot; j++ ) {
-            const uint64_t* rot_ptr = ACC[len-rot+j].get_ntt_data(engine);
-            for( size_t k=0; k<N; k++ ) conj_ptr[k] = rot_ptr[N-1-k];
+            {
+                PROF_CAT(prof::CAT_AUTKS);
+                const uint64_t* rot_ptr = ACC[len-rot+j].get_ntt_data(engine);
+                {
+                    PROF_SEG(prof::SEG_MOVE);
+                    for( size_t k=0; k<N; k++ ) conj_ptr[k] = rot_ptr[N-1-k];
+                }
 
-            conj.mark_ntt_only();
-            conj.inverse_ntt_to_coeff(engine);
-            autKeySwitching(buf[j], conj);
+                conj.mark_ntt_only();
+                conj.inverse_ntt_to_coeff(engine);
+                autKeySwitching(buf[j], conj);
+            }
 
+            PROF_CAT(prof::CAT_CMUX);
             const uint64_t* acc_ptr = ACC[j].get_ntt_data(engine);
             uint64_t* buf_ptr = buf[j].get_ntt_data(engine);
-            intel::hexl::EltwiseSubMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                intel::hexl::EltwiseSubMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
+            }
             buf[j].inverse_ntt_to_coeff(engine);
 
 #ifdef ENABLE_PROFILE
@@ -542,13 +585,18 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
 #endif
 
             external_product_ntt(buf[j], bsk[i], vec);
+            PROF_SEG(prof::SEG_MOVE);
             intel::hexl::EltwiseAddMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
         }
         for( size_t j=rot; j<len; j++ ) {
+            PROF_CAT(prof::CAT_CMUX);
             const uint64_t* rot_ptr = ACC[j-rot].get_ntt_data(engine);
             const uint64_t* acc_ptr = ACC[j].get_ntt_data(engine);
             uint64_t* buf_ptr = buf[j].get_ntt_data();
-            intel::hexl::EltwiseSubMod(buf_ptr, rot_ptr, acc_ptr, N, Q);
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                intel::hexl::EltwiseSubMod(buf_ptr, rot_ptr, acc_ptr, N, Q);
+            }
 
             buf[j].mark_ntt_only();
             buf[j].inverse_ntt_to_coeff(engine);
@@ -558,10 +606,12 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
 #endif
 
             external_product_ntt(buf[j], bsk[i], vec);
+            PROF_SEG(prof::SEG_MOVE);
             intel::hexl::EltwiseAddMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
         }
         std::swap(ACC, buf);
     }
+    PROF_CAT(prof::CAT_CONV);
     for( size_t j=0; j<len; j++ ) ACC[j].inverse_ntt_to_coeff(engine);
 }
 
@@ -585,9 +635,13 @@ Poly AmortizedScheme::bootstrapping(Poly& ct)
     }
 
     std::vector<Poly> res = create_poly_vector(n, N, q);
-    for( size_t k=0; k<n; k++ ) {
-        ACC[k] += Q_div_8;
-        modulusSwitching(res[k], ACC[k], q);
+    {
+        PROF_CAT(prof::CAT_EXTKS);
+        PROF_SEG(prof::SEG_MOVE);
+        for( size_t k=0; k<n; k++ ) {
+            ACC[k] += Q_div_8;
+            modulusSwitching(res[k], ACC[k], q);
+        }
     }
     return keySwitching(res);
 }
@@ -604,18 +658,25 @@ void AmortizedScheme::autKeySwitching(Poly& res, Poly& ct)
     uint64_t* tmp_ptr = tmp_Q.get_ntt_data();
     uint64_t* res_ptr = res.get_ntt_data();
 
-    helper::gadget_decomposition(decomp, ct, gadget_aut);
+    {
+        PROF_SEG(prof::SEG_DECOMP);
+        PROF_COUNT_DECOMP(Q, 1);
+        helper::gadget_decomposition(decomp, ct, gadget_aut);
+    }
     {
         uint64_t* a_ptr = decomp[0].get_ntt_data(engine);
         uint64_t* b_ptr = ksk_aut[0].get_ntt_data();
+        PROF_SEG(prof::SEG_MAC);
         intel::hexl::EltwiseMultMod(res_ptr, a_ptr, b_ptr, N, Q, 1);
     }
     for( size_t j=1; j<l_aut; j++ ) {
         uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
         uint64_t* b_ptr = ksk_aut[j].get_ntt_data();
+        PROF_SEG(prof::SEG_MAC);
         intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, N, Q, 1);
         intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, N, Q);
     }
+    PROF_COUNT_MAC(Q, l_aut);
     res.mark_ntt_only();
 }
 

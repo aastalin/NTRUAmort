@@ -2,6 +2,7 @@
 #define DATA_H_
 
 #include <iostream>
+#include "Profile.h"
 
 
 class Poly {
@@ -38,6 +39,8 @@ public:
     uint64_t* get_ntt_data(intel::hexl::NTT* ntt_engine=nullptr) {
         if( ntt.size()!=_len ) ntt.resize(_len);
         if( !ntt_valid && ntt_engine ) {
+            PROF_COUNT_FWD(_mod, 1);
+            PROF_SEG(prof::SEG_NTT);
             ntt_engine->ComputeForward(ntt.data(), coeff.data(), 1, 1);
             ntt_valid = true;
         }
@@ -50,6 +53,8 @@ public:
             throw std::runtime_error("Inverse NTT failed");
             return;
         }
+        PROF_COUNT_INV(_mod, 1);
+        PROF_SEG(prof::SEG_NTT);
         ntt_engine->ComputeInverse(coeff.data(), ntt.data(), 1, 1);
         ntt_only = false;
     }
