@@ -78,6 +78,81 @@ inline Poly rotate(const Poly& src, int64_t r) {
 
 
 //---------------------------
+//   P0-B: lazily reduced inner products
+//---------------------------
+
+// Residues below 2^25 multiply to less than 2^50, so thousands of products fit in a 64-bit
+// accumulator. Inner products are accumulated unreduced and reduced once at the end.
+struct LazyReducer {
+    uint64_t mod = 0;
+    double   inv = 0.0;
+
+    LazyReducer() = default;
+    explicit LazyReducer(uint64_t m) : mod(m), inv(1.0/static_cast<double>(m)) {
+        if( m<=(1ULL<<11) || m>=(1ULL<<31) ) throw std::runtime_error("LazyReducer: modulus must be in (2^11, 2^31)");
+    }
+
+    // largest number of products of residues that may be summed before reduce()
+    uint64_t max_terms() const { return ((1ULL<<62)-1) / ((mod-1)*(mod-1)); }
+
+    // x mod `mod` for x < 2^62: the double quotient estimate is off by at most one
+    inline uint64_t reduce(uint64_t x) const {
+        const uint64_t qe = static_cast<uint64_t>(static_cast<double>(x)*inv);
+        int64_t r = static_cast<int64_t>(x - qe*mod);
+        r += static_cast<int64_t>(mod) & -static_cast<int64_t>(r<0);
+        r -= static_cast<int64_t>(mod) & -static_cast<int64_t>(r>=static_cast<int64_t>(mod));
+        return static_cast<uint64_t>(r);
+    }
+};
+
+constexpr size_t kMaxTerms = 16;   // terms of one inner product (digits + extra product)
+
+inline uint64_t mul_u32(uint64_t a, uint64_t b) {
+    return static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b);
+}
+
+template <size_t L, bool ADD>
+inline void inner_product_kernel(uint64_t* out, const uint64_t* const* a, const uint64_t* const* b,
+                                 const uint64_t* add, size_t len, const LazyReducer red)
+{
+    const uint64_t* A[L];
+    const uint64_t* B[L];
+    for( size_t j=0; j<L; j++ ) { A[j] = a[j]; B[j] = b[j]; }
+    // out may be the same array as an input (same index only): no loop-carried dependence
+#pragma GCC ivdep
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = ADD ? add[k] : 0;
+        for( size_t j=0; j<L; j++ ) s += mul_u32(A[j][k], B[j][k]);
+        out[k] = red.reduce(s);
+    }
+}
+
+// out[k] = (sum_{j<L} a[j][k]*b[j][k] + add[k]) mod red.mod, reduced once.
+// Inputs are canonical residues (< mod < 2^31); `add` may be null; `out` may alias a[0] or add.
+inline void inner_product_lazy(uint64_t* out, const uint64_t* const* a, const uint64_t* const* b,
+                               size_t L, const uint64_t* add, size_t len, const LazyReducer& red)
+{
+    if( red.mod >= (1ULL<<26) ) throw std::runtime_error("inner_product_lazy: modulus must be below 2^26");
+#define IP_CASE(l) case l: \
+        if( add ) inner_product_kernel<l, true >(out, a, b, add, len, red); \
+        else      inner_product_kernel<l, false>(out, a, b, add, len, red); \
+        return;
+    switch( L ) {
+        IP_CASE(1) IP_CASE(2) IP_CASE(3) IP_CASE(4) IP_CASE(5)
+        IP_CASE(6) IP_CASE(7) IP_CASE(8) IP_CASE(9) IP_CASE(10)
+        default: break;
+    }
+#undef IP_CASE
+    if( L+1 > red.max_terms() ) throw std::runtime_error("inner_product_lazy: too many terms");
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = add ? add[k] : 0;
+        for( size_t j=0; j<L; j++ ) s += mul_u32(a[j][k], b[j][k]);
+        out[k] = red.reduce(s);
+    }
+}
+
+
+//---------------------------
 //   Gadget
 //---------------------------
 

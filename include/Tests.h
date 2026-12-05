@@ -147,6 +147,70 @@ inline void test_decomposition(AmortizedScheme& scheme)
 
 
 //---------------------------
+//   P0-B: lazy reduction
+//---------------------------
+
+inline void test_lazy_reduction()
+{
+    printf("  [lazy] LazyReducer and lazily reduced inner products\n");
+    std::mt19937_64 gen(17);
+    bool red_ok = true;
+    for( uint64_t mod : { (uint64_t)Q, (uint64_t)q, (uint64_t)925697, (uint64_t)5308417,
+                          (uint64_t)11778049, (uint64_t)25417729, (uint64_t)5767169 } ) {
+        if( mod>=(1ULL<<31) ) continue;
+        helper::LazyReducer red(mod);
+        // edge values around multiples of mod and the top of the valid range
+        std::vector<uint64_t> xs = { 0, 1, mod-1, mod, mod+1, 2*mod-1, 2*mod, (1ULL<<62)-1, (1ULL<<53)-1, (1ULL<<53), (1ULL<<53)+1 };
+        for( uint64_t k : { (uint64_t)3, (uint64_t)1000003, (uint64_t)(((1ULL<<62)-1)/mod) } ) {
+            for( int64_t d=-2; d<=2; d++ ) xs.push_back(k*mod + d);
+        }
+        for( int i=0; i<2000000; i++ ) xs.push_back(gen() >> 2);            // uniform in [0, 2^62)
+        for( int i=0; i<2000000; i++ ) xs.push_back(gen() >> (2 + gen()%40)); // all magnitudes
+        for( uint64_t x : xs ) {
+            if( x>=(1ULL<<62) ) continue;
+            red_ok &= (red.reduce(x)==x % mod);
+        }
+    }
+    check(red_ok, "reduce(x) == x mod Q for x < 2^62 (edge cases + 4M random values per modulus)");
+
+    helper::LazyReducer red(Q);
+    bool ip_ok = true;
+    const size_t len = 1024;
+    std::vector<std::vector<uint64_t>> A(12, std::vector<uint64_t>(len)), B(12, std::vector<uint64_t>(len));
+    std::vector<uint64_t> add(len), out(len), out2(len);
+    for( size_t L=1; L<=11; L++ ) {
+        for( int trial=0; trial<4; trial++ ) {
+            for( size_t j=0; j<L; j++ ) for( size_t k=0; k<len; k++ ) {
+                A[j][k] = (trial==0) ? Q-1 : gen() % Q;
+                B[j][k] = (trial==0) ? Q-1 : gen() % Q;
+            }
+            for( size_t k=0; k<len; k++ ) add[k] = (trial==0) ? Q-1 : gen() % Q;
+            const uint64_t* a[12]; const uint64_t* b[12];
+            for( size_t j=0; j<L; j++ ) { a[j] = A[j].data(); b[j] = B[j].data(); }
+            for( int use_add=0; use_add<2; use_add++ ) {
+                helper::inner_product_lazy(out.data(), a, b, L, use_add ? add.data() : nullptr, len, red);
+                for( size_t k=0; k<len; k++ ) {
+                    uint64_t ref = use_add ? add[k] : 0;
+                    for( size_t j=0; j<L; j++ ) ref = (ref + mul_mod_u64(A[j][k], B[j][k], Q)) % Q;
+                    ip_ok &= (out[k]==ref);
+                }
+            }
+            // in place: out is the first operand
+            out2 = A[0];
+            a[0] = out2.data();
+            helper::inner_product_lazy(out2.data(), a, b, L, nullptr, len, red);
+            for( size_t k=0; k<len; k++ ) {
+                uint64_t ref = 0;
+                for( size_t j=0; j<L; j++ ) ref = (ref + mul_mod_u64(A[j][k], B[j][k], Q)) % Q;
+                ip_ok &= (out2[k]==ref);
+            }
+        }
+    }
+    check(ip_ok, "inner_product_lazy == term-by-term modular sum, L = 1..11, with/without addend, in place");
+}
+
+
+//---------------------------
 //   External product
 //---------------------------
 
@@ -193,6 +257,57 @@ inline void test_external_product(AmortizedScheme& scheme)
         ok &= (std::memcmp(back[j].get_ntt_data(), key[j].get_ntt_data(), N*sizeof(uint64_t))==0);
     }
     check(ok, "fold_key(unfold(fold(K))) == K");
+}
+
+
+//---------------------------
+//   External key switch (P0-B) vs the original term-by-term reduction
+//---------------------------
+
+inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
+{
+    // copy of the original NTRUScheme::keySwitching (EltwiseMultMod + EltwiseAddMod per term)
+    auto& engine = scheme.get_engine_q();
+    const auto& ksk = scheme.get_ksk();
+    std::vector<Poly> decomp = create_poly_vector(scheme.l_q, n, q);
+    Poly pi(n, q), res(n, q), tmp(n, q);
+    uint64_t* tmp_ptr = tmp.get_ntt_data();
+    uint64_t* res_ptr = res.get_ntt_data();
+    for( size_t i=0; i<N; i++ ) {
+        uint64_t* ptr = pi.data();
+        if( i==0 ) {
+            for( size_t k=0; k<n; k++ ) ptr[k] = static_cast<const Poly&>(ct[k])[0];
+        } else {
+            for( size_t k=0; k<n; k++ ) {
+                uint64_t v = static_cast<const Poly&>(ct[k])[N-i];
+                ptr[k] = (v==0) ? 0 : (q-v);
+            }
+        }
+        helper::gadget_decomposition(decomp, pi, scheme.gadget_q);
+        for( size_t j=0; j<scheme.l_q; j++ ) {
+            uint64_t* a_ptr = decomp[j].get_ntt_data(&engine);
+            const uint64_t* b_ptr = ksk[i][j].get_ntt_data();
+            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, n, q, 1);
+            intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, q);
+        }
+    }
+    res.inverse_ntt_to_coeff(&engine);
+    return res;
+}
+
+inline void test_key_switch(AmortizedScheme& scheme)
+{
+    printf("  [extKS] lazily reduced external key switch == original\n");
+    std::mt19937_64 gen(19);
+    bool ok = true;
+    for( int trial=0; trial<2; trial++ ) {
+        std::vector<Poly> ct;
+        for( size_t k=0; k<n; k++ ) ct.push_back(random_poly(N, q, gen));
+        Poly ref = reference_key_switch(scheme, ct);
+        Poly res = scheme.keySwitching(ct);
+        ok &= equal(ref, res);
+    }
+    check(ok, "keySwitching == original term-by-term version (2 random inputs)");
 }
 
 
@@ -308,7 +423,9 @@ inline int run_all()
 
     test_ntt_tables(scheme);
     test_decomposition(scheme);
+    test_lazy_reduction();
     test_external_product(scheme);
+    test_key_switch(scheme);
     test_bootstrap_bit_exact(scheme);
 
     printf("\n%d checks, %d failed\n", checks, failures);

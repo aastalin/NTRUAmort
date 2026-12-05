@@ -25,6 +25,8 @@ protected:
     Poly T;
     uint64_t Q_div_8;
 
+    helper::LazyReducer red_q, red_Q;   // P0-B
+
     Poly tmp_q, tmp_Q;
 public:
     size_t l_q;
@@ -127,7 +129,7 @@ private:
     NttTables ntt_tab;
     std::vector<uint64_t> T_ntt;    // NTT of the test vector
     bool keys_folded = false;       // keys hold (K_0, K_j - g_j K_0) instead of (K_0, K_j)
-    std::vector<uint64_t> ws_coeff, ws_t, ws_dig, ws_tmp, ws_D, ws_p, ws_m, ws_mneg, ws_R, ws_KS;
+    std::vector<uint64_t> ws_coeff, ws_t, ws_dig, ws_D, ws_m, ws_R, ws_KS;
 
 public:
     using LegacyLayerHook = std::function<void(size_t layer, std::vector<Poly>& ACC)>;
@@ -158,7 +160,9 @@ public:
     const NttTables& get_ntt_tables() const { return ntt_tab; }
     const std::vector<uint64_t>& get_test_vector_ntt() const { return T_ntt; }
 
-    void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g);
+    // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
+    void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
+                const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr);
     void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
     void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                    const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {});
