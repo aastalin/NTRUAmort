@@ -45,6 +45,34 @@ void generate_acc_noise(Poly& poly, const NoiseDist& dist)
 }
 
 
+//---------------------------
+//   Sparse key: positions, gaps and the rejection rule
+//---------------------------
+
+std::vector<size_t> sparse_key_positions(const Poly& key)
+{
+    std::vector<size_t> pos;
+    for( size_t i=key.size(); i-->0; ) {
+        if( key[i]!=0 ) pos.push_back(i);
+    }
+    return pos;
+}
+
+std::vector<size_t> sparse_key_gaps(const std::vector<size_t>& positions)
+{
+    const size_t h = positions.size();
+    std::vector<size_t> gaps(h);
+    for( size_t i=0; i<h; i++ ) gaps[i] = (i+1==h) ? positions[i] : positions[i]-positions[i+1];
+    return gaps;
+}
+
+bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos)
+{
+    for( auto d : gaps ) if( d>=R_pos ) return false;
+    return true;
+}
+
+
 /* Basic Scheme */
 
 NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc(N, Q)
@@ -452,27 +480,12 @@ void AmortizedScheme::gen_sk_key()
     std::vector<uint64_t> workspace(n);
     uint64_t* f_ptr = finv.get_ntt_data();
 
-    size_t B = 1<<l_pos;
-    std::vector<size_t> idx;
-    idx.reserve(hamming);
+    const size_t B = size_t(1) << l_pos;
     while( true ) {
-        idx.clear();
         generate_sparse_ternary(f, hamming);
         if( !find_inverse(f_ptr, f, *engine_q, workspace, n, q) ) continue;
         f.inverse_ntt_to_coeff(engine_q.get());
-        for( size_t i=f.size(); i-->0; ) {
-            if( f[i]!=0 ) idx.push_back(i);
-        }
-
-        bool is_valid = true;
-        for( size_t i=0; i<hamming; i++ ) {
-            size_t val = (i+1==static_cast<size_t>(hamming)) ? idx[i] : idx[i]-idx[i+1];
-            if( val>=B ) {
-                is_valid = false;
-                break;
-            }
-        }
-        if( !is_valid) continue;
+        if( !sparse_key_accepted(sparse_key_gaps(sparse_key_positions(f)), B) ) continue;
         finv.inverse_ntt_to_coeff(engine_q.get());
         break;
     }
@@ -494,12 +507,8 @@ void AmortizedScheme::gen_bs_key(uint64_t delta)
 {
     printf("Reject Sampling: h=%ld, L_pos=%ld, B=%u\n", hamming, l_pos, (1<<l_pos));
 
-    std::vector<size_t> idx;
-    idx.reserve(hamming);
-
-    for( size_t i=f.size(); i-->0; ) {
-        if( f[i]!=0 ) idx.push_back(i);
-    }
+    const std::vector<size_t> idx  = sparse_key_positions(f);
+    const std::vector<size_t> gaps = sparse_key_gaps(idx);
     assert(static_cast<size_t>(hamming)==idx.size());
 
     Poly v0(N,Q), v1(N,Q);
@@ -510,7 +519,7 @@ void AmortizedScheme::gen_bs_key(uint64_t delta)
 
     for( size_t i=0; i<hamming; i++ ) {
         bsk_pos[i].resize(l_pos);
-        size_t val = (i+1==static_cast<size_t>(hamming)) ? idx[i] : (idx[i]-idx[i+1]);
+        size_t val = gaps[i];
 
         for( size_t j=0; j<l_pos; j++ ) {
             auto v = (val&1) ? v1 : v0;
@@ -1010,19 +1019,12 @@ void AmortizedScheme::degree_upper_bound_test(size_t count)
             break;
         }
 
-        std::vector<size_t> idx;
-        idx.reserve(hamming);
-
-        for( size_t j=f.size(); j-->0; ) {
-            if( key[j]!=0 ) idx.push_back(j);
-        }
-        assert(static_cast<size_t>(hamming)==idx.size());
+        // same rule as gen_sk_key(): a key passes at R_pos iff max gap < R_pos (last term included)
+        const std::vector<size_t> gaps = sparse_key_gaps(sparse_key_positions(key));
+        assert(static_cast<size_t>(hamming)==gaps.size());
 
         size_t m = 0;
-        for( size_t j=0; j<hamming; j++ ) {
-            size_t v = (j+1==static_cast<size_t>(hamming)) ? idx[j] : (idx[j]-idx[j+1]);
-            if( v>m ) m = v;
-        }
+        for( auto v : gaps ) if( v>m ) m = v;
         int k = (m==0) ? 0 : (std::bit_width(m) - 1);
         if( k>=num_buckets ) k = num_buckets-1;
         buckets[k]++;

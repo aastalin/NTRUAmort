@@ -11,6 +11,13 @@
 // P1: noise of the bootstrapping keys (EncV) and of ksk_aut, distribution chosen in Param.h
 void generate_acc_noise(Poly& poly, const NoiseDist& dist);
 
+// Non-zero positions of a sparse key, highest first, and the gaps the blind rotation walks:
+// d_i = p_i - p_{i+1} for i < h-1, d_{h-1} = p_{h-1}. Key generation and the REJECT_SAMPLING
+// Monte Carlo share this rule: a key is accepted iff every d_i < R_pos (last term included).
+std::vector<size_t> sparse_key_positions(const Poly& key);
+std::vector<size_t> sparse_key_gaps(const std::vector<size_t>& positions);
+bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos);
+
 
 //---------------------------
 //   Basic Scheme (shared)

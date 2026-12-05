@@ -21,7 +21,7 @@ set(ALLOWED_FUNCTIONS
 )
 
 if(NOT SELECTED_FUNC IN_LIST ALLOWED_FUNCTIONS)
-    message(STATUS "Invalid function selected: '${SELECTED_FUNC}'. Defaulting to bootstrap CONFIG_AMORTIZED_1024.")
+    message(STATUS "Invalid function selected: '${SELECTED_FUNC}'. Defaulting to bootstrap.")
 endif()
 
 set(IS_VALID_CONFIG FALSE)
@@ -38,9 +38,19 @@ endif()
 if(IS_VALID_CONFIG)
     add_definitions(-D${PARAM})
 else()
-    message(STATUS "Invalid or unsupported parameter ('${PARAM}') for function '${SELECTED_FUNC}'. Defaulting to bootstrap CONFIG_AMORTIZED_1024.")
-    add_definitions(-DCONFIG_AMORTIZED_1024)
+    message(STATUS "Invalid or unsupported parameter ('${PARAM}') for function '${SELECTED_FUNC}'. Defaulting to CONFIG_AMORTIZED_2048.")
+    set(PARAM "CONFIG_AMORTIZED_2048")
+    add_definitions(-DCONFIG_AMORTIZED_2048)
 endif()
+
+if(PARAM STREQUAL "CONFIG_AMORTIZED_1024")
+    message(WARNING "CONFIG_AMORTIZED_1024 is estimated below 128-bit security (sparse key of weight 78, "
+                    "variance 0.076: DvW beta about 208-260, i.e. 91-106 bits). Use it only to reproduce the paper.")
+endif()
+
+# Number of NAND + bootstrap trials of FAILURE_PROBABILITY (each gives n noise samples)
+set(FAIL_TRIALS "100" CACHE STRING "Trials of the FAILURE_PROBABILITY experiment")
+add_definitions(-DFAIL_TRIALS=${FAIL_TRIALS})
 
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     add_definitions(-DREJECT_SAMPLING)

@@ -54,8 +54,8 @@ private:
 
 class NoiseStats {
 private:
-    double sum = 0.0;
-    double sum2 = 0.0;
+    // running central moments (Welford / Terriberry): mean, M2, M3, M4
+    double _mean = 0.0, M2 = 0.0, M3 = 0.0, M4 = 0.0;
     double _max_abs = 0.0;
     size_t _count = 0;
     size_t fail_count = 0;
@@ -63,26 +63,38 @@ private:
 
 public:
     void record(int64_t signed_err) {
-        double e = static_cast<double>(signed_err);
-        sum  += e;
-        sum2 += e * e;
-        _max_abs = std::max(_max_abs, std::abs(e));
+        const double e  = static_cast<double>(signed_err);
+        const double n1 = static_cast<double>(_count);
         _count++;
+        const double nn = static_cast<double>(_count);
+        const double d  = e - _mean;
+        const double dn = d / nn;
+        const double dn2 = dn*dn;
+        const double t1 = d*dn*n1;
+        _mean += dn;
+        M4 += t1*dn2*(nn*nn - 3*nn + 3) + 6*dn2*M2 - 4*dn*M3;
+        M3 += t1*dn*(nn - 2) - 3*dn*M2;
+        M2 += t1;
+        _max_abs = std::max(_max_abs, std::abs(e));
     }
 
     void record_vector(const std::vector<int64_t>& errs) {
         for( auto e:errs ) record(e);
     }
 
-    double mean() const { return _count ? sum/_count : 0.0; }
-    double variance() const {
-        if( _count<2 ) return 0.0;
-        double m = mean();
-        return sum2/_count - m*m;
-    }
+    double mean() const { return _mean; }
+    double variance() const { return (_count<2) ? 0.0 : M2/static_cast<double>(_count); }
     double sigma()  const { return std::sqrt(variance()); }
     double max_abs() const { return _max_abs; }
     size_t count()   const { return _count; }
+
+    // sample skewness and excess kurtosis (both 0 for a Gaussian)
+    double skewness() const {
+        return (M2>0) ? std::sqrt(static_cast<double>(_count))*M3/std::pow(M2, 1.5) : 0.0;
+    }
+    double excess_kurtosis() const {
+        return (M2>0) ? static_cast<double>(_count)*M4/(M2*M2) - 3.0 : 0.0;
+    }
 
     size_t failures() const { return fail_count; }
     size_t total_fail_checks() const { return fail_total; }
@@ -104,8 +116,10 @@ public:
     void print(const char* label, double threshold) const {
         double p_fail = pr_fail_gaussian(threshold);
         double p_fail_log2 = (p_fail>0.0) ? std::log2(p_fail) : -INFINITY;
-        std::printf("[%s] count=%zu  sigma=%.2f  max|err|=%.0f  threshold=%.0f  Pr_fail=%.3e (2^%.1f)\n",
-                    label, _count, sigma(), max_abs(), threshold, p_fail, p_fail_log2);
+        std::printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  max|err|=%.0f (%.2f sigma)  skew=%.4f  excess kurtosis=%.4f\n",
+                    label, _count, mean(), sigma(), max_abs(), sigma()>0 ? max_abs()/sigma() : 0.0,
+                    skewness(), excess_kurtosis());
+        std::printf("[%s] threshold=%.0f  Gaussian Pr_fail=%.3e (2^%.1f)\n", label, threshold, p_fail, p_fail_log2);
     }
 };
 

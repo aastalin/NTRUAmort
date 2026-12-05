@@ -9,6 +9,10 @@
 #endif
 
 const int iter = 1;
+
+#ifndef FAIL_TRIALS
+#define FAIL_TRIALS 100
+#endif
 const char* BOLD_CYAN  = "\033[1;36m";
 const char* BOLD_WHITE = "\033[1;37m";
 const char* BR_YELLOW  = "\033[93m";
@@ -130,6 +134,52 @@ void benchmark_native_bootstrapping()
 
 
 //---------------------------
+//   Parameter report (doc: "measurement and reporting")
+//---------------------------
+
+void print_parameter_report(AmortizedScheme& scheme)
+{
+    const char* dist_name[3] = { "ternary", "uniform", "centered binomial" };
+    printf("\n%sParameters%s\n", BOLD_WHITE, RESET);
+#if defined(CONFIG_AMORTIZED_1024)
+    printf("  %sWARNING: n=1024 is estimated below 128-bit security; paper reproduction only%s\n", RED, RESET);
+#endif
+    printf("  n=%lu  N=%lu  q=%lu  Q=%lu  h=%lu  R_pos=2^%zu\n", n, N, q, Q, hamming, l_pos);
+    printf("  bsk/ksk_aut noise: %s (param %u), variance %.3g\n",
+           dist_name[acc_noise.kind], acc_noise.param, acc_noise.variance());
+    printf("  gadgets: base (B_q=%lu, l_q=%zu, drop_q=%lu)  accumulator %s  automorphism %s\n",
+           scheme.gadget_q.base, scheme.l_q, scheme.gadget_q.drop,
+           helper::gadget_str(scheme.gadget_Q).c_str(), helper::gadget_str(scheme.gadget_aut).c_str());
+#if defined(LEGACY_BOOTSTRAP)
+    printf("  blind rotation: original implementation (LEGACY_BOOTSTRAP)\n");
+#else
+    printf("  blind rotation: P0 (NTT-domain accumulators, 1-bit CMux), %zu EncV per key coefficient\n", l_pos+1);
+#endif
+
+    const double MiB = 1024.0*1024.0;
+    const double ct_b   = static_cast<double>(n)*8;
+    const double encv   = static_cast<double>(l_pos+1);
+    const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
+    const double aut_b  = static_cast<double>(scheme.l_aut)*N*8;
+    const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*8;
+    printf("  sizes (8-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",
+           ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, (bsk_b+aut_b+ksk_b)/MiB);
+
+    auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
+                               acc_noise.variance());
+    noise::print(model, q);
+
+    printf("  security inputs (run the original estimators; nothing is estimated here):\n");
+    printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
+           N, Q, acc_noise.variance());
+    printf("    base ring, DvW estimator: n=%lu, q=%lu, variance h/n = %.4f (sparse key)\n",
+           n, q, static_cast<double>(hamming)/static_cast<double>(n));
+    printf("    base ring, Lattice Estimator: n=%lu, q=%lu, secret sparse ternary weight %lu, error ternary (var 0.5)\n",
+           n, q, hamming);
+}
+
+
+//---------------------------
 //   Bootstrapping (amorted)
 //---------------------------
 
@@ -154,6 +204,7 @@ void benchmark_amortized_bootstrapping()
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
     auto t1 = timer.GetElapsedMicroseconds();
+    print_parameter_report(scheme);
 
     printf("  Base scheme: n=%lu, q=%lu\n", n, q);
     scheme.get_sk().print("  > f ");
@@ -247,6 +298,9 @@ void benchmark_amortized_bootstrapping()
 void amortized_key_distribution()
 {
     printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Reject Sampling", RESET);
+#if defined(CONFIG_AMORTIZED_1024)
+    printf("  %sWARNING: n=1024 is estimated below 128-bit security; paper reproduction only%s\n", RED, RESET);
+#endif
 
     AmortizedScheme scheme;
     scheme.degree_upper_bound_test(100000);
@@ -349,12 +403,10 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     scheme.gen_ks_key();
     scheme.gen_automorphism_ks_key();
 
-    printf("  Base scheme: n=%lu, q=%lu\n", n, q);
-    printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
+    print_parameter_report(scheme);
 
     auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
                                acc_noise.variance());
-    noise::print(model, q);
     failure_test(scheme, TRIALS, threshold, &model);
 }
 
@@ -480,9 +532,9 @@ int main() {
 #elif defined(FAILURE_PROBABILITY)
 
   #if defined(CONFIG_AMORTIZED_1024) || defined(CONFIG_AMORTIZED_2048) || defined(CONFIG_AMORTIZED_4096) || defined(CONFIG_AMORTIZED_8192) 
-    failure_amortized_test(3, static_cast<double>(q)/16.0);
+    failure_amortized_test(FAIL_TRIALS, static_cast<double>(q)/16.0);
   #else
-    failure_native_test(3, static_cast<double>(q)/16.0);
+    failure_native_test(FAIL_TRIALS, static_cast<double>(q)/16.0);
   #endif
 
 #elif defined(CONFIG_AMORTIZED_1024) || defined(CONFIG_AMORTIZED_2048) || defined(CONFIG_AMORTIZED_4096) || defined(CONFIG_AMORTIZED_8192) 
