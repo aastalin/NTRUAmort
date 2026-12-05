@@ -122,10 +122,10 @@ public:
     void print(const char* label, double threshold) const {
         double p_fail = pr_fail_gaussian(threshold);
         double p_fail_log2 = (p_fail>0.0) ? std::log2(p_fail) : -INFINITY;
-        std::printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f (%.2f sigma)  skew=%.4f  excess kurtosis=%.4f\n",
-                    label, _count, mean(), sigma(), rms(), max_abs(), sigma()>0 ? max_abs()/sigma() : 0.0,
+        std::printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f (%.2f rms)  skew=%.4f  excess kurtosis=%.4f\n",
+                    label, _count, mean(), sigma(), rms(), max_abs(), rms()>0 ? max_abs()/rms() : 0.0,
                     skewness(), excess_kurtosis());
-        std::printf("[%s] threshold=%.0f  Gaussian Pr_fail (measured mean and sigma)=%.3e (2^%.1f)\n",
+        std::printf("[%s] threshold=%.0f  Gaussian Pr_fail (measured mean and sigma, this key)=%.3e (2^%.1f)\n",
                     label, threshold, p_fail, p_fail_log2);
     }
 };

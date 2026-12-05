@@ -14,7 +14,8 @@
 //   p_fail = erfc((q/16 - 5/4) / sqrt(2 E_out))
 //   s2 = noise variance of bsk / ksk_aut, v = variance of f' (ternary, 0.5),
 //   sigma^2 = noise variance of the external key-switching key (ternary, 0.5).
-//   Same formulas as scripts/noise_model.py.
+//   Same formulas as scripts/noise_model.py; for P2 with an odd number of bits the C++ model
+//   also counts one E_ksaut for the last 1-bit layer (noise_model.py --p2-odd-ksaut).
 //---------------------------------------------------------------------------
 
 #include <cmath>

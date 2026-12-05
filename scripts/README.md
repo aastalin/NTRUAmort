@@ -28,7 +28,7 @@ python3 scripts/noise_model.py estimator-inputs     # Sage 片段與紀錄樣板
 python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉）
 ```
 
-`eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut）和 `--p2-k0-derived`（K_0 載入時推出，每層 6 個單位）是文件沒有預設的選項。
+`eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut；C++ 的 `include/NoiseModel.h` 一律這樣算，所以 n=8192 要加這個旗標才和程式的報表一致）和 `--p2-k0-derived`（K_0 載入時推出，每層 6 個單位）是文件沒有預設的選項。
 
 ## 模型（附錄公式）
 
