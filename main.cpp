@@ -133,6 +133,17 @@ void benchmark_native_bootstrapping()
 }
 
 
+// ksk_aut is needed by the 1-bit blind rotation, and by P2 only for an odd last 1-bit layer
+bool needs_ksk_aut(const AmortizedScheme& scheme) {
+#if defined(BLIND_ROTATION_P2)
+    return scheme.p2_has_last();
+#else
+    (void)scheme;
+    return true;
+#endif
+}
+
+
 //---------------------------
 //   Parameter report (doc: "measurement and reporting")
 //---------------------------
@@ -178,7 +189,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     const double encv = static_cast<double>(l_pos+1);
 #endif
     const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
-    const double aut_b  = static_cast<double>(scheme.l_aut)*N*8;
+    const double aut_b  = static_cast<double>(scheme.get_ksk_aut().size())*N*8;   // 0 if not generated
     const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*8;
     printf("  sizes (8-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, (bsk_b+aut_b+ksk_b)/MiB);
@@ -232,7 +243,7 @@ void benchmark_amortized_bootstrapping()
     scheme.gen_bs_key(delta_Q);
 #endif
     scheme.gen_ks_key();
-    scheme.gen_automorphism_ks_key();
+    if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
     auto t1 = timer.GetElapsedMicroseconds();
     print_parameter_report(scheme);
 
@@ -443,7 +454,7 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     scheme.gen_bs_key(delta_Q);
 #endif
     scheme.gen_ks_key();
-    scheme.gen_automorphism_ks_key();
+    if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
 
     print_parameter_report(scheme);
 
@@ -575,7 +586,7 @@ void run_size_amortized_measurement() {
         scheme.gen_bs_key((Q+2) / 4);
 #endif
         scheme.gen_ks_key();
-        scheme.gen_automorphism_ks_key();
+        if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
         measure_amortized(scheme);
     }
 }

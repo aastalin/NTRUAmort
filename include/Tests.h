@@ -55,6 +55,13 @@ inline std::vector<Poly> folded(std::vector<Poly> key, const helper::Gadget& g) 
     return key;
 }
 
+// copy of one of the scheme's keys in the original (unfolded) form, whatever state the scheme's
+// keys are in (bootstrapping_ntt() folds them in place, bootstrapping_legacy() unfolds them)
+inline std::vector<Poly> original_form(const AmortizedScheme& scheme, std::vector<Poly> key, const helper::Gadget& g) {
+    if( scheme.ntt_keys_ready() ) AmortizedScheme::fold_key(key, g, Q, false);
+    return key;
+}
+
 
 //---------------------------
 //   NTT-domain tables
@@ -273,6 +280,27 @@ inline void test_lazy_reduction()
         }
     }
     check(ip_ok, "inner_product_lazy == term-by-term modular sum, L = 1..11, with/without addend, in place");
+
+    // P2's unreduced accumulation: assign + accumulate, then one reduction (template and generic L)
+    bool acc_ok = true;
+    std::vector<uint64_t> accu(len);
+    for( size_t L=1; L<=12; L++ ) {
+        std::vector<std::vector<uint64_t>> A2(L, std::vector<uint64_t>(len)), B2(L, std::vector<uint64_t>(len));
+        const uint64_t* a[12]; const uint64_t* b[12];
+        for( size_t j=0; j<L; j++ ) {
+            for( size_t k=0; k<len; k++ ) { A2[j][k] = gen() % Q; B2[j][k] = gen() % Q; }
+            a[j] = A2[j].data(); b[j] = B2[j].data();
+        }
+        helper::inner_product_accum(accu.data(), a, b, L, len, true);
+        helper::inner_product_accum(accu.data(), a, b, L, len, false);   // twice the sum
+        helper::reduce_row(out.data(), accu.data(), len, red);
+        for( size_t k=0; k<len; k++ ) {
+            uint64_t ref = 0;
+            for( size_t j=0; j<L; j++ ) ref = (ref + mul_mod_u64(A2[j][k], B2[j][k], Q)) % Q;
+            acc_ok &= (out[k]==(2*ref) % Q);
+        }
+    }
+    check(acc_ok, "inner_product_accum (assign, accumulate) + reduce_row, L = 1..12");
 }
 
 
@@ -283,6 +311,7 @@ inline void test_lazy_reduction()
 inline void test_external_product(AmortizedScheme& scheme)
 {
     printf("  [ep] ep_ntt (folded key) == original external products\n");
+    scheme.restore_legacy_keys();   // the comparisons below copy the scheme's keys in their original form
     auto& engine = scheme.get_engine_Q();
     std::mt19937_64 gen(13);
     std::vector<Poly> vec = create_poly_vector(scheme.l_Q, N, Q);
@@ -384,6 +413,7 @@ inline void test_key_switch(AmortizedScheme& scheme)
 inline void test_bootstrap_bit_exact(AmortizedScheme& scheme)
 {
     printf("  [boot] P0-A bootstrap == original bootstrap, compared after every sign step and CMux layer\n");
+    scheme.restore_legacy_keys();   // the legacy steps below use the scheme's keys in their original form
     auto& engine = scheme.get_engine_Q();
     const uint64_t delta_q = (q+2)/4;
 
@@ -579,6 +609,82 @@ inline void test_p2_layers(AmortizedScheme& scheme)
     }
 }
 
+// one 2-bit layer at the largest shift with at least 4 sources per residue class (M = 4 or 8)
+inline void test_p2_small_m(AmortizedScheme& scheme)
+{
+    size_t layer = 1;
+    while( (n >> (2*(layer+1)-1)) >= 4 ) layer++;
+    const size_t w = size_t(1) << (2*layer-1);
+    printf("  [p2] scatter with few sources per class: layer %zu, w=%zu, M=%lu\n", layer, w, n/w);
+
+    std::mt19937_64 gen(31);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    std::vector<Poly> msgs;
+    random_accumulators(scheme, acc.data(), msgs, gen);
+    bool ok = true;
+    double worst = 0;
+    for( size_t digit=0; digit<4; digit++ ) {
+        auto key = scheme.make_p2_layer(layer, digit, (Q+2)/4);
+        std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
+        scheme.p2_layer2(work.data(), layer, key);
+        const size_t shift = digit*w;
+        for( size_t t=0; t<n; t++ ) {
+            const bool wrap = t<shift;
+            Poly e = msgs[wrap ? n+t-shift : t-shift];
+            if( wrap ) e = helper::automorphism(e, -1);
+            const auto ph = acc_phase(scheme, work.data() + t*N);
+            for( size_t i=0; i<N; i++ ) {
+                const uint64_t ev = static_cast<const Poly&>(e)[i];
+                const int64_t want = (ev>Q/2) ? static_cast<int64_t>(ev)-static_cast<int64_t>(Q) : static_cast<int64_t>(ev);
+                int64_t d = (ph[i] - want) % static_cast<int64_t>(Q);
+                if( d >  static_cast<int64_t>(Q/2) ) d -= static_cast<int64_t>(Q);
+                if( d < -static_cast<int64_t>(Q/2) ) d += static_cast<int64_t>(Q);
+                worst = std::max(worst, std::fabs(static_cast<double>(d)));
+            }
+        }
+    }
+    ok = worst < static_cast<double>(Q)/16;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "4 digits x %lu outputs select correctly (max noise %.0f)", n, worst);
+    check(ok, msg);
+}
+
+// the 1-bit CMux used as the odd last P2 layer: shift 2^(l_pos-1), wrapped entries through ksk_aut
+inline void test_p2_last_layer(AmortizedScheme& scheme)
+{
+    const size_t rot = size_t(1) << (l_pos-1);
+    printf("  [p2] last 1-bit layer (cmux_layer_ntt, shift %zu, wraps through ksk_aut)\n", rot);
+    std::mt19937_64 gen(37);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    std::vector<Poly> msgs;
+    random_accumulators(scheme, acc.data(), msgs, gen);
+    std::vector<Poly> aut_f = folded(original_form(scheme, scheme.get_ksk_aut(), scheme.gadget_aut), scheme.gadget_aut);
+    double worst = 0;
+    for( int bit=0; bit<2; bit++ ) {
+        std::vector<Poly> key = scheme.encrypt_onehot(bit==1, (Q+2)/4);
+        AmortizedScheme::fold_key(key, scheme.gadget_Q, Q, true);
+        scheme.cmux_layer_ntt(acc.data(), work.data(), rot, key, aut_f);
+        const size_t shift = bit ? rot : 0;
+        for( size_t t=0; t<n; t++ ) {
+            const bool wrap = t<shift;
+            Poly e = msgs[wrap ? n+t-shift : t-shift];
+            if( wrap ) e = helper::automorphism(e, -1);
+            const auto ph = acc_phase(scheme, work.data() + t*N);
+            for( size_t i=0; i<N; i++ ) {
+                const uint64_t ev = static_cast<const Poly&>(e)[i];
+                const int64_t want = (ev>Q/2) ? static_cast<int64_t>(ev)-static_cast<int64_t>(Q) : static_cast<int64_t>(ev);
+                int64_t d = (ph[i] - want) % static_cast<int64_t>(Q);
+                if( d >  static_cast<int64_t>(Q/2) ) d -= static_cast<int64_t>(Q);
+                if( d < -static_cast<int64_t>(Q/2) ) d += static_cast<int64_t>(Q);
+                worst = std::max(worst, std::fabs(static_cast<double>(d)));
+            }
+        }
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "bit 0 and 1 x %lu outputs (%zu wrapped) select correctly (max noise %.0f)", n, rot, worst);
+    check(worst < static_cast<double>(Q)/16, msg);
+}
+
 inline void test_p2_end_to_end(AmortizedScheme& scheme)
 {
     printf("  [p2] end to end: P2 bootstrap decrypts like the 1-bit bootstrap\n");
@@ -635,6 +741,8 @@ inline int run_all()
     test_key_switch(scheme);
     test_bootstrap_bit_exact(scheme);
     test_p2_layers(scheme);
+    test_p2_small_m(scheme);
+    test_p2_last_layer(scheme);
     test_p2_end_to_end(scheme);
 
     printf("\n%d checks, %d failed\n", checks, failures);

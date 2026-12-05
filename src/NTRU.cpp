@@ -731,6 +731,7 @@ Poly AmortizedScheme::bootstrapping(Poly& ct)
 Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
+    if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
     if( keys_folded ) restore_legacy_keys();
 
     Poly scaled = scale_to_exponent(ct);
@@ -786,7 +787,7 @@ void AmortizedScheme::prepare_ntt_keys()
     if( keys_folded ) return;
     for( auto& key : bsk_sgn ) fold_key(key, gadget_Q, Q, true);
     for( auto& row : bsk_pos ) for( auto& key : row ) fold_key(key, gadget_Q, Q, true);
-    fold_key(ksk_aut, gadget_aut, Q, true);
+    if( !ksk_aut.empty() ) fold_key(ksk_aut, gadget_aut, Q, true);   // P2 with an even bit count has none
     keys_folded = true;
 }
 
@@ -795,7 +796,7 @@ void AmortizedScheme::restore_legacy_keys()
     if( !keys_folded ) return;
     for( auto& key : bsk_sgn ) fold_key(key, gadget_Q, Q, false);
     for( auto& row : bsk_pos ) for( auto& key : row ) fold_key(key, gadget_Q, Q, false);
-    fold_key(ksk_aut, gadget_aut, Q, false);
+    if( !ksk_aut.empty() ) fold_key(ksk_aut, gadget_aut, Q, false);
     keys_folded = false;
 }
 
@@ -962,6 +963,7 @@ Poly AmortizedScheme::finalize_ntt(const uint64_t* acc)
 Poly AmortizedScheme::bootstrapping_ntt(Poly& ct)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
+    if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
     if( !keys_folded ) prepare_ntt_keys();
 
     Poly scaled = scale_to_exponent(ct);

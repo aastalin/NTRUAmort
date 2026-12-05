@@ -287,7 +287,9 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
 Poly AmortizedScheme::bootstrapping_p2(Poly& ct)
 {
     if( !has_p2_keys() ) throw std::runtime_error("P2 keys missing: call gen_bs_key_p2()");
-    prepare_ntt_keys();   // folds ksk_aut (used by an odd last layer); P2 keys are folded when generated
+    // ksk_aut is used only by an odd last 1-bit layer; the merged keys replace it everywhere else
+    if( p2_has_last() && ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
+    prepare_ntt_keys();   // folds ksk_aut if present; P2 keys are folded when generated
 
     Poly scaled = scale_to_exponent(ct);
 
