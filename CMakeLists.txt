@@ -139,6 +139,10 @@ target_compile_options(ntru_lib PRIVATE
     -march=native
     -flto
     -fomit-frame-pointer
+    # GCC prefers 256-bit vectors on many AVX-512 CPUs; the lazily reduced inner products
+    # (P0-B/P2) and the digit decomposition are about 20% faster with 512-bit ones here.
+    # Exact integer arithmetic, so results do not depend on it.
+    -mprefer-vector-width=512
 )
 set_target_properties(ntru_lib PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
 
