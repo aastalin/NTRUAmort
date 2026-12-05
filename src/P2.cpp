@@ -109,6 +109,16 @@ static inline void derive_p0(uint64_t* p0, const uint64_t* c, const uint64_t* p1
     for( size_t k=0; k<len; k++ ) p0[k] = red.reduce(c[k] + q3 - p1[k] - p2[k] - p3[k]);
 }
 
+// The same without any reduction, for the 2-bit layers m >= 1, whose P_v are only accumulated:
+// with P_1..P_3 unreduced (each below L Q^2), c + K - P_1 - P_2 - P_3 with K = 3 L Q^2 (a
+// multiple of Q) is positive, below 3 L Q^2 + Q, and = P_0 mod Q. An output then sums at most
+// 6 L Q^2 + Q < 2^59 (Q < 2^26, L <= 15) before its single reduction.
+static inline void derive_p0_unreduced(uint64_t* p0, const uint64_t* c, const uint64_t* p1, const uint64_t* p2,
+                                       const uint64_t* p3, size_t len, uint64_t K)
+{
+    for( size_t k=0; k<len; k++ ) p0[k] = c[k] + K - p1[k] - p2[k] - p3[k];
+}
+
 void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 {
     const Poly& sk = bs_key();   // P3-A: the sparse key (f, or f_s in two-key mode)
@@ -238,8 +248,10 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
     uint64_t* head[3] = { ws, ws+N, ws+2*N };                  // outputs 0,1,2 of the class (wrapped terms come last)
     uint64_t* ring[4] = { ws+3*N, ws+4*N, ws+5*N, ws+6*N };    // outputs i..i+3 ahead of the current source
     uint64_t* rev = ws+7*N;                                    // L rows
-    uint64_t* P[4] = { ws+(7+L)*N, ws+(8+L)*N, ws+(9+L)*N, ws+(10+L)*N };   // reduced <c_s, K_v> (K_0 derived)
+    uint64_t* P[4] = { ws+(7+L)*N, ws+(8+L)*N, ws+(9+L)*N, ws+(10+L)*N };   // unreduced <c_s, K_v> (K_0 derived)
     const bool k0_derived = key.onehot[0].empty();
+    if( k0_derived && (Q>=(uint64_t(1) << 26) || L>15) ) throw std::runtime_error("p2_layer2: bound of the unreduced K_0 derivation");
+    const uint64_t K3 = 3*static_cast<uint64_t>(L)*Q*Q;   // multiple of Q above P_1 + P_2 + P_3
 
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* ar[helper::kMaxTerms];
@@ -266,13 +278,14 @@ void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
             {
                 PROF_SEG(prof::SEG_MAC);
                 if( k0_derived ) {
-                    // P_1..P_3 of this source are needed for P_0 even when their output wraps
+                    // P_1..P_3 of this source are needed for P_0 even when their output wraps;
+                    // nothing is reduced here (the outputs are reduced once, when complete)
                     PROF_COUNT_MAC(Q, 3*L);
                     for( size_t v=1; v<4; v++ ) {
                         for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
-                        helper::inner_product_lazy(P[v], a, b, L, nullptr, N, red_Q);
+                        helper::inner_product_accum(P[v], a, b, L, N, true);
                     }
-                    derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
+                    derive_p0_unreduced(P[0], src, P[1], P[2], P[3], N, K3);
                 }
                 for( size_t v=0; v<4; v++ ) {
                     const size_t t = i + v;   // class index of the output fed by (source i, digit v)
