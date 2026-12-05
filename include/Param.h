@@ -51,8 +51,13 @@ struct NoiseDist {
     static uint64_t native_bq = 4;
     static uint64_t q = 946177;
     static uint64_t n = 2048;
+#if defined(KS_PARAM_SHORT)
+    static uint64_t amortized_bq    = 1ULL<<3;   // l_q = 5
+    static uint64_t amortized_dropq = 5;
+#else
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 7
     static uint64_t amortized_dropq = 6;
+#endif
     static uint64_t hamming = 46;
     static size_t   l_pos = 7;
     #define PAPER_AUT_WIDTHS 3,3,3,3,3,3,3         // B_aut = 8
@@ -62,8 +67,13 @@ struct NoiseDist {
     static uint64_t native_bq = 4;
     static uint64_t q = 1892353;
     static uint64_t n = 4096;
+#if defined(KS_PARAM_SHORT)
+    static uint64_t amortized_bq    = 1ULL<<3;   // l_q = 5
+    static uint64_t amortized_dropq = 6;
+#else
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 8
     static uint64_t amortized_dropq = 5;
+#endif
     static uint64_t hamming = 32;
     static size_t   l_pos = 9;
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
@@ -73,8 +83,13 @@ struct NoiseDist {
     static uint64_t native_bq = 8;
     static uint64_t q = 5767169;
     static uint64_t n = 8192;
+#if defined(KS_PARAM_SHORT)
+    static uint64_t amortized_bq    = 1ULL<<5;   // l_q = 3
+    static uint64_t amortized_dropq = 8;
+#else
     static uint64_t amortized_bq    = 1ULL<<4;   // l_q = 4
     static uint64_t amortized_dropq = 7;
+#endif
     static uint64_t hamming = 26;
     static size_t   l_pos = 10;
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
@@ -128,6 +143,9 @@ struct NoiseDist {
 //   Accumulator ring (P1): Q, noise of bsk / ksk_aut, gadget digit widths
 //
 //   ACC_PARAM_PAPER (default)  Q = 925,697     ternary (var 0.5)       widths 4,4,4,4,4
+//   ACC_PARAM_VAR2             Q = 5,308,417   uniform {-2..2} (var 2) widths 6,6,6,5
+//   ACC_PARAM_VAR4             Q = 11,778,049  uniform {-3..3} (var 4) widths 6,6,6,6
+//   ACC_PARAM_VAR8             Q = 25,417,729  CBD, 16 pairs (var 8)   widths 7,6,6,6
 //   Widths are listed from the lowest digit. Every Q is a prime = 1 mod 2048.
 //   f_Q = 1 + 4f' with f' ternary in every set; only EncV and ksk_aut use the wider noise.
 //   The automorphism gadget uses the accumulator widths, except in the paper set.
@@ -143,10 +161,27 @@ struct NoiseDist {
     #define AUT_PRESET_WIDTHS  11,11,11
 #else
     static uint64_t N = 1024;
+#if defined(ACC_PARAM_VAR2)
+    #define ACC_PRESET_Q       5308417
+    #define ACC_PRESET_NOISE   NoiseDist::UNIFORM, 2
+    #define ACC_PRESET_WIDTHS  6,6,6,5
+    #define AUT_PRESET_WIDTHS  6,6,6,5
+#elif defined(ACC_PARAM_VAR4)
+    #define ACC_PRESET_Q       11778049
+    #define ACC_PRESET_NOISE   NoiseDist::UNIFORM, 3
+    #define ACC_PRESET_WIDTHS  6,6,6,6
+    #define AUT_PRESET_WIDTHS  6,6,6,6
+#elif defined(ACC_PARAM_VAR8)
+    #define ACC_PRESET_Q       25417729
+    #define ACC_PRESET_NOISE   NoiseDist::CBD, 16
+    #define ACC_PRESET_WIDTHS  7,6,6,6
+    #define AUT_PRESET_WIDTHS  7,6,6,6
+#else
     #define ACC_PRESET_Q       925697
     #define ACC_PRESET_NOISE   NoiseDist::TERNARY, 0
     #define ACC_PRESET_WIDTHS  4,4,4,4,4
     #define AUT_PRESET_WIDTHS  PAPER_AUT_WIDTHS
+#endif
 #if defined(ACC_Q_OVERRIDE)
     static uint64_t Q = ACC_Q_OVERRIDE;
 #else

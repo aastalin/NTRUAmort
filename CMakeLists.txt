@@ -52,12 +52,21 @@ endif()
 
 
 # P1: accumulator ring (Q, noise of bsk / ksk_aut, gadget widths), see include/Param.h
-set(ACC_PARAM "PAPER" CACHE STRING "Accumulator preset: PAPER")
-set_property(CACHE ACC_PARAM PROPERTY STRINGS PAPER)
-if(NOT ACC_PARAM MATCHES "^(PAPER)$")
-    message(FATAL_ERROR "ACC_PARAM must be PAPER (got '${ACC_PARAM}')")
+set(ACC_PARAM "PAPER" CACHE STRING "Accumulator preset: PAPER | VAR2 | VAR4 | VAR8")
+set_property(CACHE ACC_PARAM PROPERTY STRINGS PAPER VAR2 VAR4 VAR8)
+if(NOT ACC_PARAM MATCHES "^(PAPER|VAR2|VAR4|VAR8)$")
+    message(FATAL_ERROR "ACC_PARAM must be PAPER, VAR2, VAR4 or VAR8 (got '${ACC_PARAM}')")
 endif()
 add_definitions(-DACC_PARAM_${ACC_PARAM})
+
+# P1: shorter external key switch (l_q 7/8/4 -> 5/5/3); meant for ACC_PARAM=VAR8 at a 2^-64 target
+set(KS_PARAM "PAPER" CACHE STRING "External key switch: PAPER | SHORT")
+set_property(CACHE KS_PARAM PROPERTY STRINGS PAPER SHORT)
+if(KS_PARAM STREQUAL "SHORT")
+    add_definitions(-DKS_PARAM_SHORT)
+elseif(NOT KS_PARAM STREQUAL "PAPER")
+    message(FATAL_ERROR "KS_PARAM must be PAPER or SHORT (got '${KS_PARAM}')")
+endif()
 
 # Optional overrides of single accumulator parameters (empty = use the preset)
 set(ACC_Q      "" CACHE STRING "Override Q (prime, Q = 1 mod 2N, Q < 2^26)")
@@ -84,7 +93,7 @@ endif()
 if(AUT_WIDTHS)
     add_definitions(-DAUT_WIDTHS_OVERRIDE=${AUT_WIDTHS})
 endif()
-message(STATUS "Accumulator: ACC_PARAM=${ACC_PARAM} ACC_Q=${ACC_Q} ACC_NOISE=${ACC_NOISE} ACC_WIDTHS=${ACC_WIDTHS} AUT_WIDTHS=${AUT_WIDTHS}")
+message(STATUS "Accumulator: ACC_PARAM=${ACC_PARAM} KS_PARAM=${KS_PARAM} ACC_Q=${ACC_Q} ACC_NOISE=${ACC_NOISE} ACC_WIDTHS=${ACC_WIDTHS} AUT_WIDTHS=${AUT_WIDTHS}")
 
 
 option(ENABLE_PROFILE "Enable profiling logs" OFF)
