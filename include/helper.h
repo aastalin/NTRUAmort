@@ -296,7 +296,6 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
     const uint64_t mask  = g.mask;
     const uint64_t thres = g.thres;
     const uint64_t  offmod  = g.offmod;
-    (void)logb;
     const uint64_t* src_ptr = src.data();
 
     uint64_t* out[32];
@@ -324,6 +323,24 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
         return;
     }
 
+    if( g.base ) {
+        // uniform digit width: the original loop (kept as is, it is the reference path's speed)
+        for( size_t j=0; j<len; j++ ) {
+            uint64_t x = src_ptr[j];
+            uint64_t temp = x + offmod;
+            temp -= mod & -(static_cast<uint64_t>(temp>=mod));
+
+            for( size_t i=0; i<level; i++ ) {
+                uint64_t digit = temp & mask;
+                temp >>= logb;
+                uint64_t borrow = static_cast<uint64_t>(digit<thres);
+                out[i][j] = digit - thres + (borrow*mod);
+            }
+        }
+        return;
+    }
+
+    // mixed digit widths (P1 gadgets such as 7,6,6,6)
     for( size_t j=0; j<len; j++ ) {
         uint64_t x = src_ptr[j];
         uint64_t temp = x + offmod;
