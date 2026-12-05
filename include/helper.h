@@ -90,6 +90,8 @@ struct Gadget {
     uint64_t thres;
     uint64_t offmod;
     uint64_t drop;
+    std::vector<uint32_t> width;   // bits of digit j (low to high)
+    std::vector<uint32_t> shift;   // bit position of digit j above the dropped bits
 };
 
 inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
@@ -119,7 +121,11 @@ inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
     }
     const uint64_t  offmod  = offset % mod;
 
-    return {matrix, base, l, logb, mask, thres, offmod, drop};
+    std::vector<uint32_t> width(l, static_cast<uint32_t>(logb));
+    std::vector<uint32_t> shift(l);
+    for( size_t i=0; i<l; i++ ) shift[i] = static_cast<uint32_t>(i*logb);
+
+    return {matrix, base, l, logb, mask, thres, offmod, drop, width, shift};
 }
 
 inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget& g)
@@ -170,6 +176,31 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget
             temp >>= logb;
 	    uint64_t borrow = static_cast<uint64_t>(digit<thres);
             out[i][j] = digit - thres + (borrow*mod);
+        }
+    }
+}
+
+// Digits j0..L-1 of an exact gadget (drop==0) written to out + (j-j0)*len, as values
+// mod `mod`. Produces the same digits as gadget_decomposition(); `tmp` holds len words.
+// Digit j0 is usually 1: the lowest digit is never needed in the NTT domain (P0-A).
+inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
+                                 const Gadget& g, size_t j0, uint64_t* tmp)
+{
+    if( g.drop ) throw std::runtime_error("gadget_decompose_raw: exact gadget (drop==0) required");
+
+    const uint64_t offmod = g.offmod;
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t t = src[k] + offmod;
+        tmp[k] = t - (mod & -static_cast<uint64_t>(t>=mod));
+    }
+    for( size_t j=j0; j<g.L; j++ ) {
+        const uint64_t sh    = g.shift[j];
+        const uint64_t mask  = (uint64_t(1) << g.width[j]) - 1;
+        const uint64_t thres = uint64_t(1) << (g.width[j]-1);
+        uint64_t* o = out + (j-j0)*len;
+        for( size_t k=0; k<len; k++ ) {
+            const uint64_t digit = (tmp[k] >> sh) & mask;
+            o[k] = digit - thres + (mod & -static_cast<uint64_t>(digit<thres));
         }
     }
 }

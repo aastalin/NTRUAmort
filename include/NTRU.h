@@ -2,8 +2,10 @@
 #define NTRU_H_
 
 #include <cassert>
+#include <functional>
 #include "Param.h"
 #include "helper.h"
+#include "NTTDomain.h"
 
 
 //---------------------------
@@ -51,6 +53,11 @@ public:
     /* bootstrapping */
     void modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod);
     Poly keySwitching(std::vector<Poly>& ct);
+
+    /* NTT engines (tests) */
+    intel::hexl::NTT& get_engine_Q() { return *engine_Q; }
+    intel::hexl::NTT& get_engine_q() { return *engine_q; }
+    const Poly& get_test_vector() const { return T; }
 
     /* get keys */
     const Poly& get_sk() const { return f; }
@@ -116,7 +123,15 @@ private:
     std::vector<std::vector<Poly>> bsk_sgn;
     std::vector<Poly> ksk_aut;
 
+    /* P0-A: NTT-domain blind rotation */
+    NttTables ntt_tab;
+    std::vector<uint64_t> T_ntt;    // NTT of the test vector
+    bool keys_folded = false;       // keys hold (K_0, K_j - g_j K_0) instead of (K_0, K_j)
+    std::vector<uint64_t> ws_coeff, ws_t, ws_dig, ws_tmp, ws_D, ws_p, ws_m, ws_mneg, ws_R, ws_KS;
+
 public:
+    using LegacyLayerHook = std::function<void(size_t layer, std::vector<Poly>& ACC)>;
+    using NttLayerHook    = std::function<void(size_t layer, const uint64_t* acc)>;
 
     size_t l_aut;
     helper::Gadget gadget_aut;
@@ -130,23 +145,39 @@ public:
     void gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t base_aut,
                            uint64_t drop_q, uint64_t drop_Q, uint64_t drop_aut);
 
-    /* accumulator */
+    /* accumulator (original implementation, kept as the bit-exact reference) */
     void sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk);
-    void mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly>>& bsk, std::vector<Poly>& vec, std::vector<Poly>& buf);
+    void mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly>>& bsk, std::vector<Poly>& vec, std::vector<Poly>& buf,
+               const LegacyLayerHook& layer_hook = {});
+
+    /* accumulator (P0-A: accumulators stay in the NTT domain) */
+    static void fold_key(std::vector<Poly>& key, const helper::Gadget& g, uint64_t mod, bool to_folded);
+    void prepare_ntt_keys();      // fold bsk_sgn, bsk_pos, ksk_aut in place (idempotent)
+    void restore_legacy_keys();   // undo prepare_ntt_keys()
+    bool ntt_keys_ready() const { return keys_folded; }
+    const NttTables& get_ntt_tables() const { return ntt_tab; }
+    const std::vector<uint64_t>& get_test_vector_ntt() const { return T_ntt; }
+
+    void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g);
+    void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
+    void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
+                   const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {});
+    Poly finalize_ntt(const uint64_t* acc);   // INTT, + Q/8, modulus switch, external key switch
 
     /* bootstrapping */
-    Poly bootstrapping(Poly& ct);
+    Poly scale_to_exponent(const Poly& ct) const;
+    Poly bootstrapping(Poly& ct);          // P0-A path; the original one with -DLEGACY_BOOTSTRAP
+    Poly bootstrapping_ntt(Poly& ct);
+    Poly bootstrapping_legacy(Poly& ct);
     void autKeySwitching(Poly& res, Poly& ct);
 
     /* Analysis */
     void degree_upper_bound_test(size_t count);
 
-#ifdef ENABLE_MEMORY_CHECK
     const std::vector<std::vector<std::vector<Poly>>>& get_bsk_pos() const { return bsk_pos; }
     const std::vector<std::vector<Poly>>& get_bsk_sgn() const { return bsk_sgn; }
     const std::vector<Poly>& get_ksk_aut() const { return ksk_aut; }
     const std::vector<std::vector<Poly>>& get_ksk()  const { return ksk; }
-#endif
 };
 
 

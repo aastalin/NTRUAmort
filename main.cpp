@@ -3,6 +3,9 @@
 #ifdef ENABLE_PROFILE
 #include "ProfileReport.h"
 #endif
+#ifdef RUN_TESTS
+#include "Tests.h"
+#endif
 
 const int iter = 1;
 const char* BOLD_CYAN  = "\033[1;36m";
@@ -460,7 +463,9 @@ void run_size_amortized_measurement() {
 
 
 int main() {
-#if defined(REJECT_SAMPLING)
+#if defined(RUN_TESTS)
+    return tests::run_all();
+#elif defined(REJECT_SAMPLING)
     amortized_key_distribution();
 #elif defined(FAILURE_PROBABILITY)
 

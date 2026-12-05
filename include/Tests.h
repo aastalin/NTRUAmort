@@ -1,0 +1,320 @@
+#ifndef TESTS_H_
+#define TESTS_H_
+
+//---------------------------------------------------------------------------
+//   Unit and bit-exactness tests (cmake -DSELECTED_FUNC=TEST)
+//---------------------------------------------------------------------------
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "NTRU.h"
+
+namespace tests {
+
+inline int failures = 0;
+inline int checks   = 0;
+
+inline bool check(bool ok, const char* what) {
+    ++checks;
+    if( ok ) printf("    [ ok ] %s\n", what);
+    else   { ++failures; printf("    [FAIL] %s\n", what); }
+    return ok;
+}
+
+inline uint64_t hash_words(const uint64_t* p, size_t len) {
+    uint64_t h = 0x243F6A8885A308D3ULL ^ len;
+    for( size_t i=0; i<len; i++ ) {
+        uint64_t x = p[i] + 0x9E3779B97F4A7C15ULL + (h<<6) + (h>>2);
+        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 29;
+        h ^= x;
+    }
+    return h;
+}
+
+inline Poly random_poly(size_t len, uint64_t mod, std::mt19937_64& gen) {
+    Poly p(len, mod);
+    for( size_t i=0; i<len; i++ ) p[i] = gen() % mod;
+    return p;
+}
+
+inline void keygen_amortized(AmortizedScheme& scheme) {
+    scheme.gen_sk_key();
+    scheme.gen_evk_key((5*q+4)/8);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_bQ, amortized_bA, amortized_dropq, amortized_dropQ, amortized_dropA);
+    scheme.gen_bs_key((Q+2)/4);
+    scheme.gen_ks_key();
+    scheme.gen_automorphism_ks_key();
+}
+
+inline std::vector<Poly> folded(std::vector<Poly> key, const helper::Gadget& g) {
+    AmortizedScheme::fold_key(key, g, Q, true);
+    return key;
+}
+
+
+//---------------------------
+//   NTT-domain tables
+//---------------------------
+
+inline void test_ntt_tables(AmortizedScheme& scheme)
+{
+    printf("  [ntt] monomial table and automorphism permutation (N=%lu, Q=%lu)\n", N, Q);
+    auto& engine = scheme.get_engine_Q();
+    const NttTables& t = scheme.get_ntt_tables();
+
+    auto monomial_coeffs = [](std::vector<uint64_t>& x, uint64_t a) {
+        std::fill(x.begin(), x.end(), 0);
+        const uint64_t r = a % (2*N);
+        if( r<N ) x[r] = 1; else x[r-N] = Q-1;
+    };
+
+    std::vector<uint64_t> x(N), xh(N), y(N), yh(N), m(N), mn(N);
+    bool mono_ok = true, neg_ok = true, rev_ok = true;
+    for( uint64_t a=0; a<=2*N; a++ ) {
+        monomial_coeffs(x, a);
+        monomial_coeffs(y, 2*N - (a % (2*N)));
+        engine.ComputeForward(xh.data(), x.data(), 1, 1);
+        engine.ComputeForward(yh.data(), y.data(), 1, 1);
+        t.monomial_pair(m.data(), mn.data(), a);
+        mono_ok &= (m==xh);
+        neg_ok  &= (mn==yh);
+        for( size_t i=0; i<N; i++ ) rev_ok &= (yh[i]==xh[N-1-i]);
+    }
+    check(mono_ok, "table NTT(X^a) == HEXL NTT(X^a), all a in [0,2N]");
+    check(neg_ok,  "table NTT(X^-a) == HEXL NTT(X^-a), all a in [0,2N]");
+
+    std::mt19937_64 gen(7);
+    bool aut_ok = true, aut_rev = true;
+    std::vector<uint64_t> ch(N), cah(N), out(N);
+    for( int trial=0; trial<20; trial++ ) {
+        Poly c  = random_poly(N, Q, gen);
+        Poly ca = helper::automorphism(c, -1);
+        engine.ComputeForward(ch.data(),  static_cast<const Poly&>(c).data(),  1, 1);
+        engine.ComputeForward(cah.data(), static_cast<const Poly&>(ca).data(), 1, 1);
+        t.automorphism(out.data(), ch.data());
+        aut_ok &= (out==cah);
+        for( size_t i=0; i<N; i++ ) aut_rev &= (cah[i]==ch[N-1-i]);
+    }
+    check(aut_ok, "NTT-domain automorphism == NTT(c(X^-1)) for random c");
+    check(aut_rev && rev_ok, "NTT(c(X^-1)) is the reversal of NTT(c) (assumed by the original mpmul)");
+    check(aut_rev==t.aut_is_reversal, "reversal flag of the permutation table is consistent");
+}
+
+
+//---------------------------
+//   Digit decomposition
+//---------------------------
+
+inline void test_decomposition(AmortizedScheme& scheme)
+{
+    printf("  [decomp] raw decomposition == gadget_decomposition, and sum g_j d_j == x\n");
+    std::mt19937_64 gen(11);
+    const char* names[2] = { "gadget_Q", "gadget_aut" };
+    helper::Gadget* gadgets[2] = { &scheme.gadget_Q, &scheme.gadget_aut };
+
+    for( int gi=0; gi<2; gi++ ) {
+        helper::Gadget& g = *gadgets[gi];
+        std::vector<Poly> vec = create_poly_vector(g.L, N, Q);
+        std::vector<uint64_t> raw(g.L*N), tmp(N);
+        bool same = true, exact = true;
+        for( int trial=0; trial<50; trial++ ) {
+            Poly src = random_poly(N, Q, gen);
+            if( trial==0 ) {
+                const uint64_t edge[] = { 0, 1, 2, Q-1, Q-2, Q/2, Q/2+1, (Q-g.offmod)%Q, (2*Q-g.offmod-1)%Q };
+                for( size_t i=0; i<sizeof(edge)/sizeof(edge[0]); i++ ) src[i] = edge[i];
+            }
+            helper::gadget_decomposition(vec, src, g);
+            helper::gadget_decompose_raw(raw.data(), static_cast<const Poly&>(src).data(), N, Q, g, 0, tmp.data());
+            for( size_t j=0; j<g.L; j++ ) {
+                for( size_t k=0; k<N; k++ ) same &= (raw[j*N+k]==static_cast<const Poly&>(vec[j])[k]);
+            }
+            for( size_t k=0; k<N; k++ ) {
+                uint64_t acc = 0;
+                for( size_t j=0; j<g.L; j++ ) acc = (acc + mul_mod_u64(g.mat[j] % Q, raw[j*N+k], Q)) % Q;
+                exact &= (acc==static_cast<const Poly&>(src)[k]);
+            }
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%s (L=%zu): digits identical to gadget_decomposition", names[gi], g.L);
+        check(same, msg);
+        snprintf(msg, sizeof(msg), "%s: exact, sum_j g_j d_j == x (mod Q)", names[gi]);
+        check(exact, msg);
+    }
+}
+
+
+//---------------------------
+//   External product
+//---------------------------
+
+inline void test_external_product(AmortizedScheme& scheme)
+{
+    printf("  [ep] ep_ntt (folded key) == original external products\n");
+    auto& engine = scheme.get_engine_Q();
+    std::mt19937_64 gen(13);
+    std::vector<Poly> vec = create_poly_vector(scheme.l_Q, N, Q);
+    std::vector<uint64_t> dh(N), out(N);
+
+    // bootstrapping key, gadget_Q
+    std::vector<Poly> key   = scheme.get_bsk_pos()[0][0];
+    std::vector<Poly> key_f = folded(key, scheme.gadget_Q);
+    bool ok = true;
+    for( int trial=0; trial<20; trial++ ) {
+        Poly D  = random_poly(N, Q, gen);
+        Poly cu = D;
+        scheme.external_product_ntt(cu, key, vec);
+        engine.ComputeForward(dh.data(), static_cast<const Poly&>(D).data(), 1, 1);
+        scheme.ep_ntt(out.data(), dh.data(), key_f, scheme.gadget_Q);
+        ok &= (std::memcmp(out.data(), cu.get_ntt_data(), N*sizeof(uint64_t))==0);
+    }
+    check(ok, "bsk: ep_ntt == external_product_ntt (20 random inputs)");
+
+    // automorphism key-switching key, gadget_aut
+    std::vector<Poly> aut_f = folded(scheme.get_ksk_aut(), scheme.gadget_aut);
+    ok = true;
+    for( int trial=0; trial<20; trial++ ) {
+        Poly ct  = random_poly(N, Q, gen);
+        Poly res(N, Q);
+        scheme.autKeySwitching(res, ct);
+        engine.ComputeForward(dh.data(), static_cast<const Poly&>(ct).data(), 1, 1);
+        scheme.ep_ntt(out.data(), dh.data(), aut_f, scheme.gadget_aut);
+        ok &= (std::memcmp(out.data(), res.get_ntt_data(), N*sizeof(uint64_t))==0);
+    }
+    check(ok, "ksk_aut: ep_ntt == autKeySwitching (20 random inputs)");
+
+    // folding is exactly invertible
+    std::vector<Poly> back = key_f;
+    AmortizedScheme::fold_key(back, scheme.gadget_Q, Q, false);
+    ok = true;
+    for( size_t j=0; j<key.size(); j++ ) {
+        ok &= (std::memcmp(back[j].get_ntt_data(), key[j].get_ntt_data(), N*sizeof(uint64_t))==0);
+    }
+    check(ok, "fold_key(unfold(fold(K))) == K");
+}
+
+
+//---------------------------
+//   Blind rotation, bit-exact after every product
+//---------------------------
+
+inline void test_bootstrap_bit_exact(AmortizedScheme& scheme)
+{
+    printf("  [boot] P0-A bootstrap == original bootstrap, compared after every sign step and CMux layer\n");
+    auto& engine = scheme.get_engine_Q();
+    const uint64_t delta_q = (q+2)/4;
+
+    Poly pt_a = generate_random_binary(n, q);
+    Poly pt_b = generate_random_binary(n, q);
+    auto ct_a = scheme.encrypt(pt_a, delta_q);
+    auto ct_b = scheme.encrypt(pt_b, delta_q);
+    auto ct   = scheme.nand(ct_a, ct_b);
+    Poly scaled = scheme.scale_to_exponent(ct);
+
+    std::vector<Poly> aut_f = folded(scheme.get_ksk_aut(), scheme.gadget_aut);
+
+    // original state
+    std::vector<Poly> ACC(n, scheme.get_test_vector());
+    std::vector<Poly> vec = create_poly_vector(scheme.l_Q, N, Q);
+    std::vector<Poly> buf = create_poly_vector(n, N, Q);
+
+    // P0-A state
+    intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(n*N);
+    uint64_t* acc  = acc_mem.data();
+    uint64_t* nbuf = buf_mem.data();
+    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, scheme.get_test_vector_ntt().data(), N*sizeof(uint64_t));
+
+    bool all_ok = true;
+    size_t products = 0;
+    std::vector<uint64_t> layer_hash(l_pos*n);
+
+    for( size_t k=0; k<hamming && all_ok; k++ ) {
+        std::vector<Poly> sgn = scheme.get_bsk_sgn()[k];
+        std::vector<Poly> sgn_f = folded(sgn, scheme.gadget_Q);
+        std::vector<std::vector<Poly>> pos = scheme.get_bsk_pos()[k];
+        std::vector<std::vector<Poly>> pos_f = pos;
+        for( auto& key : pos_f ) AmortizedScheme::fold_key(key, scheme.gadget_Q, Q, true);
+
+        // sign step
+        scheme.sign_rotate(ACC, scaled, sgn);
+        scheme.sign_rotate_ntt(acc, scaled, sgn_f);
+        for( size_t j=0; j<n; j++ ) {
+            if( std::memcmp(ACC[j].get_ntt_data(&engine), acc + j*N, N*sizeof(uint64_t))!=0 ) {
+                printf("    mismatch after sign step: key coefficient %zu, accumulator %zu\n", k, j);
+                all_ok = false;
+                break;
+            }
+        }
+        products++;
+        if( !all_ok ) break;
+
+        // CMux layers: hash every accumulator after every layer of the new path,
+        // then compare inside the original mpmul()
+        scheme.mpmul_ntt(acc, nbuf, pos_f, aut_f, [&](size_t layer, const uint64_t* a) {
+            for( size_t j=0; j<n; j++ ) layer_hash[layer*n+j] = hash_words(a + j*N, N);
+        });
+        scheme.mpmul(ACC, pos, vec, buf, [&](size_t layer, std::vector<Poly>& A) {
+            if( !all_ok ) return;
+            for( size_t j=0; j<n; j++ ) {
+                if( hash_words(A[j].get_ntt_data(&engine), N)!=layer_hash[layer*n+j] ) {
+                    printf("    mismatch after CMux layer %zu: key coefficient %zu, accumulator %zu\n", layer, k, j);
+                    all_ok = false;
+                    return;
+                }
+            }
+            products++;
+        });
+    }
+    char msg[200];
+    snprintf(msg, sizeof(msg), "all %zu accumulators identical after each of %zu products (h=%lu, l_pos=%zu)",
+             (size_t)n, products, hamming, l_pos);
+    check(all_ok, msg);
+
+    // modulus switch + external key switch
+    std::vector<Poly> res = create_poly_vector(n, N, q);
+    for( size_t k=0; k<n; k++ ) {
+        Poly a = ACC[k];
+        a += (Q + 4) / 8;
+        scheme.modulusSwitching(res[k], a, q);
+    }
+    Poly out_legacy = scheme.keySwitching(res);
+    Poly out_new    = scheme.finalize_ntt(acc);
+    check(equal(out_legacy, out_new), "bootstrapped ciphertexts identical (after modulus + key switch)");
+
+    // end-to-end through the public entry points (keys folded / restored automatically)
+    Poly bs_legacy = scheme.bootstrapping_legacy(ct);
+    Poly bs_ntt    = scheme.bootstrapping_ntt(ct);
+    check(equal(bs_legacy, bs_ntt), "bootstrapping_ntt(ct) == bootstrapping_legacy(ct)");
+    check(equal(bs_legacy, out_legacy), "same output as the step-by-step run");
+
+    Poly f  = scheme.get_sk();
+    auto ph = poly_mul(bs_ntt, f, n, q);
+    bool dec_ok = true;
+    for( size_t i=0; i<n; i++ ) {
+        uint64_t bit = ((4*ph[i] + q/2) / q) % 2;
+        dec_ok &= (bit == static_cast<uint64_t>((pt_a[i]+pt_b[i])<2 ? 1 : 0));
+    }
+    check(dec_ok, "bootstrapped NAND decrypts correctly");
+}
+
+
+inline int run_all()
+{
+    printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
+    AmortizedScheme scheme;
+    keygen_amortized(scheme);
+
+    test_ntt_tables(scheme);
+    test_decomposition(scheme);
+    test_external_product(scheme);
+    test_bootstrap_bit_exact(scheme);
+
+    printf("\n%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+}  // namespace tests
+
+#endif

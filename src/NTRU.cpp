@@ -372,7 +372,15 @@ Poly NativeScheme::bootstrapping(Poly& ct)
 
 /* Amortized Scheme */
 
-AmortizedScheme::AmortizedScheme() : NTRUScheme() { }
+AmortizedScheme::AmortizedScheme() : NTRUScheme()
+{
+    ntt_tab.init(*engine_Q, N, Q);
+
+    T_ntt.assign(N, 0);
+    engine_Q->ComputeForward(T_ntt.data(), static_cast<const Poly&>(T).data(), 1, 1);
+
+    for( auto* w : { &ws_coeff, &ws_t, &ws_tmp, &ws_D, &ws_p, &ws_m, &ws_mneg, &ws_R, &ws_KS } ) w->assign(N, 0);
+}
 
 
 //---------------------------
@@ -542,7 +550,7 @@ void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<
 }
 
 void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly>>& bsk,
-        std::vector<Poly>& vec, std::vector<Poly>& buf)
+        std::vector<Poly>& vec, std::vector<Poly>& buf, const LegacyLayerHook& layer_hook)
 {
     auto len = ACC.size();
     auto engine = engine_Q.get();
@@ -610,6 +618,7 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
             intel::hexl::EltwiseAddMod(buf_ptr, buf_ptr, acc_ptr, N, Q);
         }
         std::swap(ACC, buf);
+        if( layer_hook ) layer_hook(i, ACC);
     }
     PROF_CAT(prof::CAT_CONV);
     for( size_t j=0; j<len; j++ ) ACC[j].inverse_ntt_to_coeff(engine);
@@ -620,10 +629,27 @@ void AmortizedScheme::mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly
 //   Bootstrapping
 //---------------------------
 
-Poly AmortizedScheme::bootstrapping(Poly& ct)
+Poly AmortizedScheme::scale_to_exponent(const Poly& ct) const
 {
     Poly scaled(n, q);
     for( size_t i=0; i<n; i++ ) scaled[i] = (ct[i]*2*N + q/2) / q;
+    return scaled;
+}
+
+Poly AmortizedScheme::bootstrapping(Poly& ct)
+{
+#ifdef LEGACY_BOOTSTRAP
+    return bootstrapping_legacy(ct);
+#else
+    return bootstrapping_ntt(ct);
+#endif
+}
+
+Poly AmortizedScheme::bootstrapping_legacy(Poly& ct)
+{
+    if( keys_folded ) restore_legacy_keys();
+
+    Poly scaled = scale_to_exponent(ct);
 
     std::vector<Poly> ACC(n, T);
     std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
@@ -644,6 +670,207 @@ Poly AmortizedScheme::bootstrapping(Poly& ct)
         }
     }
     return keySwitching(res);
+}
+
+//---------------------------
+//   P0-A: NTT-domain accumulators
+//---------------------------
+
+// Exact gadget, sum_j g_j d_j = D (mod Q) and NTT is linear, so
+//   sum_j NTT(d_j) * K_j = NTT(D) * K_0 + sum_{j>=1} NTT(d_j) * (K_j - g_j K_0).
+// Folding the key once lets an external product skip the NTT of digit 0.
+void AmortizedScheme::fold_key(std::vector<Poly>& key, const helper::Gadget& g, uint64_t mod, bool to_folded)
+{
+    if( g.drop ) throw std::runtime_error("fold_key: exact gadget (drop==0) required");
+    if( key.size()!=g.L ) throw std::runtime_error("fold_key: key/gadget length mismatch");
+
+    const uint64_t* k0 = key[0].get_ntt_data();
+    const size_t len = key[0].size();
+    for( size_t j=1; j<g.L; j++ ) {
+        const uint64_t gj = g.mat[j] % mod;
+        const uint64_t s  = to_folded ? (mod-gj) % mod : gj;
+        uint64_t* kj = key[j].get_ntt_data();
+        for( size_t i=0; i<len; i++ ) {
+            uint64_t v = kj[i] + mul_mod_u64(s, k0[i], mod);
+            kj[i] = (v>=mod) ? v-mod : v;
+        }
+    }
+}
+
+void AmortizedScheme::prepare_ntt_keys()
+{
+    if( keys_folded ) return;
+    for( auto& key : bsk_sgn ) fold_key(key, gadget_Q, Q, true);
+    for( auto& row : bsk_pos ) for( auto& key : row ) fold_key(key, gadget_Q, Q, true);
+    fold_key(ksk_aut, gadget_aut, Q, true);
+    keys_folded = true;
+}
+
+void AmortizedScheme::restore_legacy_keys()
+{
+    if( !keys_folded ) return;
+    for( auto& key : bsk_sgn ) fold_key(key, gadget_Q, Q, false);
+    for( auto& row : bsk_pos ) for( auto& key : row ) fold_key(key, gadget_Q, Q, false);
+    fold_key(ksk_aut, gadget_aut, Q, false);
+    keys_folded = false;
+}
+
+// out = <g^{-1}(INTT(d_hat)), key> in the NTT domain, key folded by fold_key().
+// One inverse NTT and L-1 forward NTTs.
+void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g)
+{
+#ifdef ENABLE_PROFILE
+    ++ep_count;
+#endif
+    const size_t L = g.L;
+    if( ws_dig.size()<(L-1)*N ) ws_dig.assign((L-1)*N, 0);
+    auto engine = engine_Q.get();
+
+    {
+        PROF_COUNT_INV(Q, 1);
+        PROF_SEG(prof::SEG_NTT);
+        engine->ComputeInverse(ws_coeff.data(), d_hat, 1, 1);
+    }
+    {
+        PROF_COUNT_DECOMP(Q, 1);
+        PROF_SEG(prof::SEG_DECOMP);
+        helper::gadget_decompose_raw(ws_dig.data(), ws_coeff.data(), N, Q, g, 1, ws_t.data());
+    }
+    for( size_t j=1; j<L; j++ ) {
+        uint64_t* dj = ws_dig.data() + (j-1)*N;
+        PROF_COUNT_FWD(Q, 1);
+        PROF_SEG(prof::SEG_NTT);
+        engine->ComputeForward(dj, dj, 1, 1);
+    }
+    {
+        PROF_COUNT_MAC(Q, L);
+        PROF_SEG(prof::SEG_MAC);
+        intel::hexl::EltwiseMultMod(out, d_hat, key[0].get_ntt_data(), N, Q, 1);
+        for( size_t j=1; j<L; j++ ) {
+            intel::hexl::EltwiseMultMod(ws_tmp.data(), ws_dig.data()+(j-1)*N, key[j].get_ntt_data(), N, Q, 1);
+            intel::hexl::EltwiseAddMod(out, out, ws_tmp.data(), N, Q);
+        }
+    }
+}
+
+// ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk): same CMux as sign_rotate(),
+// with the rotations done as products by NTT(X^{+-a}) taken from a table.
+void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
+{
+    PROF_CAT(prof::CAT_SIGN);
+    for( size_t k=0; k<n; k++ ) {
+        const uint64_t a = scaled[k];
+        if( a==0 ) continue;   // same skip rule as sign_rotate() (val==0)
+
+        uint64_t* acc_k = acc + k*N;
+        {
+            PROF_SEG(prof::SEG_MOVE);
+            ntt_tab.monomial_pair(ws_m.data(), ws_mneg.data(), a);
+            intel::hexl::EltwiseSubMod(ws_mneg.data(), ws_mneg.data(), ws_m.data(), N, Q);
+            intel::hexl::EltwiseMultMod(ws_D.data(), acc_k, ws_mneg.data(), N, Q, 1);
+            intel::hexl::EltwiseMultMod(ws_p.data(), acc_k, ws_m.data(), N, Q, 1);
+        }
+
+#ifdef ENABLE_PROFILE
+        ++ep_count_sign;
+#endif
+
+        ep_ntt(acc_k, ws_D.data(), bsk, gadget_Q);
+        PROF_SEG(prof::SEG_MOVE);
+        intel::hexl::EltwiseAddMod(acc_k, acc_k, ws_p.data(), N, Q);
+    }
+}
+
+// Same layers as mpmul(); wrapped entries use the NTT-domain automorphism and ep_ntt with ksk_aut.
+void AmortizedScheme::mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
+                                const std::vector<Poly>& ksk, const NttLayerHook& layer_hook)
+{
+    const size_t len = n;
+    for( size_t i=0; i<l_pos; i++ ) {
+        const size_t rot = 1ULL << i;
+
+        for( size_t j=0; j<rot; j++ ) {
+            const uint64_t* acc_j = acc + j*N;
+            uint64_t* out = buf + j*N;
+            {
+                PROF_CAT(prof::CAT_AUTKS);
+                {
+                    PROF_SEG(prof::SEG_MOVE);
+                    ntt_tab.automorphism(ws_R.data(), acc + (len-rot+j)*N);
+                }
+#ifdef ENABLE_PROFILE
+                ++ep_count_aut;
+#endif
+                ep_ntt(ws_KS.data(), ws_R.data(), ksk, gadget_aut);
+            }
+
+            PROF_CAT(prof::CAT_CMUX);
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                intel::hexl::EltwiseSubMod(ws_D.data(), ws_KS.data(), acc_j, N, Q);
+            }
+#ifdef ENABLE_PROFILE
+            ++ep_count_mpmul;
+#endif
+            ep_ntt(out, ws_D.data(), bsk[i], gadget_Q);
+            PROF_SEG(prof::SEG_MOVE);
+            intel::hexl::EltwiseAddMod(out, out, acc_j, N, Q);
+        }
+        for( size_t j=rot; j<len; j++ ) {
+            PROF_CAT(prof::CAT_CMUX);
+            const uint64_t* acc_j = acc + j*N;
+            uint64_t* out = buf + j*N;
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                intel::hexl::EltwiseSubMod(ws_D.data(), acc + (j-rot)*N, acc_j, N, Q);
+            }
+#ifdef ENABLE_PROFILE
+            ++ep_count_mpmul;
+#endif
+            ep_ntt(out, ws_D.data(), bsk[i], gadget_Q);
+            PROF_SEG(prof::SEG_MOVE);
+            intel::hexl::EltwiseAddMod(out, out, acc_j, N, Q);
+        }
+        std::swap(acc, buf);
+        if( layer_hook ) layer_hook(i, acc);
+    }
+}
+
+Poly AmortizedScheme::finalize_ntt(const uint64_t* acc)
+{
+    std::vector<Poly> res = create_poly_vector(n, N, q);
+    Poly coeff(N, Q);
+    for( size_t k=0; k<n; k++ ) {
+        {
+            PROF_CAT(prof::CAT_CONV);
+            PROF_COUNT_INV(Q, 1);
+            PROF_SEG(prof::SEG_NTT);
+            engine_Q->ComputeInverse(coeff.data(), acc + k*N, 1, 1);
+        }
+        PROF_CAT(prof::CAT_EXTKS);
+        PROF_SEG(prof::SEG_MOVE);
+        coeff += Q_div_8;
+        modulusSwitching(res[k], coeff, q);
+    }
+    return keySwitching(res);
+}
+
+Poly AmortizedScheme::bootstrapping_ntt(Poly& ct)
+{
+    if( !keys_folded ) prepare_ntt_keys();
+
+    Poly scaled = scale_to_exponent(ct);
+
+    intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(n*N);
+    uint64_t* acc = acc_mem.data();
+    uint64_t* buf = buf_mem.data();
+    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, T_ntt.data(), N*sizeof(uint64_t));
+
+    for( size_t k=0; k<hamming; k++ ) {
+        sign_rotate_ntt(acc, scaled, bsk_sgn[k]);
+        mpmul_ntt(acc, buf, bsk_pos[k], ksk_aut);
+    }
+    return finalize_ntt(acc);
 }
 
 void AmortizedScheme::autKeySwitching(Poly& res, Poly& ct)
