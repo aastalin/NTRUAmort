@@ -1,0 +1,1942 @@
+#!/usr/bin/env python3
+"""Parameter / noise / cost model for NTRU amortized bootstrapping (TCHES code).
+
+Implements the models of the design note "NTRU Amortized Bootstrapping 實作改進方向"
+(sections 現況基準, P0-C, P1, P2, 必修的正確性與安全性項目 and the appendix
+"附錄：雜訊模型、成本模型與驗證範圍"):
+
+* noise models
+    paper     : TCHES §5.4 upper bound, E_ksaut counted h*l_pos times
+    corrected : P0-C, E_ksaut counted once (an accumulator wraps around at most once)
+    p2        : 2-bit selection with shared decomposition, h*(4a+b)*dE_ep
+* main-loop transform counts (legacy / after P0-A / P2), pointwise MACs, EncV counts,
+  key sizes and the post-P0-A cost model
+* the exact acceptance probability p_acc of the keygen rejection rule and delta = -log2 p_acc
+* a joint-search scaffold and the inputs for the security estimators
+
+Standard library only.  NOTHING here runs a lattice estimator: every security number must
+come from the original Sage scripts (see the `estimator-inputs` subcommand).
+
+Subcommands (run `noise_model.py <cmd> -h` for the options):
+    tables            reproduce the numbers of the design note (doc vs computed, match flag)
+    eval              full noise budget / counts / sizes / cost of one configuration
+    pacc              exact p_acc and delta of the rejection rule (+ the C++ experiment table)
+    search            joint parameter search scaffold (P1 "重跑 joint search")
+    estimator-inputs  ready-to-paste Sage snippets and a record template
+    selftest          internal consistency checks of this script
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import random
+import re
+import sys
+from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
+from itertools import accumulate, combinations
+from operator import mul
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Constants (doc: 現況基準 and the appendix)
+# ---------------------------------------------------------------------------
+
+N_ACC = 1024            # accumulator ring degree N
+V_FPRIME = 0.5          # variance v of the ternary f' in f_Q = 1 + 4 f'
+SIGMA2_BASE = 0.5       # noise variance of the external (base-ring) key-switching key
+MIB = 1 << 20
+NS_DOC = (2048, 4096, 8192)        # parameter sets kept by the doc
+NS_ALL = (1024, 2048, 4096, 8192)  # including n = 1024 (P0-C table only)
+KS_BASES = (2, 4, 8, 16, 32)       # external key-switch gadget bases considered
+
+
+class InputError(ValueError):
+    """Invalid command-line input; main() prints it as 'prog cmd: error: ...' (exit code 2)."""
+
+
+# ---------------------------------------------------------------------------
+# Gadgets
+# ---------------------------------------------------------------------------
+
+def log2_pow2(b: int) -> int:
+    """log2 of a power-of-two gadget base (rejects other bases, like helper::init_gadget)."""
+    if b < 2 or b & (b - 1):
+        raise ValueError(f"gadget base must be a power of two >= 2 (got {b})")
+    return b.bit_length() - 1
+
+
+def gadget_len(mod: int, base: int, drop: int = 0) -> int:
+    """Number of digits exactly as helper::init_gadget in the C++ code:
+    l = ceil((bit_width(mod - 1) - drop) / log2(base))."""
+    bits = (mod - 1).bit_length()
+    if not 0 <= drop < bits:
+        raise ValueError(f"drop = {drop} must lie in [0, {bits})")
+    return -(-(bits - drop) // log2_pow2(base))
+
+
+def uniform_widths(mod: int, base: int) -> tuple[int, ...]:
+    """Digit widths of the exact (drop = 0) power-of-two gadget of the C++ code."""
+    return (log2_pow2(base),) * gadget_len(mod, base, 0)
+
+
+def balanced_widths(mod: int, L: int) -> tuple[int, ...]:
+    """L mixed-radix digits covering bit_width(mod - 1) bits, as equal as possible, wider
+    digits first (low to high), e.g. Q = 25,417,729 and L = 4 give (7, 6, 6, 6)."""
+    bits = (mod - 1).bit_length()
+    if L < 1:
+        raise ValueError(f"the number of digits must be >= 1 (got {L})")
+    w, r = divmod(bits, L)
+    if w < 1:
+        raise ValueError(f"cannot split {bits} bits into {L} digits")
+    return (w + 1,) * r + (w,) * (L - r)
+
+
+def gamma2(w: int) -> float:
+    """E[d^2] of a balanced digit uniform on [-2^(w-1), 2^(w-1)): (4^w + 2) / 12."""
+    return (4 ** w + 2) / 12
+
+
+def fmt_widths(ws) -> str:
+    """Compact digit-width list: '[4]x5' or '7,6,6,6'."""
+    ws = tuple(ws)
+    return f"[{ws[0]}]x{len(ws)}" if len(set(ws)) == 1 else ",".join(map(str, ws))
+
+
+def parse_widths(s: str) -> tuple[int, ...]:
+    """'4,4,4,4,4' or '4x5' -> (4, 4, 4, 4, 4); at least one width, every width >= 1."""
+    m = re.fullmatch(r"\s*(\d+)\s*[x*]\s*(\d+)\s*", s)
+    try:
+        ws = (int(m.group(1)),) * int(m.group(2)) if m else tuple(int(t) for t in s.split(",") if t.strip())
+    except ValueError:
+        raise InputError(f"invalid digit widths {s!r} (expected e.g. 7,6,6,6 or 4x5)") from None
+    if not ws or min(ws) < 1:
+        raise InputError(f"invalid digit widths {s!r}: need at least one digit, every width >= 1")
+    return ws
+
+
+def parse_int_list(s: str) -> list[int]:
+    try:
+        return [int(t) for t in s.split(",") if t.strip()]
+    except ValueError:
+        raise InputError(f"invalid integer list {s!r} (expected e.g. 3,4,5)") from None
+
+
+# ---------------------------------------------------------------------------
+# Failure probability
+# ---------------------------------------------------------------------------
+
+def _log2_erfc_asymptotic(x: float) -> float:
+    """erfc(x) ~ exp(-x^2)/(x sqrt(pi)) * sum_k (-1)^k (2k-1)!!/(2x^2)^k  (x large)."""
+    t, s, term = 1.0 / (2.0 * x * x), 1.0, 1.0
+    for k in range(1, 8):
+        term *= -(2 * k - 1) * t
+        s += term
+    return (-x * x - math.log(x * math.sqrt(math.pi)) + math.log(s)) / math.log(2)
+
+
+def log2_erfc(x: float) -> float:
+    """log2(erfc(x)); math.erfc is used until ~1e-270, the asymptotic expansion beyond."""
+    if x < 25.0:
+        return math.log2(math.erfc(x))
+    return _log2_erfc_asymptotic(x)
+
+
+def erfc_arg_for_log2(target: float) -> float:
+    """Inverse of log2_erfc on x >= 0 (bisection)."""
+    lo, hi = 0.0, 64.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if log2_erfc(mid) > target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def threshold(q: int) -> float:
+    """Decryption margin of the appendix formula: q/16 - 5/4."""
+    return q / 16 - 5 / 4
+
+
+def log2_pfail(q: int, E_out: float) -> float:
+    """p_fail = erfc((q/16 - 5/4) / sqrt(2 E_out)), as log2."""
+    return log2_erfc(threshold(q) / math.sqrt(2.0 * E_out))
+
+
+def sigma_from_log2_pfail(q: int, lp: float) -> float:
+    """sigma whose model p_fail is 2^lp (the doc's 'measured sigma from measured p_fail')."""
+    return threshold(q) / (math.sqrt(2.0) * erfc_arg_for_log2(lp))
+
+
+# ---------------------------------------------------------------------------
+# Primes
+# ---------------------------------------------------------------------------
+
+_MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)   # deterministic below 3.3e24
+
+
+def is_prime(n: int) -> bool:
+    """Deterministic Miller-Rabin (exact for n < 3.3e24)."""
+    if n < 2:
+        return False
+    for p in _MR_BASES:
+        if n % p == 0:
+            return n == p
+    d, s = n - 1, 0
+    while d % 2 == 0:
+        d, s = d // 2, s + 1
+    for a in _MR_BASES:
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(s - 1):
+            x = x * x % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def ntt_friendly(p: int, ring_degree: int) -> bool:
+    """Prime with p = 1 (mod 2 * ring_degree)."""
+    return p % (2 * ring_degree) == 1 and is_prime(p)
+
+
+def ntt_primes(m: int, lo: int, hi: int) -> list[int]:
+    """Primes p = 1 (mod m) with lo <= p <= hi, ascending."""
+    first = lo + (1 - lo) % m
+    return [x for x in range(first, hi + 1, m) if is_prime(x)]
+
+
+def ntt_primes_below(m: int, x: int, k: int) -> list[int]:
+    """The k largest primes p = 1 (mod m) with p < x, descending."""
+    out, c = [], x - 1 - (x - 2) % m
+    while len(out) < k and c > 1:
+        if is_prime(c):
+            out.append(c)
+        c -= m
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Parameter sets
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Params:
+    """A complete parameter set.  Accumulator and automorphism gadgets are digit widths
+    (bits, low to high); the external key-switch gadget is (B_q, drop_q) as in the C++ code."""
+
+    name: str
+    n: int                       # base ring dimension
+    q: int                       # base modulus
+    h: int                       # Hamming weight of the sparse ternary base key
+    l_pos: int                   # position bits, R_pos = 2^l_pos
+    Q: int                       # accumulator modulus
+    s2: float                    # noise variance of bsk / ksk_aut (varsigma^2)
+    acc_widths: tuple[int, ...]  # accumulator gadget, L_Q digits
+    aut_widths: tuple[int, ...]  # automorphism gadget, L_aut digits
+    Bq: int                      # external key-switch gadget base
+    drop_q: int                  # low bits dropped by the external (approximate) gadget
+    N: int = N_ACC
+    v: float = V_FPRIME
+    sigma2: float = SIGMA2_BASE
+
+    @property
+    def l_q(self) -> int:
+        return gadget_len(self.q, self.Bq, self.drop_q)
+
+    @property
+    def L_Q(self) -> int:
+        return len(self.acc_widths)
+
+    @property
+    def L_aut(self) -> int:
+        return len(self.aut_widths)
+
+    @property
+    def bits(self) -> int:
+        """Bits selected per nonzero key coefficient: the sign plus l_pos position bits."""
+        return self.l_pos + 1
+
+    @property
+    def R(self) -> int:
+        return 1 << self.l_pos
+
+    @property
+    def layers(self) -> tuple[int, int]:
+        """P2 layering (a, b): a 2-bit layers and b in {0, 1} 1-bit layers, divmod(l_pos+1, 2)."""
+        return divmod(self.bits, 2)
+
+    def describe(self) -> str:
+        return (f"n={self.n} q={self.q:,} h={self.h} l_pos={self.l_pos} (R_pos={self.R}) | "
+                f"N={self.N} Q={self.Q:,} s2={self.s2:g} acc={fmt_widths(self.acc_widths)} "
+                f"aut={fmt_widths(self.aut_widths)} | (B_q,l_q,drop)=({self.Bq},{self.l_q},{self.drop_q})")
+
+    def warnings(self) -> list[str]:
+        out, qbits = [], (self.Q - 1).bit_length()
+        if sum(self.acc_widths) < qbits:
+            out.append(f"accumulator gadget {fmt_widths(self.acc_widths)} covers {sum(self.acc_widths)} < {qbits} bits of Q")
+        if sum(self.aut_widths) < qbits:
+            out.append(f"automorphism gadget {fmt_widths(self.aut_widths)} covers {sum(self.aut_widths)} < {qbits} bits of Q")
+        if not ntt_friendly(self.q, self.n):
+            out.append(f"q = {self.q:,} is not a prime = 1 mod 2n")
+        if not ntt_friendly(self.Q, self.N):
+            out.append(f"Q = {self.Q:,} is not a prime = 1 mod 2N")
+        if not 0 < self.h <= self.n:
+            out.append(f"h = {self.h} outside (0, n]")
+        return out
+
+    def check(self) -> None:
+        """Raise InputError for values the model cannot evaluate (warnings() lists the rest)."""
+        if self.n < 1 or self.N < 2:
+            raise InputError(f"need n >= 1 and N >= 2 (got n={self.n}, N={self.N})")
+        if self.q < 2 or self.Q < 2:
+            raise InputError(f"need q >= 2 and Q >= 2 (got q={self.q}, Q={self.Q})")
+        if not 0 < self.h <= self.n:
+            raise InputError(f"need 0 < h <= n (got h={self.h}, n={self.n})")
+        if self.l_pos < 0:
+            raise InputError(f"need l_pos >= 0 (got {self.l_pos})")
+        if min(self.s2, self.v, self.sigma2) < 0:
+            raise InputError(f"variances must be >= 0 (got s2={self.s2:g}, v={self.v:g}, sigma2={self.sigma2:g})")
+        for what, ws in (("accumulator", self.acc_widths), ("automorphism", self.aut_widths)):
+            if not ws or min(ws) < 1:
+                raise InputError(f"{what} gadget needs at least one digit, every width >= 1 (got {ws})")
+        self.l_q                     # raises ValueError for a bad external KS gadget (B_q, drop)
+
+
+@dataclass(frozen=True)
+class AccCandidate:
+    """A P1 accumulator candidate (doc table 候選的組合)."""
+
+    s2: float
+    sampler: str
+    Q: int
+    widths: tuple[int, ...]
+    beta_doc: float        # beta from the doc (Python port of the DvW estimator), not computed here
+
+
+P1_CANDIDATES = (
+    AccCandidate(0.5, "ternary (current)", 925_697, (4, 4, 4, 4, 4), 335.3),
+    AccCandidate(2.0, "uniform {-2..2}", 5_308_417, (6, 6, 6, 5), 335.1),
+    AccCandidate(4.0, "uniform {-3..3}", 11_778_049, (6, 6, 6, 6), 335.6),
+    AccCandidate(8.0, "centered binomial, 16 pairs", 25_417_729, (7, 6, 6, 6), 335.1),
+)
+
+Q_PAPER = 925_697
+ACC_BASE_PAPER = 16
+
+PAPER_BASE = {   # include/Param.h, CONFIG_AMORTIZED_<n>
+    1024: dict(q=796_673, h=78, l_pos=6, Bq=2, drop_q=5, aut_base=4),
+    2048: dict(q=946_177, h=46, l_pos=7, Bq=4, drop_q=6, aut_base=8),
+    4096: dict(q=1_892_353, h=32, l_pos=9, Bq=4, drop_q=5, aut_base=16),
+    8192: dict(q=5_767_169, h=26, l_pos=10, Bq=16, drop_q=7, aut_base=16),
+}
+
+PAPER_DATA = {   # 【論文】 numbers quoted by the doc (measured or published)
+    1024: dict(pfail_meas=-69.8),
+    2048: dict(ms=3.41, gp25_ms=2.53, pfail_pred=-64.2, pfail_meas=-76.8, bsk_mb=14.51, ksk_mb=112.52),
+    4096: dict(ms=3.01, gp25_ms=2.36, pfail_pred=-64.4, pfail_meas=-110.5, bsk_mb=12.62, ksk_mb=256.59),
+    8192: dict(ms=2.68, gp25_ms=2.29, pfail_pred=-64.5, pfail_meas=-103.7, bsk_mb=11.28, ksk_mb=256.30),
+}
+
+# "Short KS" for s2 = 8 (doc P1 結果: l_q 7->5, 8->5, 4->3): (B_q, drop_q) per n.
+SHORT_KS = {2048: (8, 5), 4096: (8, 6), 8192: (32, 8)}
+
+
+def acc_candidate(s2: float) -> AccCandidate:
+    for c in P1_CANDIDATES:
+        if c.s2 == s2:
+            return c
+    raise ValueError(f"no P1 candidate with s2 = {s2} (have {[c.s2 for c in P1_CANDIDATES]})")
+
+
+def paper_params(n: int) -> Params:
+    """Paper parameter set (Param.h): Q = 925,697, gadget 16 (5 digits), s2 = 0.5."""
+    c = PAPER_BASE[n]
+    return Params(name=f"paper-{n}", n=n, q=c["q"], h=c["h"], l_pos=c["l_pos"], Q=Q_PAPER, s2=0.5,
+                  acc_widths=uniform_widths(Q_PAPER, ACC_BASE_PAPER),
+                  aut_widths=uniform_widths(Q_PAPER, c["aut_base"]), Bq=c["Bq"], drop_q=c["drop_q"])
+
+
+def p1_params(n: int, s2: float, *, L: int | None = None, widths=None, aut_widths=None,
+              short_ks: bool = False) -> Params:
+    """Paper base parameters with the P1 accumulator candidate of variance s2.
+    Accumulator widths: the doc's (default), balanced over L digits, or explicit.
+    Automorphism widths default to the accumulator widths.  short_ks applies SHORT_KS[n]."""
+    c = acc_candidate(s2)
+    w = tuple(widths) if widths else (balanced_widths(c.Q, L) if L else c.widths)
+    p = replace(paper_params(n), name=f"p1-s2={s2:g}-{n}", Q=c.Q, s2=c.s2, acc_widths=w,
+                aut_widths=tuple(aut_widths) if aut_widths else w)
+    if short_ks:
+        B, drop = SHORT_KS[n]
+        p = replace(p, name=p.name + "-shortks", Bq=B, drop_q=drop)
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Noise model
+# ---------------------------------------------------------------------------
+
+MODELS = ("paper", "corrected", "p2")
+
+
+@dataclass(frozen=True)
+class Noise:
+    """Every term of the output-noise budget (appendix formula)."""
+
+    model: str
+    q: int
+    scale: float          # (q/Q)^2
+    E_acc0: float         # 4 N v
+    dE_ep: float          # N s2 sum_j gamma2(w_j)
+    n_ep: int             # number of dE_ep terms
+    E_ksaut: float        # N s2 sum_j gamma2(w_aut_j)
+    n_aut: int            # number of E_ksaut terms
+    E_ms: float           # 1 + 16 N v
+    E_ks_gadget: float    # n N l_q gamma2(log2 B_q) sigma^2
+    E_ks_round: float     # N 4^drop/12 * 16 v
+
+    @property
+    def bracket(self) -> float:
+        return self.E_acc0 + self.n_ep * self.dE_ep + self.n_aut * self.E_ksaut
+
+    @property
+    def E_br(self) -> float:
+        return self.scale * self.bracket
+
+    @property
+    def E_ks(self) -> float:
+        return self.E_ks_gadget + self.E_ks_round
+
+    @property
+    def E_out(self) -> float:
+        return self.E_br + self.E_ms + self.E_ks
+
+    @property
+    def sigma(self) -> float:
+        return math.sqrt(self.E_out)
+
+    @property
+    def log2_pfail(self) -> float:
+        return log2_pfail(self.q, self.E_out)
+
+
+def ep_terms(model: str, h: int, l_pos: int, *, odd_ksaut: bool = False,
+             k0_derived: bool = False) -> tuple[int, int]:
+    """(# dE_ep terms, # E_ksaut terms) inside the bracket.
+
+    paper     : h(l_pos+1), h l_pos
+    corrected : h(l_pos+1), 1
+    p2        : h(4a+b), 0   [+1 E_ksaut if odd_ksaut and b = 1; 6 instead of 4 per 2-bit
+                layer if k0_derived, i.e. K_0 = g - K_1 - K_2 - K_3 derived at load time]
+    """
+    bits = l_pos + 1
+    if model == "paper":
+        return h * bits, h * l_pos
+    if model == "corrected":
+        return h * bits, 1
+    if model == "p2":
+        a, b = divmod(bits, 2)
+        return h * ((6 if k0_derived else 4) * a + b), (1 if (b and odd_ksaut) else 0)
+    raise ValueError(f"unknown model {model!r}")
+
+
+def E_ks_terms(n: int, N: int, l_q: int, Bq: int, drop: int, sigma2: float, v: float) -> tuple[float, float]:
+    """External key switch: (gadget part n N l_q gamma2 sigma^2, rounding part N 4^drop/12 16 v)."""
+    return n * N * l_q * gamma2(log2_pow2(Bq)) * sigma2, N * (4 ** drop / 12) * 16 * v
+
+
+def noise(p: Params, model: str = "corrected", *, odd_ksaut: bool = False,
+          k0_derived: bool = False) -> Noise:
+    """Output-noise budget of p under the paper / corrected (P0-C) / P2 model."""
+    n_ep, n_aut = ep_terms(model, p.h, p.l_pos, odd_ksaut=odd_ksaut, k0_derived=k0_derived)
+    ks_g, ks_r = E_ks_terms(p.n, p.N, p.l_q, p.Bq, p.drop_q, p.sigma2, p.v)
+    return Noise(model=model, q=p.q, scale=(p.q / p.Q) ** 2, E_acc0=4 * p.N * p.v,
+                 dE_ep=p.N * p.s2 * sum(map(gamma2, p.acc_widths)), n_ep=n_ep,
+                 E_ksaut=p.N * p.s2 * sum(map(gamma2, p.aut_widths)), n_aut=n_aut,
+                 E_ms=1 + 16 * p.N * p.v, E_ks_gadget=ks_g, E_ks_round=ks_r)
+
+
+# ---------------------------------------------------------------------------
+# Counts, key sizes and cost model
+# ---------------------------------------------------------------------------
+
+SCHEMES = ("legacy", "p0a", "p2")
+
+
+def ext_products_per_msg(p: Params) -> int:
+    """External products per message in the main loop: h (l_pos + 1)."""
+    return p.h * p.bits
+
+
+def transforms_per_msg(p: Params, scheme: str) -> int:
+    """Main-loop N-point transforms per message:
+    legacy h(l_pos+1)(L_Q+1), after P0-A h(l_pos+1)L_Q, P2 h(a+b)L_Q."""
+    if scheme == "legacy":
+        return p.h * p.bits * (p.L_Q + 1)
+    if scheme == "p0a":
+        return p.h * p.bits * p.L_Q
+    if scheme == "p2":
+        a, b = p.layers
+        return p.h * (a + b) * p.L_Q
+    raise ValueError(scheme)
+
+
+def macs_per_msg(p: Params, scheme: str) -> int:
+    """Length-N pointwise multiply-accumulates per message.  legacy/P0-A: h(l_pos+1)L_Q.
+    P2: 4 one-hot keys x L_Q digits per 2-bit layer, L_Q per 1-bit layer, i.e.
+    h(4 L_Q a + L_Q b), which is the doc's h(16a + L_Q b) at L_Q = 4."""
+    if scheme in ("legacy", "p0a"):
+        return p.h * p.bits * p.L_Q
+    if scheme == "p2":
+        a, b = p.layers
+        return p.h * (4 * p.L_Q * a + p.L_Q * b)
+    raise ValueError(scheme)
+
+
+def encv_per_coeff(p: Params, scheme: str) -> int:
+    """EncV ciphertexts per nonzero key coefficient.  legacy/P0-A: l_pos+1.  P2: first layer
+    4 one-hot + 2 automorphism-merged, each further 2-bit layer 4 + 3, an odd 1-bit layer 1."""
+    if scheme in ("legacy", "p0a"):
+        return p.bits
+    a, b = p.layers
+    return (6 + 7 * (a - 1) if a else 0) + b
+
+
+def bsk_bytes(p: Params, scheme: str) -> int:
+    """BSK size: h * EncV * L_Q * N 8-byte words (no container overhead)."""
+    return p.h * encv_per_coeff(p, scheme) * p.L_Q * p.N * 8
+
+
+def ksk_aut_bytes(p: Params) -> int:
+    return p.L_aut * p.N * 8
+
+
+def ksk_bytes(p: Params) -> int:
+    """External KSK: N * l_q polynomials of R_q (n words each)."""
+    return p.N * p.l_q * p.n * 8
+
+
+def ntt_cost(k: int) -> float:
+    """C_k = k log2 k."""
+    return k * math.log2(k)
+
+
+def cost_terms(p: Params, scheme: str = "p0a", *, odd_ksaut: bool = False) -> dict[str, float]:
+    """Post-P0-A cost model per bootstrap (appendix), split into its terms:
+        Cost = [h n (l_pos+1) L_Q + n + h (2^l_pos - 1) L_aut] C_N + (N l_q + 1) C_n.
+    P2 replaces (l_pos+1) by the number of layers a+b and drops the automorphism term; with
+    odd_ksaut an odd last 1-bit layer keeps its h 2^(l_pos-1) wrap-arounds through ksk_aut."""
+    CN, Cn = ntt_cost(p.N), ntt_cost(p.n)
+    if scheme == "p0a":
+        main, aut = p.h * p.n * p.bits * p.L_Q, p.h * (2 ** p.l_pos - 1) * p.L_aut
+    elif scheme == "p2":
+        a, b = p.layers
+        main = p.h * p.n * (a + b) * p.L_Q
+        aut = p.h * 2 ** (p.l_pos - 1) * p.L_aut if (b and odd_ksaut) else 0
+    else:
+        raise ValueError(f"the cost model is defined after P0-A ('p0a') and for 'p2', not {scheme!r}")
+    return {"main loop": main * CN, "final INTT (n)": p.n * CN, "automorphism KS": aut * CN,
+            "external KS": (p.N * p.l_q + 1) * Cn}
+
+
+def cost_per_msg(p: Params, scheme: str = "p0a", **kw) -> float:
+    """Cost per message in units of one N-point transform C_N."""
+    return sum(cost_terms(p, scheme, **kw).values()) / p.n / ntt_cost(p.N)
+
+
+# ---------------------------------------------------------------------------
+# Rejection sampling: exact p_acc
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def pacc_counts(n: int, R: int, h_max: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Exact acceptance counts of the keygen rejection rule for every h = 0..h_max.
+
+    Positions p_0 > p_1 > ... > p_{h-1} >= 0 of the h nonzero coefficients; gaps
+    d_i = p_i - p_{i+1} (i < h-1) and d_{h-1} = p_{h-1}.  The key is accepted iff every
+    d_i < R (C++ AmortizedScheme::gen_sk_key, including the last term).  Since p_0 = sum(d),
+    h-subsets of [0, n) correspond one-to-one to tuples with d_0..d_{h-2} >= 1,
+    d_{h-1} >= 0 and sum(d) <= n-1, hence
+        count(h) = #{d_0..d_{h-2} in [1, R-1], d_{h-1} in [0, R-1] : sum(d) <= n-1}.
+    Computed with prefix-sum convolutions over s = partial sum, O(h_max * n) big-int ops.
+    Returns (with_last, without_last); the second drops the condition on d_{h-1}.
+    """
+    F = [1] + [0] * (n - 1)                      # ways for the first j gaps to sum to s
+    w_last = [min(R, n - s) for s in range(n)]   # d_{h-1} in [0, R-1] with s + d <= n-1
+    w_free = [n - s for s in range(n)]           # d_{h-1} in [0, n-1-s]
+    r = min(R, n)
+    with_last, without_last = [1], [1]
+    for h in range(1, h_max + 1):
+        with_last.append(sum(map(mul, F, w_last)))
+        without_last.append(sum(map(mul, F, w_free)))
+        if h < h_max:                            # one more gap in [1, R-1]
+            P = list(accumulate(F))              # newF[s] = P[s-1] - P[s-R]
+            F = [0] + P[:r - 1] + [x - y for x, y in zip(P[r - 1:n - 1], P)]
+    return tuple(with_last), tuple(without_last)
+
+
+def pacc(n: int, h: int, R: int) -> tuple[int, int, int]:
+    """(accepted, accepted without the last-term rule, C(n, h))."""
+    w, wo = pacc_counts(n, R, h)
+    return w[h], wo[h], math.comb(n, h)
+
+
+def delta_bits(count: int, total: int) -> float:
+    """delta = -log2(count / total) for big integers 0 <= count <= total.
+
+    For count / total > 1/2 the difference log2(total) - log2(count) cancels catastrophically
+    (p_acc close to 1), so the deficit (total - count) / total is formed in exact integer
+    arithmetic (int / int is correctly rounded) and delta = -log1p(-deficit) / ln 2.  Otherwise
+    delta >= 1 and the difference of the two logarithms is accurate."""
+    if count == 0:
+        return math.inf
+    if 2 * count > total:
+        return -math.log1p(-((total - count) / total)) / math.log(2)
+    return math.log2(total) - math.log2(count)
+
+
+# ---------------------------------------------------------------------------
+# Param.h reader (optional; the C++ code is the source of truth for its own configs)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PARAM_H = Path(__file__).resolve().parent.parent / "include" / "Param.h"
+
+
+def _c_int(expr: str) -> int | None:
+    """Integer value of a simple C constant expression: 925697, 1ULL<<4, (1ULL << 4)."""
+    e = re.sub(r"(?<=\d)(?:ULL|ull|UL|ul|LL|ll|U|u|L|l)\b", "", expr.strip())
+    m = re.fullmatch(r"\(?\s*(\d+)\s*<<\s*(\d+)\s*\)?", e)
+    if m:
+        return int(m.group(1)) << int(m.group(2))
+    return int(e) if re.fullmatch(r"\(?\s*\d+\s*\)?", e) else None
+
+
+def _strip_comment(s: str) -> str:
+    return re.sub(r"//.*$", "", s).strip()
+
+
+def _pp_condition(cond: str, macros: dict[str, str]) -> bool:
+    """Evaluate a preprocessor condition made of defined(X), !, &&, ||, parentheses and numbers
+    (anything else, e.g. comparisons, raises ValueError instead of being misread)."""
+    if re.sub(r"\|\||&&|[!()\w\s]", "", cond):
+        raise ValueError(f"unsupported #if expression {cond!r}")
+    toks = re.findall(r"defined\s*\(\s*\w+\s*\)|defined\s+\w+|\|\||&&|!|\(|\)|\w+", cond)
+    pos = 0
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return toks[pos - 1]
+
+    def atom() -> bool:
+        t = take()
+        if t == "!":
+            return not atom()
+        if t == "(":
+            v = disj()
+            take()                                  # ')'
+            return v
+        m = re.fullmatch(r"defined\s*\(?\s*(\w+)\s*\)?", t)
+        if m:
+            return m.group(1) in macros
+        return bool(_c_int(macros.get(t, t)) or 0)
+
+    def conj() -> bool:
+        v = atom()
+        while pos < len(toks) and toks[pos] == "&&":
+            take()
+            v = atom() and v
+        return v
+
+    def disj() -> bool:
+        v = conj()
+        while pos < len(toks) and toks[pos] == "||":
+            take()
+            v = conj() or v
+        return v
+
+    result = disj()
+    if pos != len(toks):
+        raise ValueError(f"cannot parse #if expression {cond!r}")
+    return result
+
+
+def preprocess_c(path, defines: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Tiny preprocessor for Param.h: follows #if/#ifdef/#ifndef/#elif/#else/#endif for the
+    given -D defines and returns (macros, initializers of `static <type> name = value;`)
+    of the active branches.  Enough for Param.h, not a general C preprocessor."""
+    return preprocess_lines(Path(path).read_text().splitlines(), defines)
+
+
+def preprocess_lines(lines, defines: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    macros, values = dict(defines), {}
+    stack: list[list[bool]] = []                    # [parent active, branch taken, active]
+    active = True
+    for raw in lines:
+        m = re.match(r"\s*#\s*(\w+)\s*(.*)$", raw)
+        if m:
+            d, rest = m.group(1), _strip_comment(m.group(2))
+            if d in ("if", "ifdef", "ifndef"):
+                cond = active and (_pp_condition(rest, macros) if d == "if" else (rest in macros) == (d == "ifdef"))
+                stack.append([active, cond, cond])
+            elif d == "elif":
+                fr = stack[-1]
+                fr[2] = fr[0] and not fr[1] and _pp_condition(rest, macros)
+                fr[1] = fr[1] or fr[2]
+            elif d == "else":
+                fr = stack[-1]
+                fr[2], fr[1] = fr[0] and not fr[1], True
+            elif d == "endif":
+                stack.pop()
+            elif active and d == "define":
+                name, _, val = rest.partition(" ")
+                macros[name] = val.strip()
+            elif active and d == "undef":
+                macros.pop(rest, None)
+            elif active and d == "error":
+                raise ValueError(f"#error {rest}")
+            active = stack[-1][2] if stack else True
+            continue
+        if active:
+            m = re.match(r"\s*static\s+[\w:<>, ]+?\s+(\w+)\s*=\s*(.+?);", _strip_comment(raw))
+            if m:
+                values[m.group(1)] = m.group(2).strip()
+    return macros, values
+
+
+def _expand(s: str, macros: dict[str, str]) -> str:
+    """Repeatedly substitute object-like macros in s."""
+    for _ in range(16):
+        new = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: macros.get(m.group(0)) or m.group(0), s)
+        if new == s:
+            break
+        s = new
+    return s
+
+
+def _noise_variance(init: str) -> float:
+    """Variance of a NoiseDist initializer {KIND, param}: ternary 0.5, uniform -B..B B(B+1)/3, CBD eta/2."""
+    m = re.search(r"(TERNARY|UNIFORM|CBD|\(\s*\d+\s*\))\s*,\s*(\d+)", init)
+    if not m:
+        raise ValueError(f"cannot parse noise distribution {init!r}")
+    kind = m.group(1).strip("() ")
+    kind = {"0": "TERNARY", "1": "UNIFORM", "2": "CBD"}.get(kind, kind)
+    b = int(m.group(2))
+    return {"TERNARY": 0.5, "UNIFORM": b * (b + 1) / 3, "CBD": b / 2}[kind]
+
+
+def params_from_param_h(path, config: str, defines=()) -> Params:
+    """Params of one amortized config of Param.h; `defines` are extra -D flags ('NAME' or
+    'NAME=VALUE'), e.g. ACC_PARAM_VAR8 or KS_PARAM_SHORT.  Understands both the original
+    layout (amortized_bQ / amortized_bA) and explicit width lists (acc/aut_gadget_widths)."""
+    d = {config: ""}
+    for x in defines:
+        name, _, val = x.partition("=")
+        d[name] = val
+    macros, vals = preprocess_c(path, d)
+
+    def num(name, default=None):
+        if name not in vals:
+            if default is None:
+                raise ValueError(f"{name} not found for {config} {list(defines)}")
+            return default
+        v = _c_int(_expand(vals[name], macros))
+        if v is None:
+            raise ValueError(f"{name} = {vals[name]!r} is not an integer constant")
+        return v
+
+    def widths(name, base_name):
+        if name in vals:
+            return tuple(int(t) for t in re.findall(r"\d+", _expand(vals[name], macros)))
+        return uniform_widths(num("Q"), num(base_name))
+
+    if num("amortized_dropQ", 0) or num("amortized_dropA", 0):
+        raise ValueError("approximate accumulator/automorphism gadgets are not modelled")
+    s2 = _noise_variance(_expand(vals["acc_noise"], macros)) if "acc_noise" in vals else 0.5
+    return Params(name=" ".join([config, *defines]), n=num("n"), q=num("q"), h=num("hamming"), l_pos=num("l_pos"),
+                  Q=num("Q"), s2=s2, acc_widths=widths("acc_gadget_widths", "amortized_bQ"),
+                  aut_widths=widths("aut_gadget_widths", "amortized_bA"), Bq=num("amortized_bq"),
+                  drop_q=num("amortized_dropq", 0), N=num("N"))
+
+
+# ---------------------------------------------------------------------------
+# Doc-vs-computed report
+# ---------------------------------------------------------------------------
+
+def parse_doc(doc: str) -> tuple[float, int]:
+    """Doc value as printed -> (value, number of decimals).  '5,437', '2^-70.1', '~39', '0.954'."""
+    s = doc.replace(",", "").replace("~", "").strip()
+    if s.startswith("2^"):
+        s = s[2:]
+    return float(s), (len(s.split(".", 1)[1]) if "." in s else 0)
+
+
+def within(kind: str, doc: str, value) -> bool:
+    """Tolerance rules: sigma within 0.1 %; log2 p_fail within max(0.15, half a unit of the
+    doc's last digit); 'round' within half a unit of the doc's last digit; 'exact' equal."""
+    if kind == "bool":
+        return bool(value) == (doc.strip().lower() == "yes")
+    d, dec = parse_doc(doc)
+    half = 0.5 * 10.0 ** -dec
+    if kind == "exact":
+        return value == d
+    if kind == "round":
+        return abs(value - d) <= half * (1 + 1e-9)
+    if kind == "sigma":
+        return abs(value - d) <= 1e-3 * abs(d)
+    if kind == "log2p":
+        return abs(value - d) <= max(0.15, half) * (1 + 1e-9)
+    raise ValueError(kind)
+
+
+def show(kind: str, doc: str, value) -> str:
+    if kind == "bool":
+        return "yes" if value else "no"
+    if kind == "exact":
+        return f"{int(value):,}"
+    if kind == "sigma":
+        return f"{value:,.1f}"
+    if kind == "log2p":
+        return f"2^{value:.2f}"
+    return f"{value:.{parse_doc(doc)[1] + 2}f}"
+
+
+def print_table(headers, rows, out=None) -> None:
+    out = out or sys.stdout
+    rows = [[str(c) for c in r] for r in rows]
+    w = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    print("| " + " | ".join(h.ljust(w[i]) for i, h in enumerate(headers)) + " |", file=out)
+    print("|" + "|".join("-" * (x + 2) for x in w) + "|", file=out)
+    for r in rows:
+        print("| " + " | ".join(c.ljust(w[i]) for i, c in enumerate(r)) + " |", file=out)
+
+
+class Report:
+    """Collects doc-vs-computed checks grouped in sections.
+
+    status: OK / ALT / MISMATCH for required checks (ALT: the doc value is reproduced only
+    under an alternative assumption that is named in the note), ok / alt / DIFFERS for
+    remarks (reported, never part of the exit code)."""
+
+    def __init__(self) -> None:
+        self.blocks: list[tuple[str, list]] = []
+        self.checks: list[dict] = []
+
+    def section(self, title: str) -> None:
+        self.blocks.append((title, []))
+
+    def info(self, text: str) -> None:
+        self.blocks[-1][1].append(("info", text))
+
+    def table(self, headers, rows) -> None:
+        self.blocks[-1][1].append(("table", (headers, rows)))
+
+    def check(self, item: str, doc: str, value, kind: str, *, required: bool = True,
+              note: str = "", alt: tuple | None = None) -> bool:
+        ok = within(kind, doc, value)
+        if ok:
+            status = "OK" if required else "ok"
+        elif alt is not None and within(kind, doc, alt[0]):
+            status = "ALT" if required else "alt"
+            note = (note + "; " if note else "") + f"doc reproduced with {alt[1]}: {show(kind, doc, alt[0])}"
+        else:
+            status = "MISMATCH" if required else "DIFFERS"
+        row = dict(section=self.blocks[-1][0], item=item, doc=doc, computed=show(kind, doc, value),
+                   kind=kind, required=required, status=status, note=note,
+                   value=bool(value) if kind == "bool" else value)
+        self.checks.append(row)
+        self.blocks[-1][1].append(("check", row))
+        return ok
+
+    def render(self, out=None) -> None:
+        out = out or sys.stdout
+        for title, entries in self.blocks:
+            print(f"\n== {title} ==", file=out)
+            buf: list[dict] = []
+            for kind, payload in entries + [("end", None)]:
+                if kind == "check":
+                    buf.append(payload)
+                    continue
+                if buf:
+                    print_table(["item", "doc", "computed", "match", "note"],
+                                [[c["item"], c["doc"], c["computed"], c["status"], c["note"]] for c in buf], out)
+                    buf = []
+                if kind == "info":
+                    print(payload, file=out)
+                elif kind == "table":
+                    print_table(*payload, out=out)
+
+    def finish(self, strict: bool = False, as_json: bool = False) -> int:
+        req = [c for c in self.checks if c["required"]]
+        rem = [c for c in self.checks if not c["required"]]
+        cnt = {s: sum(c["status"] == s for c in req) for s in ("OK", "ALT", "MISMATCH")}
+        rcnt = {s: sum(c["status"] == s for c in rem) for s in ("ok", "alt", "DIFFERS")}
+        failed = cnt["MISMATCH"] + (cnt["ALT"] if strict else 0)
+        code = 0 if failed == 0 else 1
+        if as_json:
+            json.dump(dict(checks=self.checks, required=cnt, remarks=rcnt, strict=strict, exit_code=code),
+                      sys.stdout, indent=1, ensure_ascii=False)
+            print()
+            return code
+        self.render()
+        print("\n== Summary ==")
+        print(f"required checks: {len(req)}  OK {cnt['OK']}  ALT {cnt['ALT']}  MISMATCH {cnt['MISMATCH']}")
+        print(f"remarks        : {len(rem)}  consistent {rcnt['ok']}  alt {rcnt['alt']}  differ {rcnt['DIFFERS']}")
+        for label, rows in (("ALT (doc value reproduced only under another assumption)",
+                             [c for c in self.checks if c["status"] in ("ALT", "alt")]),
+                            ("MISMATCH", [c for c in req if c["status"] == "MISMATCH"]),
+                            ("DIFFERS (remarks)", [c for c in rem if c["status"] == "DIFFERS"])):
+            if rows:
+                print(f"{label}:")
+                for c in rows:
+                    print(f"  - [{c['section'].split(' ')[0]}] {c['item']}: doc {c['doc']}, computed {c['computed']}"
+                          + (f" ({c['note']})" if c["note"] else ""))
+        print(f"exit code {code}" + ("  (--strict: ALT counts as failure)" if strict else
+                                     "  (ALT counts as reproduced; use --strict to fail on ALT)"))
+        return code
+
+
+# ---------------------------------------------------------------------------
+# Helpers for the tables
+# ---------------------------------------------------------------------------
+
+def explain_by_base_gadget(pairs, model: str, bases=KS_BASES, **kw) -> list[tuple]:
+    """External-KS gadgets (B_q, drop) under which every (params, doc log2 p_fail) pair of
+    `pairs` is reproduced.  Returns [(B_q, drop, l_q, [log2 p_fail...]), ...]."""
+    p0 = pairs[0][0]
+    hits = []
+    for B in bases:
+        for drop in range((p0.q - 1).bit_length()):
+            vals = [noise(replace(p, Bq=B, drop_q=drop), model, **kw).log2_pfail for p, _ in pairs]
+            if all(within("log2p", d, v) for (_, d), v in zip(pairs, vals)):
+                hits.append((B, drop, gadget_len(p0.q, B, drop), vals))
+    return hits
+
+
+def pfail_checks(rep: Report, entries, model: str, **kw) -> None:
+    """entries: [(item, params, doc)], all with the same base ring.  If a doc value is not
+    reproduced, search for one external-KS gadget that reproduces all of them (-> ALT)."""
+    vals = [noise(p, model, **kw).log2_pfail for _, p, _ in entries]
+    alt_vals, alt_desc = None, None
+    if not all(within("log2p", d, v) for (_, _, d), v in zip(entries, vals)):
+        hits = explain_by_base_gadget([(p, d) for _, p, d in entries], model, **kw)
+        if hits:
+            p0 = entries[0][1]
+            alt_vals = hits[0][3]
+            alt_desc = ("external KS gadget (B_q,l_q,drop)=" + " or ".join(f"({B},{l},{dr})" for B, dr, l, _ in hits)
+                        + f" instead of ({p0.Bq},{p0.l_q},{p0.drop_q})")
+    for i, ((item, p, d), v) in enumerate(zip(entries, vals)):
+        rep.check(item, d, v, "log2p", alt=(alt_vals[i], alt_desc) if alt_vals else None)
+
+
+def min_digits(n: int, s2: float, model: str, target: float, Ls=range(2, 11), **kw):
+    """Smallest number of balanced accumulator digits meeting log2 p_fail <= target."""
+    for L in Ls:
+        p = p1_params(n, s2, L=L)
+        v = noise(p, model, **kw).log2_pfail
+        if v <= target:
+            return L, p, v
+    return None
+
+
+def min_lq(p: Params, model: str, target: float, bases=KS_BASES, **kw):
+    """Smallest external-KS gadget length l_q (over B_q and drop) meeting the target.
+    Returns (l_q, B_q, drop, log2 p_fail) of the best option at that l_q, or None."""
+    best = None
+    for B in bases:
+        for drop in range((p.q - 1).bit_length()):
+            pp = replace(p, Bq=B, drop_q=drop)
+            v = noise(pp, model, **kw).log2_pfail
+            if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
+                best = (pp.l_q, B, drop, v)
+    return best
+
+
+# ---------------------------------------------------------------------------
+# tables
+# ---------------------------------------------------------------------------
+
+def _tables_baseline(rep: Report) -> None:
+    rep.section("現況基準 baseline (paper sets, current code)")
+    doc = {2048: ("7", "7", "368", "2,208", "9.3", "1.35", "2^-64.2"),
+           4096: ("8", "5", "320", "1,920", "9.4", "1.28", "2^-64.4"),
+           8192: ("4", "5", "286", "1,716", "9.4", "1.17", "2^-64.5")}
+    for n in NS_DOC:
+        p, m = paper_params(n), PAPER_DATA[n]
+        lq, laut, ep, tr, us, slow, pf = doc[n]
+        rep.check(f"n={n} l_q of base gadget (B_q={p.Bq}, drop={p.drop_q})", lq, p.l_q, "exact")
+        rep.check(f"n={n} l_aut of automorphism gadget (B_aut={2 ** p.aut_widths[0]})", laut, p.L_aut, "exact")
+        rep.check(f"n={n} external products/msg h(l_pos+1)", ep, ext_products_per_msg(p), "exact")
+        rep.check(f"n={n} transforms/msg legacy h(l_pos+1)(L_Q+1)", tr, transforms_per_msg(p, "legacy"), "exact")
+        rep.check(f"n={n} us per external product ({m['ms']} ms / EPs)", us,
+                  1000 * m["ms"] / ext_products_per_msg(p), "round")
+        rep.check(f"n={n} slowdown vs GP25 ({m['ms']} / {m['gp25_ms']} ms)", slow, m["ms"] / m["gp25_ms"], "round")
+        rep.check(f"n={n} predicted p_fail, paper model", pf, noise(p, "paper").log2_pfail, "log2p")
+    rep.info("Key sizes (raw = 8-byte words, no container overhead; the paper's MB are MiB measured with "
+             "sizeof(Poly) and vector headers, ~1% more):")
+    rows = []
+    for n in NS_DOC:
+        p, m = paper_params(n), PAPER_DATA[n]
+        b, k = bsk_bytes(p, "legacy") / MIB, ksk_bytes(p) / MIB
+        rows.append([n, f"{b:.2f}", f"{m['bsk_mb']:.2f}", f"{m['bsk_mb'] / b:.4f}", f"{k:.2f}", f"{m['ksk_mb']:.2f}",
+                     f"{m['ksk_mb'] / k:.4f}", f"{ksk_aut_bytes(p) / 1024:.0f} KiB"])
+    rep.table(["n", "BSK raw MiB", "BSK paper", "ratio", "KSK raw MiB", "KSK paper", "ratio", "ksk_aut raw"], rows)
+
+
+def _tables_p0c(rep: Report) -> None:
+    rep.section("P0-C noise model: paper upper bound vs corrected (paper sets)")
+    doc = {1024: ("5,437", "5,187", "0.954", "0.956", "2^-70.1"),
+           2048: ("6,450", "5,916", "0.917", "0.911", "2^-75.7"),
+           4096: ("12,874", "9,986", "0.776", "0.756", "2^-105.1"),
+           8192: ("39,223", "31,386", "0.800", "0.781", "2^-99.0")}
+    rows = []
+    for n in NS_ALL:
+        p = paper_params(n)
+        a, c = noise(p, "paper"), noise(p, "corrected")
+        sp, sc, r, rm, pf = doc[n]
+        meas = PAPER_DATA[n]["pfail_meas"]
+        rep.check(f"n={n} sigma, paper model", sp, a.sigma, "sigma")
+        rep.check(f"n={n} sigma, corrected model", sc, c.sigma, "sigma")
+        rep.check(f"n={n} corrected / paper", r, c.sigma / a.sigma, "round")
+        rep.check(f"n={n} measured / paper (sigma from measured p_fail 2^{meas})", rm,
+                  sigma_from_log2_pfail(p.q, meas) / a.sigma, "round")
+        rep.check(f"n={n} p_fail, corrected model", pf, c.log2_pfail, "log2p")
+        rows.append([n, f"{a.scale:.4f}", f"{a.n_ep}x{a.dE_ep:,.0f}", f"{a.n_aut}x{a.E_ksaut:,.0f}",
+                     f"{a.E_br:,.0f}", f"{c.E_br:,.0f}", f"{c.E_ks:,.0f}", f"{c.E_ms:,.0f}"])
+    rep.info("Noise terms (paper set): bracket = E_ACC0 + #ep*dE_ep + #aut*E_ksaut; corrected: #aut = 1")
+    rep.table(["n", "(q/Q)^2", "#ep x dE_ep", "paper #aut x E_ksaut", "paper (q/Q)^2 br", "corr. (q/Q)^2 br",
+               "E_ks", "E_ms"], rows)
+
+
+def p1_table_params(n: int, s2: float) -> Params:
+    """Params of a P1 table row: aut widths = acc widths, except for the current setup (s2 = 0.5,
+    Q = 925,697), which keeps the paper's automorphism gadget (n = 2048: B_aut = 8, [3]x7;
+    n = 4096 / 8192: [4]x5), i.e. the actual current parameters."""
+    return p1_params(n, s2, aut_widths=paper_params(n).aut_widths if s2 == 0.5 else None)
+
+
+def _tables_p1(rep: Report) -> None:
+    rep.section("P1 accumulator candidates (corrected model, base gadget unchanged, aut widths = acc widths; "
+                "s2=0.5 = current set with the paper aut gadget)")
+    doc_log2Q = {0.5: "19.82", 2.0: "22.34", 4.0: "23.49", 8.0: "24.60"}
+    doc_pf = {0.5: ("2^-76", "2^-105", "2^-99"), 2.0: ("2^-66", "2^-89", "2^-86"),
+              4.0: ("2^-97", "2^-144", "2^-128"), 8.0: ("2^-110", "2^-170", "2^-146")}
+    for c in P1_CANDIDATES:
+        rep.check(f"s2={c.s2:g} log2 Q (Q={c.Q:,})", doc_log2Q[c.s2], math.log2(c.Q), "round")
+        rep.check(f"s2={c.s2:g} Q prime and Q = 1 mod 2048", "yes", ntt_friendly(c.Q, N_ACC), "bool")
+        rep.check(f"s2={c.s2:g} widths {fmt_widths(c.widths)} = balanced split of Q", "yes",
+                  c.widths == balanced_widths(c.Q, len(c.widths)), "bool")
+    for i, n in enumerate(NS_DOC):
+        entries = []
+        for c in P1_CANDIDATES:
+            p = p1_table_params(n, c.s2)
+            aut = f" (paper aut {fmt_widths(p.aut_widths)})" if c.s2 == 0.5 else ""
+            entries.append((f"n={n} p_fail s2={c.s2:g} Q={c.Q:,}{aut}", p, doc_pf[c.s2][i]))
+        pfail_checks(rep, entries, "corrected")
+    for n, d5, d4 in ((2048, "1,840", "1,472"), (4096, "1,600", "1,280"), (8192, "1,430", "1,144")):
+        rep.check(f"n={n} transforms/msg after P0-A, 5 digits", d5, transforms_per_msg(paper_params(n), "p0a"), "exact")
+        rep.check(f"n={n} transforms/msg after P0-A + P1, 4 digits", d4,
+                  transforms_per_msg(p1_params(n, 8.0), "p0a"), "exact")
+
+    rep.section("P1 short KS (s2=8: l_q 7->5, 8->5, 4->3)")
+    doc_sk = {2048: ("5", "2^-67", "80"), 4096: ("5", "2^-110", "160"), 8192: ("3", "2^-70", "192")}
+    for n in NS_DOC:
+        p = p1_params(n, 8.0, short_ks=True)
+        lq, pf, ksk = doc_sk[n]
+        rep.check(f"n={n} l_q of short-KS gadget (B_q,drop)=({p.Bq},{p.drop_q})", lq, p.l_q, "exact")
+        rep.check(f"n={n} short-KS p_fail", pf, noise(p).log2_pfail, "log2p")
+        rep.check(f"n={n} short-KS KSK MiB (N l_q n words)", "~" + ksk, ksk_bytes(p) / MIB, "round")
+    rep.info("All external-KS gadgets with the short-KS l_q (s2=8, corrected); * = closest to the doc:")
+    rows = []
+    for n in NS_DOC:
+        p = p1_params(n, 8.0, short_ks=True)
+        d = parse_doc(doc_sk[n][1])[0]
+        opts = []
+        for B in KS_BASES:
+            for drop in range((p.q - 1).bit_length()):
+                if gadget_len(p.q, B, drop) == p.l_q:
+                    v = noise(replace(p, Bq=B, drop_q=drop)).log2_pfail
+                    opts.append((abs(v - d), B, drop, v))
+        opts.sort()
+        rows.append([n, doc_sk[n][1], " ".join(f"{'*' if k == 0 else ''}({B},{dr}):{v:.2f}"
+                                              for k, (_, B, dr, v) in enumerate(opts))])
+    rep.table(["n", "doc", "(B_q,drop):log2 p_fail for every gadget with that l_q"], rows)
+
+    rep.section("P1 remarks")
+    for c in P1_CANDIDATES:
+        best = min(noise(p1_params(n, c.s2, L=3)).log2_pfail for n in NS_DOC)
+        rep.check(f"s2={c.s2:g}: 3 digits {fmt_widths(balanced_widths(c.Q, 3))} never reach 2^-64", "yes",
+                  best > -64, "bool", required=False, note=f"best of n=2048/4096/8192: 2^{best:.1f}")
+    v8 = [noise(p1_params(n, 8.0)).log2_pfail for n in NS_DOC]
+    rep.check("s2=8 meets 2^-100 for all three n", "yes", max(v8) <= -100, "bool", required=False,
+              note="/".join(f"{v:.1f}" for v in v8))
+    rep.check("BSK with 4 digits / BSK with 5 digits (doc: about 80%)", "0.8",
+              bsk_bytes(p1_params(2048, 8.0), "p0a") / bsk_bytes(paper_params(2048), "p0a"), "round", required=False)
+
+
+def _tables_p2(rep: Report) -> None:
+    rep.section("P2 2-bit selection (on P0-A + P0-B + P1, 4 digits, base gadget unchanged)")
+    doc = {2048: dict(bits="8", layers="4", tr="736", pf4="2^-66", pf8="2^-78", encv="27", encv0="8", bsk="~39",
+                      mac="2,944", mac0="1,840"),
+           4096: dict(bits="10", layers="5", tr="640", pf4="2^-70", pf8="2^-81", encv="34", encv0="10", bsk="~34",
+                      mac="2,560", mac0="1,600"),
+           8192: dict(bits="11", layers="6", tr="624", pf4="2^-89", pf8="2^-106", encv="35", encv0="11", bsk="~29",
+                      mac="2,184", mac0="1,430")}
+    for n in NS_DOC:
+        d, p = doc[n], p1_params(n, 8.0)
+        a, b = p.layers
+        rep.check(f"n={n} bits l_pos+1", d["bits"], p.bits, "exact")
+        rep.check(f"n={n} layers a+b (a={a}, b={b})", d["layers"], a + b, "exact")
+        rep.check(f"n={n} transforms/msg h(a+b)L_Q", d["tr"], transforms_per_msg(p, "p2"), "exact")
+        pfail_checks(rep, [(f"n={n} P2 p_fail s2=4 Q=11,778,049", p1_params(n, 4.0), d["pf4"]),
+                           (f"n={n} P2 p_fail s2=8 Q=25,417,729", p1_params(n, 8.0), d["pf8"])], "p2")
+        rep.check(f"n={n} EncV per nonzero coefficient, P2", d["encv"], encv_per_coeff(p, "p2"), "exact")
+        rep.check(f"n={n} EncV per nonzero coefficient, current", d["encv0"], encv_per_coeff(p, "legacy"), "exact")
+        raw = bsk_bytes(p, "p2") / MIB
+        scaled = PAPER_DATA[n]["bsk_mb"] * encv_per_coeff(p, "p2") / encv_per_coeff(p, "legacy") * p.L_Q / 5
+        rep.check(f"n={n} BSK MB, P2 (paper BSK x EncV ratio x 4/5)", d["bsk"], scaled, "round",
+                  note=f"raw h*EncV*L_Q*N*8 B = {raw:.2f} MiB")
+        rep.check(f"n={n} pointwise MACs/msg, P2 h(16a+L_Q b)", d["mac"], macs_per_msg(p, "p2"), "exact")
+        rep.check(f"n={n} pointwise MACs/msg, P0-A h(l_pos+1)L_Q", d["mac0"], macs_per_msg(paper_params(n), "p0a"), "exact")
+    pl = Params("p2-layer", 2048, 946_177, 1, 1, 5_308_417, 0.5, (6, 6, 6, 5), (6, 6, 6, 5), 4, 6)
+    per_layer = math.sqrt(4 * noise(pl).dE_ep)
+    rep.check("one 2-bit layer: model noise std sqrt(4 N s2 sum gamma2), s2=0.5, widths 6,6,6,5", "1,508",
+              per_layer, "round", note=f"doc measurement 1,466 = {1466 / per_layer:.3f} x model")
+
+    rep.section("P2 remarks")
+    for n in NS_DOC:
+        p, p0 = p1_params(n, 8.0), paper_params(n)
+        ratio = macs_per_msg(p, "p2") / macs_per_msg(p0, "p0a")
+        rep.check(f"n={n} P2 MACs / current MACs within 1.5..1.6", "yes", 1.5 <= round(ratio, 2) <= 1.6, "bool",
+                  required=False, note=f"{ratio:.3f}")
+        var_ratio = ep_terms("p2", p.h, p.l_pos)[0] / ep_terms("corrected", p.h, p.l_pos)[0]
+        rep.check(f"n={n} blind-rotation variance P2 / 1-bit (doc: about 2x)", "2", var_ratio, "round",
+                  required=False, note=f"{var_ratio:.3f}")
+        bsk_ratio = bsk_bytes(p, "p2") / bsk_bytes(p0, "legacy")
+        rep.check(f"n={n} BSK P2 / current (overview table: about 2.7x)", "2.7", bsk_ratio, "round",
+                  required=False, note=f"{bsk_ratio:.3f}")
+
+
+def _tables_remarks(rep: Report) -> None:
+    rep.section("Doc remarks (P2 成本 paragraph): reported, not forced")
+    doc100 = {2048: ("5", "920"), 4096: ("4", "640"), 8192: ("4", "624")}
+    for n in NS_DOC:
+        L, p, v = min_digits(n, 8.0, "p2", -100)
+        v4 = noise(p1_params(n, 8.0), "p2").log2_pfail
+        rep.check(f"n={n} P2 s2=8: digits needed for 2^-100", doc100[n][0], L, "exact", required=False,
+                  note=f"{fmt_widths(p.acc_widths)} -> 2^{v:.1f}; 4 digits -> 2^{v4:.1f}")
+        rep.check(f"n={n} P2 s2=8: transforms/msg at that digit count", doc100[n][1],
+                  transforms_per_msg(p, "p2"), "exact", required=False)
+    p = p1_params(8192, 0.5)
+    v_odd = noise(p, "p2", odd_ksaut=True).log2_pfail
+    rep.check("n=8192 P2 without P1 (Q=925,697, existing 5 digits): transforms/msg", "780",
+              transforms_per_msg(p, "p2"), "exact", required=False)
+    rep.check("n=8192 P2 without P1: p_fail (doc: exactly about 2^-64)", "2^-64", noise(p, "p2").log2_pfail,
+              "log2p", required=False, note=f"with E_ksaut for the odd 1-bit layer: 2^{v_odd:.2f}")
+    L, pL, vL = min_digits(2048, 0.5, "p2", -64)
+    v5 = noise(p1_params(2048, 0.5, L=5), "p2").log2_pfail
+    rep.check("n=2048 P2 without P1: digits needed for 2^-64", "6", L, "exact", required=False,
+              note=f"{fmt_widths(pL.acc_widths)} -> 2^{vL:.2f}; 5 digits -> 2^{v5:.2f}")
+    rep.check("n=2048 P2 without P1: transforms/msg", "1,104", transforms_per_msg(pL, "p2"), "exact", required=False)
+    p4 = p1_params(4096, 0.5)
+    lq, B, drop, v = min_lq(p4, "p2", -64)
+    rep.check("n=4096 P2 without P1 (5 digits): l_q needed for 2^-64", "15", lq, "exact", required=False,
+              note=f"(B_q,drop)=({B},{drop}) -> 2^{v:.2f}; current (4,8,5) -> 2^{noise(p4, 'p2').log2_pfail:.2f}")
+    v_sk = noise(p1_params(4096, 8.0, short_ks=True), "p2").log2_pfail
+    v_uc = noise(p1_params(4096, 8.0), "p2").log2_pfail
+    rep.info(f"Consistency: 'n=4096 keeps 4 digits for 2^-100' holds with the unchanged base gadget "
+             f"(P2 s2=8: 2^{v_uc:.1f}) but not with the doc's P2-table value 2^-81, which is what the short-KS "
+             f"gadget (8,5,6) gives (2^{v_sk:.1f}).")
+
+
+def _tables_cost(rep: Report) -> None:
+    rep.section("Cost model: converted time = measured ms x transform ratio (方向總覽, P1, P2)")
+    doc = {"P0-A": ("2.84", "2.51", "2.23"), "P1": ("2.27", "2.01", "1.79"), "P2": ("1.14", "1.00", "0.97")}
+    for i, n in enumerate(NS_DOC):
+        p0, p8 = paper_params(n), p1_params(n, 8.0)
+        base, ms = transforms_per_msg(p0, "legacy"), PAPER_DATA[n]["ms"]
+        for label, tr in (("P0-A", transforms_per_msg(p0, "p0a")), ("P1", transforms_per_msg(p8, "p0a")),
+                          ("P2", transforms_per_msg(p8, "p2"))):
+            rep.check(f"n={n} {label}: {ms} ms x {tr:,}/{base:,}", doc[label][i], ms * tr / base, "round")
+    rep.check("stretch goal: GP25 n=2048 2.53 ms / 2.2 (BatchBoot speed-up)", "1.15", 2.53 / 2.2, "round")
+    rep.info("Full post-P0-A cost model per message, in units of one N-point transform C_N "
+             "(main loop / final INTT / automorphism KS / external KS):")
+    rows = []
+    for n in NS_DOC:
+        for label, p, scheme in (("P0-A", paper_params(n), "p0a"), ("P1 s2=8", p1_params(n, 8.0), "p0a"),
+                                 ("P2 s2=8", p1_params(n, 8.0), "p2")):
+            t = {k: v / p.n / ntt_cost(p.N) for k, v in cost_terms(p, scheme).items()}
+            tot = sum(t.values())
+            rows.append([n, label] + [f"{x:,.1f}" for x in t.values()] +
+                        [f"{tot:,.1f}", f"{100 * t['main loop'] / tot:.1f}%"])
+    rep.table(["n", "scheme", "main", "INTT", "aut KS", "ext KS", "total", "main share"], rows)
+
+
+def _tables_misc(rep: Report) -> None:
+    rep.section("Other doc numbers")
+    for n, d in ((2048, "52"), (4096, "35"), (8192, "28")):
+        p = paper_params(n)
+        hb = -(-p.h * p.bits // p.l_pos) - 1    # largest h_b with h_b l_pos < h (l_pos + 1)
+        rep.check(f"n={n} binary key pays off iff h_binary < h(1+1/l_pos): max h_binary", d, hb, "exact")
+    for n, h3, ep, red in ((2048, 35, "280", "24"), (4096, 26, "260", "19"), (8192, 23, "253", "12")):
+        p = paper_params(n)
+        rep.check(f"n={n} P3-A: external products/msg with h={h3}", ep, h3 * p.bits, "exact")
+        rep.check(f"n={n} P3-A: reduction vs h={p.h} (%)", red, 100 * (1 - h3 / p.h), "round")
+    rep.check("n=1024 base key coefficient variance h/n = 78/1024", "0.076", 78 / 1024, "round")
+
+
+def _tables_info(rep: Report) -> None:
+    rep.section("Rejection sampling (exact p_acc of the C++ keygen rule) and Param.h cross-check")
+    rows = []
+    for n in NS_ALL:
+        p = paper_params(n)
+        acc, acc_nolast, tot = pacc(n, p.h, p.R)
+        rows.append([n, p.h, f"2^{p.l_pos}", f"{acc / tot:.6f}", f"{delta_bits(acc, tot):.4f}",
+                     f"{delta_bits(acc_nolast, tot):.4f}", f"{tot / acc:.2f}"])
+    rep.table(["n", "h", "R_pos", "p_acc", "delta", "delta w/o last-term rule", "keygen trials"], rows)
+    param_h_crosscheck(rep, DEFAULT_PARAM_H)
+
+
+def param_h_crosscheck(rep: Report, path: Path) -> None:
+    """Informational: compare the C++ parameter sets (Param.h, read with the given -D flags)
+    with the sets embedded here.  Never part of the exit code."""
+    if not path.exists():
+        rep.info(f"{path} not found: Param.h cross-check skipped")
+        return
+    combos = [(f"CONFIG_AMORTIZED_{n}", (), paper_params(n)) for n in NS_ALL]
+    combos += [("CONFIG_AMORTIZED_2048", (f"ACC_PARAM_VAR{s2:g}",), p1_params(2048, s2)) for s2 in (2.0, 4.0, 8.0)]
+    combos += [(f"CONFIG_AMORTIZED_{n}", ("KS_PARAM_SHORT",),
+                replace(paper_params(n), name=f"paper-{n} + short KS", Bq=SHORT_KS[n][0], drop_q=SHORT_KS[n][1]))
+               for n in NS_DOC]
+    fields = ("n", "q", "h", "l_pos", "Q", "s2", "acc_widths", "aut_widths", "Bq", "drop_q", "N")
+    for cfg, defs, ref in combos:
+        label = " ".join([cfg, *(f"-D{d}" for d in defs)])
+        try:
+            ph = params_from_param_h(path, cfg, defs)
+        except (ValueError, KeyError, IndexError) as e:
+            rep.info(f"Param.h {label}: not comparable ({e})")
+            continue
+        diffs = [f"{k}: Param.h {getattr(ph, k)} vs model {getattr(ref, k)}"
+                 for k in fields if getattr(ph, k) != getattr(ref, k)]
+        rep.info(f"Param.h {label}: " + ("matches " + ref.name if not diffs else "DIFFERS: " + "; ".join(diffs)))
+
+
+def cmd_tables(a) -> int:
+    rep = Report()
+    for part in (_tables_baseline, _tables_p0c, _tables_p1, _tables_p2, _tables_remarks, _tables_cost,
+                 _tables_misc, _tables_info):
+        part(rep)
+    return rep.finish(strict=a.strict, as_json=a.json)
+
+
+# ---------------------------------------------------------------------------
+# eval
+# ---------------------------------------------------------------------------
+
+def params_from_args(a) -> Params:
+    """Preset (paper-<n> or a Param.h config), then --acc, then explicit overrides.
+    When the accumulator changes and no automorphism gadget is given, aut widths = acc widths."""
+    if a.param_h:
+        try:
+            p = params_from_param_h(a.param_h, a.config or f"CONFIG_AMORTIZED_{a.n or 2048}", a.define or ())
+        except OSError as e:
+            raise InputError(f"cannot read {a.param_h}: {e.strerror or e}") from None
+        except (ValueError, KeyError, IndexError) as e:
+            raise InputError(f"cannot read {a.param_h}: {e}") from None
+    else:
+        name = a.preset or f"paper-{a.n or 2048}"
+        m = re.fullmatch(r"paper-(\d+)", name)
+        if not m or int(m.group(1)) not in PAPER_BASE:
+            raise InputError(f"unknown preset {name!r}; use paper-1024/2048/4096/8192")
+        p = paper_params(int(m.group(1)))
+    acc0 = (p.Q, p.acc_widths)
+    mods: list[str] = []
+    if a.acc is not None:
+        c = acc_candidate(a.acc)
+        p = replace(p, Q=c.Q, s2=c.s2, acc_widths=c.widths)
+        mods.append(f"acc s2={c.s2:g}")
+    for field, val in (("n", a.n), ("q", a.q), ("h", a.h), ("l_pos", a.lpos), ("N", a.N), ("v", a.v),
+                       ("sigma2", a.sigma2), ("s2", a.s2), ("Q", a.Q)):
+        if val is not None and val != getattr(p, field):
+            p = replace(p, **{field: val})
+            mods.append(f"{field}={val:g}" if isinstance(val, float) else f"{field}={val}")
+    if p.Q < 2:
+        raise InputError(f"need Q >= 2 (got {p.Q})")
+    if a.widths is not None:
+        p = replace(p, acc_widths=parse_widths(a.widths))
+    elif a.acc_base is not None:
+        p = replace(p, acc_widths=uniform_widths(p.Q, a.acc_base))
+    elif a.L is not None:
+        p = replace(p, acc_widths=balanced_widths(p.Q, a.L))
+    if a.widths is not None or a.acc_base is not None or a.L is not None:
+        mods.append(f"acc widths {fmt_widths(p.acc_widths)}")
+    acc_changed = (p.Q, p.acc_widths) != acc0
+    if a.aut_widths is not None:
+        p = replace(p, aut_widths=parse_widths(a.aut_widths))
+    elif a.aut_base is not None:
+        p = replace(p, aut_widths=uniform_widths(p.Q, a.aut_base))
+    elif acc_changed:
+        p = replace(p, aut_widths=p.acc_widths)
+    if a.aut_widths is not None or a.aut_base is not None:
+        mods.append(f"aut widths {fmt_widths(p.aut_widths)}")
+    if a.short_ks:
+        if p.n not in SHORT_KS:
+            raise InputError(f"--short-ks is defined for n in {sorted(SHORT_KS)}")
+        p = replace(p, Bq=SHORT_KS[p.n][0], drop_q=SHORT_KS[p.n][1])
+        mods.append("short KS")
+    if a.Bq is not None:
+        p = replace(p, Bq=a.Bq)
+    if a.drop is not None:
+        p = replace(p, drop_q=a.drop)
+    if a.Bq is not None or a.drop is not None:
+        mods.append(f"KS gadget ({p.Bq},{p.drop_q})")
+    p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
+    p.check()
+    return p
+
+
+def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
+    models = ["paper", "corrected"] + (["p2"] if show_p2 else [])
+    res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
+    acc, acc_nl, tot = pacc(p.n, p.h, p.R)
+    schemes = ["legacy", "p0a"] + (["p2"] if show_p2 else [])
+    return dict(
+        params=asdict(p) | {"l_q": p.l_q, "L_Q": p.L_Q, "L_aut": p.L_aut, "R_pos": p.R},
+        warnings=p.warnings(),
+        noise={m: asdict(r) | {"bracket": r.bracket, "E_br": r.E_br, "E_ks": r.E_ks, "E_out": r.E_out,
+                               "sigma": r.sigma, "log2_pfail": r.log2_pfail} for m, r in res.items()},
+        counts={"external_products": ext_products_per_msg(p),
+                "transforms": {s: transforms_per_msg(p, s) for s in schemes},
+                "macs": {s: macs_per_msg(p, s) for s in schemes},
+                "encv_per_coeff": {s: encv_per_coeff(p, s) for s in schemes}},
+        sizes_mib={"bsk": {s: bsk_bytes(p, s) / MIB for s in schemes}, "ksk_aut": ksk_aut_bytes(p) / MIB,
+                   "ksk": ksk_bytes(p) / MIB},
+        cost_per_msg_CN={s: cost_per_msg(p, s, **({"odd_ksaut": kw.get("odd_ksaut", False)} if s == "p2" else {}))
+                         for s in schemes if s != "legacy"},
+        rejection={"p_acc": acc / tot, "delta": delta_bits(acc, tot),
+                   "delta_without_last_term": delta_bits(acc_nl, tot)},
+    )
+
+
+def cmd_eval(a) -> int:
+    p = params_from_args(a)
+    kw = dict(odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived)
+    if a.json:
+        json.dump(eval_dict(p, a.p2, kw), sys.stdout, indent=1)
+        print()
+        return 0
+    print(f"== eval: {p.name} ==\n{p.describe()}")
+    for w in p.warnings():
+        print(f"WARNING: {w}")
+    models = ["paper", "corrected"] + (["p2"] if a.p2 else [])
+    res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
+    a2, b2 = p.layers
+
+    def row(label, formula, fn, fmt="{:,.1f}"):
+        return [label, formula] + [fmt.format(fn(res[m])) for m in models]
+
+    rows = [
+        row("(q/Q)^2", "", lambda r: r.scale, "{:.6g}"),
+        row("E_ACC0", "4 N v", lambda r: r.E_acc0),
+        row("dE_ep", "N s2 sum_j gamma2(w_j)", lambda r: r.dE_ep),
+        row("  # dE_ep terms", "h(l_pos+1) | h(l_pos+1) | h(4a+b)", lambda r: r.n_ep, "{:,}"),
+        row("E_ksaut", "N s2 sum_j gamma2(w_aut_j)", lambda r: r.E_ksaut),
+        row("  # E_ksaut terms", "h l_pos | 1 | 0 (1: odd layer + --p2-odd-ksaut)", lambda r: r.n_aut, "{:,}"),
+        row("bracket", "E_ACC0 + #ep dE_ep + #aut E_ksaut", lambda r: r.bracket),
+        row("(q/Q)^2 bracket", "blind rotation, scaled to q", lambda r: r.E_br),
+        row("E_ms", "1 + 16 N v", lambda r: r.E_ms),
+        row("E_ks gadget", "n N l_q gamma2(log2 B_q) sigma^2", lambda r: r.E_ks_gadget),
+        row("E_ks rounding", "N 4^drop/12 * 16 v", lambda r: r.E_ks_round),
+        row("E_out", "", lambda r: r.E_out),
+        row("sigma", "sqrt(E_out)", lambda r: r.sigma),
+        row("threshold", "q/16 - 5/4", lambda r: threshold(p.q)),
+        row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: r.log2_pfail, "{:.3f}"),
+    ]
+    print("\n-- noise budget --")
+    print_table(["term", "formula", *models], rows)
+
+    schemes = ["legacy", "p0a"] + (["p2"] if a.p2 else [])
+    print(f"\n-- counts per message (P2 layers: a={a2} two-bit, b={b2} one-bit) --")
+    print_table(["quantity", *schemes], [
+        ["external products h(l_pos+1)", *[f"{ext_products_per_msg(p):,}"] * len(schemes)],
+        ["main-loop N-point transforms", *[f"{transforms_per_msg(p, s):,}" for s in schemes]],
+        ["length-N pointwise MACs", *[f"{macs_per_msg(p, s):,}" for s in schemes]],
+        ["EncV per nonzero key coefficient", *[f"{encv_per_coeff(p, s)}" for s in schemes]],
+        ["BSK MiB (raw words)", *[f"{bsk_bytes(p, s) / MIB:.2f}" for s in schemes]],
+    ])
+    print(f"ksk_aut: {ksk_aut_bytes(p) / 1024:.1f} KiB (L_aut={p.L_aut})   "
+          f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n words, l_q={p.l_q})")
+
+    print("\n-- cost model per message, units of C_N = N log2 N --")
+    rows = []
+    for s in [x for x in schemes if x != "legacy"]:
+        t = {k: v / p.n / ntt_cost(p.N) for k, v in
+             cost_terms(p, s, **({"odd_ksaut": a.p2_odd_ksaut} if s == "p2" else {})).items()}
+        rows.append([s] + [f"{x:,.2f}" for x in t.values()] + [f"{sum(t.values()):,.2f}"])
+    print_table(["scheme", *cost_terms(p).keys(), "total"], rows)
+
+    acc, acc_nl, tot = pacc(p.n, p.h, p.R)
+    print(f"\n-- rejection sampling (exact) --\np_acc = {acc / tot:.6g}  delta = {delta_bits(acc, tot):.4f} bits  "
+          f"(without the last-term rule: delta = {delta_bits(acc_nl, tot):.4f})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# pacc
+# ---------------------------------------------------------------------------
+
+def cmd_pacc(a) -> int:
+    if not 0 < a.h <= a.n:
+        raise InputError(f"need 0 < h <= n (got h={a.h}, n={a.n})")
+    if min(a.lpos, a.kmin, a.mc) < 0:
+        raise InputError(f"--lpos, --kmin and --mc must be >= 0 (got {a.lpos}, {a.kmin}, {a.mc})")
+    n, h, R = a.n, a.h, 1 << a.lpos
+    acc, acc_nl, tot = pacc(n, h, R)
+    print(f"== p_acc (exact) n={n} h={h} R_pos=2^{a.lpos}={R} ==")
+    print("rule: nonzero positions sorted descending p_0 > ... > p_{h-1}; d_i = p_i - p_{i+1}, "
+          "d_{h-1} = p_{h-1};\n      accept iff every d_i < R_pos (C++ AmortizedScheme::gen_sk_key, "
+          "incl. the last term)")
+    print(f"C(n,h)        = {tot}\naccepted      = {acc}")
+    print(f"p_acc         = {acc / tot:.10g}\ndelta         = -log2 p_acc = {delta_bits(acc, tot):.6f} bits"
+          f"   (expected keygen trials {tot / acc:.3f})")
+    print(f"without the last-term rule: p_acc = {acc_nl / tot:.10g}, delta = {delta_bits(acc_nl, tot):.6f}")
+
+    print("\n-- delta for R = 2^k (same layout as the C++ REJECT_SAMPLING experiment, exact) --")
+    rows, mc = [], None
+    if a.mc:
+        rng = random.Random(a.seed)
+        mc = []
+        for _ in range(a.mc):
+            pos = sorted(rng.sample(range(n), h), reverse=True)
+            mc.append(max([pos[i] - pos[i + 1] for i in range(h - 1)] + [pos[-1]]))
+    def fmt_delta(d: float) -> str:
+        return f"{d:.3f}" if d >= 1e-3 else f"{d:.2e}"
+
+    for k in range(a.kmin, a.kmax + 1):
+        c = pacc_counts(n, 1 << k, h)[0][h]
+        r = [f"2^{k}", k, f"{c / tot:.6g}" if c < tot else "1 (all keys)",
+             "-" if c == 0 else fmt_delta(delta_bits(c, tot))]
+        if mc is not None:
+            ok = sum(m < (1 << k) for m in mc)
+            r += [ok, f"{ok / len(mc):.6g}", "-" if ok == 0 else fmt_delta(0.0 - math.log2(ok / len(mc)))]
+        rows.append(r)
+        if c == tot:
+            break
+    hdr = ["B", "log2(B)", "pass_rate (exact)", "delta"]
+    if mc is not None:
+        hdr += [f"MC pass ({a.mc})", "MC rate", "MC delta"]
+    print_table(hdr, rows)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# search
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AccOption:
+    label: str
+    s2: float
+    Q: int
+    widths: tuple[int, ...]
+    aut_widths: tuple[int, ...]
+
+
+def search_acc_options(a, N: int) -> tuple[list[AccOption], list[str]]:
+    """Candidate accumulators: the P1 list (optionally filtered by s2), optionally the
+    `acc_near` largest NTT-friendly primes below each Q, with the doc widths and balanced
+    widths for every digit count in --acc-L.  Skipped, with a note: a built-in Q that is not a
+    prime = 1 mod 2N (N != 1024), and every Q with bit_width(Q - 1) > sum(--aut-widths); widths
+    that do not cover bit_width(Q - 1) are dropped silently.  Returns (options, notes)."""
+    known = [c.s2 for c in P1_CANDIDATES]
+    bad = sorted(set(a.acc or ()) - set(known))
+    if bad:
+        raise InputError(f"no P1 candidate with s2 = {', '.join(f'{s:g}' for s in bad)} "
+                         f"(have {', '.join(f'{s:g}' for s in known)})")
+    sel = set(a.acc) if a.acc else set(known)
+    Ls = parse_int_list(a.acc_L)
+    aut = parse_widths(a.aut_widths) if a.aut_widths is not None else None
+    out, seen, notes, aut_short = [], set(), [], []
+    for c in P1_CANDIDATES:
+        if c.s2 not in sel:
+            continue
+        Qs = ntt_primes_below(2 * N, c.Q, a.acc_near)
+        if ntt_friendly(c.Q, N):
+            Qs.insert(0, c.Q)
+        else:
+            notes.append(f"P1 candidate Q={c.Q:,} (s2={c.s2:g}) is not a prime = 1 mod 2N = {2 * N}: skipped"
+                         + ("" if a.acc_near else " (--acc-near K adds the K largest such primes below it)"))
+        for Q in Qs:
+            bits = (Q - 1).bit_length()
+            if aut and sum(aut) < bits:
+                aut_short.append(Q)
+                continue
+            for w in [c.widths] + [balanced_widths(Q, L) for L in Ls]:
+                if sum(w) < bits or (c.s2, Q, w) in seen:
+                    continue
+                seen.add((c.s2, Q, w))
+                out.append(AccOption(f"s2={c.s2:g}", c.s2, Q, w, aut or w))
+    if aut_short:
+        qs = list(dict.fromkeys(aut_short))
+        shown = ", ".join(f"{Q:,} ({(Q - 1).bit_length()} bits)" for Q in qs[:4])
+        notes.append(f"--aut-widths {fmt_widths(aut)} covers {sum(aut)} bits < bit_width(Q-1) of Q = {shown}"
+                     + (f" and {len(qs) - 4} more" if len(qs) > 4 else "") + ": these accumulator options are skipped")
+    if not out:
+        raise InputError("no accumulator option left" + (": " + "; ".join(notes) if notes else ""))
+    return out, notes
+
+
+def ks_front(n: int, N: int, bits: int, bases, sigma2: float, v: float) -> tuple:
+    """Pareto front of external-KS gadgets for a q of `bits` bits: per l_q the (B_q, drop) with
+    the least E_ks, keeping only entries whose E_ks decreases as l_q grows.
+    Entries: (l_q, B_q, drop, E_ks), ascending l_q."""
+    best: dict[int, tuple] = {}
+    for B in bases:
+        for drop in range(bits):
+            l = -(-(bits - drop) // log2_pow2(B))
+            e = sum(E_ks_terms(n, N, l, B, drop, sigma2, v))
+            if l not in best or e < best[l][3]:
+                best[l] = (l, B, drop, e)
+    front, emin = [], math.inf
+    for l in sorted(best):
+        if best[l][3] < emin:
+            front.append(best[l])
+            emin = best[l][3]
+    return tuple(front)
+
+
+def first_true(n: int, pred) -> int | None:
+    """Smallest i in [0, n) with pred(i), for a monotone predicate (False...False True...True)."""
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if pred(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo if lo < n else None
+
+
+def read_security_csv(path: str, n: int) -> list[tuple[int, int, float]]:
+    """Rows (q, h, lambda0) for this n from a CSV with header n,q,h,lambda0."""
+    with open(path, newline="") as fh:
+        reader = csv.DictReader(fh)
+        missing = sorted({"n", "q", "h", "lambda0"} - set(reader.fieldnames or ()))
+        if missing:
+            raise InputError(f"{path}: missing column(s) {', '.join(missing)} (header must contain n,q,h,lambda0)")
+        rows = []
+        for r in reader:
+            try:
+                if int(r["n"]) != n:
+                    continue
+                q, h, lam = int(r["q"]), int(r["h"]), float(r["lambda0"])
+            except (TypeError, ValueError):
+                raise InputError(f"{path}, line {reader.line_num}: cannot parse n,q,h,lambda0 of {r}") from None
+            if not 0 < h <= n:
+                raise InputError(f"{path}, line {reader.line_num}: need 0 < h <= n (got h={h}, n={n})")
+            rows.append((q, h, lam))
+    return rows
+
+
+@dataclass(frozen=True)
+class SearchSpace:
+    """(q, h) points of a search: a q range (primes grouped by bit length) or CSV rows."""
+
+    desc: str
+    hs: tuple[int, ...]
+    q_classes: tuple[tuple[int, tuple[int, ...]], ...] = ()   # range mode: (bits, primes ascending)
+    rows: tuple[tuple[int, int, float], ...] = ()              # CSV mode: (q, h, lambda0)
+
+
+def search_space(a, n: int) -> SearchSpace:
+    """Search points from --security-csv, or from the q / h ranges (defaults around the paper set)."""
+    if a.security_csv:
+        rows = read_security_csv(a.security_csv, n)
+        good = tuple(r for r in rows if ntt_friendly(r[0], n))
+        skipped = len(rows) - len(good)
+        return SearchSpace(f"{len(good)} (q,h) rows from {a.security_csv}"
+                           + (f" ({skipped} non NTT-friendly rows skipped)" if skipped else ""),
+                           tuple(sorted({h for _, h, _ in good})), rows=good)
+    ref = PAPER_BASE.get(n)
+    h_lo = a.h_min if a.h_min is not None else (max(2, ref["h"] - 16) if ref else 16)
+    h_hi = a.h_max if a.h_max is not None else min(n, ref["h"] + 16 if ref else 96)
+    if h_lo < 1 or h_hi > n:
+        raise InputError(f"the h range {h_lo}..{h_hi} must lie in [1, n = {n}] (--h-min / --h-max)")
+    primes = ntt_primes(2 * n, a.q_min, a.q_max)
+    classes = tuple((b, tuple(q for q in primes if q.bit_length() == b))
+                    for b in sorted({q.bit_length() for q in primes}))
+    return SearchSpace(f"h {h_lo}..{h_hi}, q in [{a.q_min:,}, {a.q_max:,}] ({len(primes)} primes = 1 mod {2 * n})",
+                       tuple(range(h_lo, h_hi + 1)), q_classes=classes)
+
+
+def exact_deltas(n: int, hs, lposes) -> dict[tuple[int, int], float]:
+    """delta = -log2 p_acc for every (h, l_pos), one prefix-sum pass per l_pos."""
+    out = {}
+    for l_pos in lposes:
+        w, _ = pacc_counts(n, 1 << l_pos, max(hs))
+        for h in hs:
+            out[h, l_pos] = delta_bits(w[h], math.comb(n, h))
+    return out
+
+
+def meets_target(x_t: float, q: int, Q: int, bracket: float, E_ms: float, E_ks: float) -> bool:
+    """log2 p_fail <= target  <=>  erfc argument >= x_t = erfc^-1(2^target) (erfc decreases)."""
+    return threshold(q) >= x_t * math.sqrt(2 * ((q / Q) ** 2 * bracket + E_ms + E_ks))
+
+
+def smallest_feasible_q(q_classes, front, feasible):
+    """Smallest q of the range meeting the target with some external-KS gadget, and the
+    shortest gadget feasible at that q.  Within a bit-length class the gadget lengths are
+    fixed and p_fail falls as q grows, so each gadget needs only a binary search."""
+    for bits, qs in q_classes:
+        gadgets = front(bits)
+        cand = [qs[i] for g in gadgets
+                if (i := first_true(len(qs), lambda j, g=g: feasible(qs[j], g))) is not None]
+        if cand:
+            q = min(cand)
+            return q, next(g for g in gadgets if feasible(q, g))
+    return None
+
+
+def search_feasible(a, n: int, N: int, model: str, space: SearchSpace, lposes, deltas, accs, front) -> list[tuple]:
+    """Feasible (q, h, l_pos, delta, accumulator option, gadget, lambda0) tuples.
+    Range mode keeps, per (h, l_pos, accumulator), the smallest q meeting the target;
+    CSV mode keeps every row with lambda0 - delta >= --min-security and the shortest gadget."""
+    x_t = erfc_arg_for_log2(a.target)
+    E_acc0, E_ms = 4 * N * V_FPRIME, 1 + 16 * N * V_FPRIME
+    found = []
+    for h in space.hs:
+        for l_pos in lposes:
+            dl = deltas[h, l_pos]
+            if dl > a.max_delta:
+                continue
+            n_ep, n_aut = ep_terms(model, h, l_pos, odd_ksaut=a.p2_odd_ksaut)
+            for acc in accs:
+                br = (E_acc0 + n_ep * N * acc.s2 * sum(map(gamma2, acc.widths))
+                      + n_aut * N * acc.s2 * sum(map(gamma2, acc.aut_widths)))
+
+                def feasible(q, g, acc=acc, br=br):
+                    return meets_target(x_t, q, acc.Q, br, E_ms, g[3])
+
+                if space.rows:
+                    for q, hh, lam in space.rows:
+                        if hh == h and lam - dl >= a.min_security:
+                            g = next((g for g in front(q.bit_length()) if feasible(q, g)), None)
+                            if g:
+                                found.append((q, h, l_pos, dl, acc, g, lam))
+                elif hit := smallest_feasible_q(space.q_classes, front, feasible):
+                    found.append((hit[0], h, l_pos, dl, acc, hit[1], None))
+    return found
+
+
+def cmd_search(a) -> int:
+    n, N = a.n, a.N
+    for opt, val in (("--n", n), ("--N", N)):
+        if val < 2 or val & (val - 1):
+            raise InputError(f"{opt} must be a power of two >= 2 (got {val})")
+    if a.lpos_min < 0:
+        raise InputError(f"--lpos-min must be >= 0 (got {a.lpos_min})")
+    model, scheme = ("p2", "p2") if a.p2 else (a.model, "p0a")
+    kw = {"odd_ksaut": a.p2_odd_ksaut} if a.p2 else {}
+    accs, acc_notes = search_acc_options(a, N)
+    bases = parse_int_list(a.bases)
+    for B in bases:
+        log2_pow2(B)                 # rejects bases that are not powers of two
+    space = search_space(a, n)
+    if not space.hs:
+        raise InputError(f"empty search space ({space.desc})")
+    lp_hi = a.lpos_max if a.lpos_max is not None else n.bit_length() - 3
+    lposes = range(a.lpos_min, lp_hi + 1)
+    deltas = exact_deltas(n, space.hs, lposes)
+    lq_cap = math.inf if a.max_ksk_mib is None else int(a.max_ksk_mib * MIB // (N * n * 8))
+
+    @lru_cache(maxsize=None)
+    def front(bits):     # external-KS gadgets, shortest first, KSK size capped by --max-ksk-mib
+        return tuple(g for g in ks_front(n, N, bits, bases, SIGMA2_BASE, V_FPRIME) if g[0] <= lq_cap)
+
+    results = []
+    for q, h, l_pos, dl, acc, (_, B, drop, _), lam in search_feasible(a, n, N, model, space, lposes, deltas,
+                                                                     accs, front):
+        p = Params("search", n, q, h, l_pos, acc.Q, acc.s2, acc.widths, acc.aut_widths, B, drop, N=N)
+        nz = noise(p, model, **kw)
+        results.append((cost_per_msg(p, scheme, **kw), q, nz.log2_pfail, p, nz, dl, lam))
+    results.sort(key=lambda r: r[:3])
+
+    print(f"== search n={n}: model={model}, cost={'P2' if a.p2 else 'after P0-A'}, target p_fail <= 2^{a.target:g} ==")
+    print(f"space: {space.desc}; l_pos {a.lpos_min}..{lp_hi}; delta <= {a.max_delta:g}; "
+          f"{len(accs)} accumulator options; KS bases {','.join(map(str, bases))}"
+          + (f"; KSK <= {a.max_ksk_mib:g} MiB (l_q <= {lq_cap})" if a.max_ksk_mib is not None else ""))
+    for note in acc_notes:
+        print(f"note: {note}")
+    if space.rows:
+        print(f"security: ONLY the base-ring Lattice Estimator condition lambda0 - delta >= {a.min_security:g} is "
+              f"checked (lambda0 from {a.security_csv}, delta exact).\n"
+              f"          NOT checked: the base-ring DvW check and the accumulator DvW requirement (beta >= 335); "
+              f"run both separately with the original estimator.sage (NTRUFatigue).")
+    else:
+        print("security: UNCHECKED (no --security-csv). q is the smallest NTT-friendly prime meeting the p_fail "
+              "target; the ranking favours small h, which only a security table can justify.")
+    if n in PAPER_BASE:
+        p0 = paper_params(n)
+        acc0, _, tot0 = pacc(n, p0.h, p0.R)
+        print(f"reference paper-{n}: h={p0.h} l_pos={p0.l_pos} q={p0.q:,} -> 2^{noise(p0, model, **kw).log2_pfail:.1f}, "
+              f"{transforms_per_msg(p0, scheme):,} transforms/msg, cost {cost_per_msg(p0, scheme, **kw):,.1f} C_N/msg, "
+              f"delta {delta_bits(acc0, tot0):.2f}")
+    print(f"{len(results)} feasible configurations; top {min(a.top, len(results))} by cost per message:")
+    rows = []
+    for k, (c, q, lp, p, nz, dl, lam) in enumerate(results[:a.top], 1):
+        rows.append([k, p.h, p.l_pos, f"{dl:.2f}", f"{p.s2:g}", f"{p.Q:,}", fmt_widths(p.acc_widths),
+                     f"{q:,} ({q.bit_length()}b)", f"({p.Bq},{p.l_q},{p.drop_q})", f"{nz.sigma:,.0f}", f"{lp:.1f}",
+                     f"{transforms_per_msg(p, scheme):,}", f"{c:,.1f}", f"{bsk_bytes(p, scheme) / MIB:.1f}",
+                     f"{ksk_bytes(p) / MIB:.0f}",
+                     "UNCHECKED" if lam is None else f"{lam - dl:.1f} (lambda0 {lam:g})"])
+    print_table(["#", "h", "l_pos", "delta", "s2", "Q", "acc widths", "q", "(B_q,l_q,drop)", "sigma",
+                 "log2 p_fail", "transforms", "cost C_N", "BSK MiB", "KSK MiB", "lambda0-delta"], rows)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# estimator inputs
+# ---------------------------------------------------------------------------
+
+def cmd_estimator_inputs(a) -> int:
+    dvw = 'combined_attack_prob({q}, {n}, {var}, ntru="circulant", fixed_tours=8)'
+    print("# Estimator inputs (NOTHING is estimated by this script)\n")
+    print("Run every snippet with the ORIGINAL tools and record the outputs with the template in section 3:")
+    print("* DvW estimator: `estimator.sage` of https://github.com/WvanWoerden/NTRUFatigue (Sage), unmodified.")
+    print("* Lattice Estimator: https://github.com/malb/lattice-estimator (Sage).")
+    print("The doc's beta values came from a Python port of the DvW estimator; they are listed for comparison only.\n")
+    print("Input rule (doc, 必修 item 3): feed the NARROWER of key and noise.")
+    print("* accumulator ring: the noise variance s2. f_Q = 1 + 4f' has variance 8 >= s2, and any two EncV rows")
+    print("  give h_a * h_b^-1, an NTRU instance whose two halves are both noise (doc P1).")
+    print("* base ring: the sparse-key variance h/n (narrower than the ternary noise variance 0.5).\n")
+
+    print("## 1. DvW estimator (Sage)\n\n```sage")
+    print('load("estimator.sage")   # NTRUFatigue/estimator/estimator.sage')
+    print("# accumulator ring: N = 1024, lattice dimension 2048; requirement beta >= 335")
+    for c in P1_CANDIDATES:
+        print(f"{dvw.format(q=c.Q, n=N_ACC, var=float(c.s2))}   # s2={c.s2:g} {c.sampler}; doc (port): beta {c.beta_doc}")
+    print("# base ring: input = sparse-key variance h/n")
+    for n in NS_ALL:
+        p = paper_params(n)
+        ref = {1024: "doc estimate beta ~208-260 (91-106 bits): below 128", 2048: "doc: beta >= 471"}.get(n, "")
+        print(f"{dvw.format(q=p.q, n=n, var=repr(p.h / n))}   # n={n} h={p.h}" + (f"; {ref}" if ref else ""))
+    print("# sensitivity to the scaling of the two halves: rescaling the key half to the noise width is")
+    print("# equivalent (for key recovery) to an isotropic instance with variance sqrt(h/n * 0.5):")
+    for n in NS_ALL:
+        p = paper_params(n)
+        print("# " + dvw.format(q=p.q, n=n, var=repr(math.sqrt(p.h / n * 0.5))) + f"   # n={n} balanced scaling")
+    print("```\n")
+
+    print("## 2. Lattice Estimator (Sage), base ring as LWE\n")
+    print("Secret: sparse ternary of weight h, modelled (as usual) by ND.SparseTernary with exactly h/2 entries +1")
+    print("and h/2 entries -1. NOTE: this differs from the C++ sampler (include/Util.h generate_sparse_ternary),")
+    print("which gives each of the h nonzero coefficients an independent uniform sign, so the number of +1 entries")
+    print("is Binomial(h, 1/2) rather than exactly h/2. Both have coefficient variance h/n; the C++ key space")
+    print("C(n,h)*2^h is larger than the modelled C(n,h)*C(h,h/2). Record this modelling choice with lambda0.")
+    print("Error: ternary with P(0) = 1/2, i.e. variance 0.5 = CenteredBinomial(1); m = n samples.")
+    print("lambda0 = log2(rop) of the cheapest attack.")
+    print("The doc requires lambda0 - delta >= 128 with the exact delta of section 3. ND.SparseTernary changed its")
+    print("positional argument order between versions, so keywords are used.\n\n```sage")
+    print("from estimator import *")
+    for n in NS_ALL:
+        p = paper_params(n)
+        print(f"base_{n} = LWE.Parameters(n={n}, q={p.q}, Xs=ND.SparseTernary(n={n}, p={p.h // 2}, m={p.h - p.h // 2}), "
+              f"Xe=ND.CenteredBinomial(1), m={n}, tag=\"ntru-amort-base-n{n}-h{p.h}\")")
+        print(f"LWE.estimate(base_{n})")
+    print("```\n")
+
+    print("## 3. Record template (fill every ____ from the original tools)\n")
+    hdr = ["set", "ring", "ring degree", "lattice dim", "modulus", "log2 mod", "input variance", "scaling",
+           "beta (original Sage)", "P[DSD first]", "lambda0 (Lattice Est.)", "delta (exact, this script)",
+           "lambda0 - delta", "tool commit / date"]
+    rows = []
+    for c in P1_CANDIDATES:
+        rows.append([f"acc s2={c.s2:g}", "accumulator", N_ACC, 2 * N_ACC, f"{c.Q:,}", f"{math.log2(c.Q):.2f}",
+                     f"{c.s2:g} (noise s2; key var 8)", "none: both halves noise", f"____ (port {c.beta_doc})",
+                     "____", "n/a", "n/a", "n/a", "____"])
+    for n in NS_ALL:
+        p = paper_params(n)
+        acc, _, tot = pacc(n, p.h, p.R)
+        rows.append([f"paper n={n}", "base", n, 2 * n, f"{p.q:,}", f"{math.log2(p.q):.2f}",
+                     f"{p.h / n:.5f} (h/n={p.h}/{n}; noise 0.5)", "narrower side (key), halves not rescaled",
+                     "____", "____", "____", f"{delta_bits(acc, tot):.3f} (R_pos=2^{p.l_pos})", "____", "____"])
+    print_table(hdr, rows)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# selftest
+# ---------------------------------------------------------------------------
+
+def cmd_selftest(a) -> int:
+    fails = []
+
+    def expect(cond, what):
+        print(("ok    " if cond else "FAIL  ") + what)
+        if not cond:
+            fails.append(what)
+
+    for mod, base, drop, l in ((925_697, 16, 0, 5), (925_697, 8, 0, 7), (925_697, 4, 0, 10), (796_673, 2, 5, 15),
+                               (946_177, 4, 6, 7), (1_892_353, 4, 5, 8), (5_767_169, 16, 7, 4)):
+        expect(gadget_len(mod, base, drop) == l, f"gadget_len({mod}, {base}, {drop}) == {l} (C++ init_gadget)")
+    for c in P1_CANDIDATES:
+        expect(balanced_widths(c.Q, len(c.widths)) == c.widths, f"balanced widths of {c.Q} == {c.widths}")
+    expect(all(is_prime(k) == (k > 1 and all(k % d for d in range(2, int(k ** 0.5) + 1))) for k in range(5000)),
+           "is_prime agrees with trial division below 5000")
+    for x in (12.0, 20.0, 24.9):
+        expect(abs(_log2_erfc_asymptotic(x) - math.log2(math.erfc(x))) < 1e-7, f"asymptotic log2 erfc at x={x}")
+    expect(abs(erfc_arg_for_log2(log2_erfc(7.3)) - 7.3) < 1e-9, "erfc inverse round trip")
+    for n in (9, 12, 16):
+        for R in (2, 3, 4, 8, 20):
+            for h in range(1, 6):
+                brute = brute_nl = 0
+                for pos in combinations(range(n), h):
+                    d = [pos[i + 1] - pos[i] for i in range(h - 1)] + [pos[0]]   # ascending tuple
+                    brute += max(d) < R
+                    brute_nl += max(d[:-1], default=0) < R
+                got, got_nl, tot = pacc(n, h, R)
+                if (got, got_nl, tot) != (brute, brute_nl, math.comb(n, h)):
+                    expect(False, f"pacc n={n} h={h} R={R}: {got},{got_nl} vs brute {brute},{brute_nl}")
+    expect(not [f for f in fails if f.startswith("pacc")], "pacc equals brute force (n<=16, h<=5, several R)")
+    expect(pacc(64, 7, 64)[0] == math.comb(64, 7), "pacc with R >= n accepts every key")
+    sample = ["#ifndef G_", "#define G_", "#if defined(A) || defined(B)", "static uint64_t x = 1ULL<<3; // c",
+              "#if !defined(C) && defined(A)", "#define W 7,6", "#else", "#define W 5,5", "#endif", "#elif defined(D)",
+              "static uint64_t x = 2;", "#else", "#error none", "#endif",
+              "static std::vector<uint32_t> w = { W };", "#endif"]
+    m, v = preprocess_lines(sample, {"A": ""})
+    expect(_c_int(v["x"]) == 8 and _expand(v["w"], m) == "{ 7,6 }", "preprocessor: #if/||/&&/!/#else/#define")
+    m, v = preprocess_lines(sample, {"D": ""})
+    expect(v["x"] == "2" and _expand(v["w"], m) == "{ W }", "preprocessor: #elif branch, macro left undefined")
+    try:
+        preprocess_lines(sample, {})
+        expect(False, "preprocessor: #error raises")
+    except ValueError:
+        expect(True, "preprocessor: #error raises")
+    try:
+        _pp_condition("FOO > 1", {})
+        expect(False, "preprocessor: unsupported condition raises")
+    except ValueError:
+        expect(True, "preprocessor: unsupported condition raises")
+    for n in NS_DOC:
+        p = p1_params(n, 8.0)
+        a2, b2 = p.layers
+        expect(macs_per_msg(p, "p2") == p.h * (16 * a2 + p.L_Q * b2), f"n={n} P2 MACs equal h(16a + L_Q b) at L_Q=4")
+        c = cost_terms(paper_params(n))
+        expect(abs(c["main loop"] / n / ntt_cost(1024) - transforms_per_msg(paper_params(n), "p0a")) < 1e-9,
+               f"n={n} cost-model main loop / (n C_N) == P0-A transforms per message")
+    print(f"\n{len(fails)} failure(s)")
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    t = sub.add_parser("tables", help="reproduce the doc's numbers (doc vs computed, match flag)")
+    t.add_argument("--strict", action="store_true", help="also fail on ALT rows")
+    t.add_argument("--json", action="store_true", help="machine-readable output")
+    t.set_defaults(func=cmd_tables)
+
+    e = sub.add_parser("eval", help="noise budget, counts, sizes and cost of one configuration")
+    e.add_argument("--preset", help="paper-1024 | paper-2048 | paper-4096 | paper-8192 (default paper-<n or 2048>)")
+    e.add_argument("--param-h", help="read the base configuration from a Param.h instead of a preset")
+    e.add_argument("--config", help="Param.h config name, e.g. CONFIG_AMORTIZED_2048")
+    e.add_argument("-D", "--define", action="append", help="extra -D flag for --param-h (repeatable), "
+                                                          "e.g. -D ACC_PARAM_VAR8 -D KS_PARAM_SHORT")
+    e.add_argument("--acc", type=float, help="P1 accumulator candidate by s2: 0.5, 2, 4 or 8 (sets Q, s2, widths)")
+    e.add_argument("--n", type=int)
+    e.add_argument("--q", type=int)
+    e.add_argument("--h", type=int)
+    e.add_argument("--lpos", type=int)
+    e.add_argument("--Q", type=int)
+    e.add_argument("--s2", type=float, help="noise variance of bsk/ksk_aut")
+    e.add_argument("--widths", help="accumulator digit widths low->high, e.g. 7,6,6,6 or 4x5")
+    e.add_argument("--acc-base", type=int, help="uniform accumulator gadget base (instead of --widths)")
+    e.add_argument("--L", type=int, help="balanced accumulator gadget with L digits (instead of --widths)")
+    e.add_argument("--aut-widths", help="automorphism digit widths (default: preset, or = accumulator widths "
+                                        "when the accumulator was changed)")
+    e.add_argument("--aut-base", type=int, help="uniform automorphism gadget base")
+    e.add_argument("--Bq", type=int, help="external key-switch gadget base")
+    e.add_argument("--drop", type=int, help="bits dropped by the external key-switch gadget")
+    e.add_argument("--short-ks", action="store_true", help="external KS gadget (8,5)/(8,6)/(32,8) for n=2048/4096/8192")
+    e.add_argument("--N", type=int)
+    e.add_argument("--v", type=float, help="variance of f' (default 0.5)")
+    e.add_argument("--sigma2", type=float, help="base KSK noise variance (default 0.5)")
+    e.add_argument("--p2", action="store_true", help="also evaluate the P2 model and counts")
+    e.add_argument("--p2-odd-ksaut", action="store_true", help="P2: add E_ksaut once if the last layer is 1-bit")
+    e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at load time (6 units per layer)")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("pacc", help="exact rejection-sampling acceptance probability and delta")
+    p.add_argument("--n", type=int, required=True)
+    p.add_argument("--h", type=int, required=True)
+    p.add_argument("--lpos", type=int, required=True, help="R_pos = 2^lpos")
+    p.add_argument("--kmin", type=int, default=1)
+    p.add_argument("--kmax", type=int, default=20)
+    p.add_argument("--mc", type=int, default=0, help="also run a Monte Carlo cross-check with this many keys")
+    p.add_argument("--seed", type=int, default=1)
+    p.set_defaults(func=cmd_pacc)
+
+    s = sub.add_parser("search", help="joint parameter search scaffold (q, h, l_pos, gadgets, accumulator)")
+    s.add_argument("--n", type=int, default=2048)
+    s.add_argument("--N", type=int, default=N_ACC)
+    s.add_argument("--q-min", type=int, default=1 << 18)
+    s.add_argument("--q-max", type=int, default=1 << 23)
+    s.add_argument("--h-min", type=int, help="default: paper h - 16")
+    s.add_argument("--h-max", type=int, help="default: paper h + 16")
+    s.add_argument("--lpos-min", type=int, default=4)
+    s.add_argument("--lpos-max", type=int, help="default: log2(n) - 2")
+    s.add_argument("--acc", type=float, action="append", help="P1 candidate(s) by s2 (repeatable; default all)")
+    s.add_argument("--acc-near", type=int, default=0, help="also try this many NTT-friendly Q below each candidate")
+    s.add_argument("--acc-L", default="3,4,5", help="balanced accumulator digit counts to try besides the doc widths")
+    s.add_argument("--aut-widths", help="automorphism widths (default: = accumulator widths)")
+    s.add_argument("--bases", default=",".join(map(str, KS_BASES)), help="external KS gadget bases")
+    s.add_argument("--target", type=float, default=-64.0, help="log2 p_fail target")
+    s.add_argument("--model", choices=("corrected", "paper"), default="corrected", help="1-bit noise model")
+    s.add_argument("--p2", action="store_true", help="P2 noise model and P2 cost")
+    s.add_argument("--p2-odd-ksaut", action="store_true")
+    s.add_argument("--max-delta", type=float, default=8.0, help="max -log2 p_acc (keygen effort)")
+    s.add_argument("--max-ksk-mib", type=float, help="cap on the external KSK size N*l_q*n*8 B (MiB)")
+    s.add_argument("--security-csv", help="CSV with columns n,q,h,lambda0 (Lattice Estimator)")
+    s.add_argument("--min-security", type=float, default=128.0)
+    s.add_argument("--top", type=int, default=15)
+    s.set_defaults(func=cmd_search)
+
+    x = sub.add_parser("estimator-inputs", help="Sage snippets and a record template for the estimators")
+    x.set_defaults(func=cmd_estimator_inputs)
+
+    st = sub.add_parser("selftest", help="internal consistency checks")
+    st.set_defaults(func=cmd_selftest)
+    return ap
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except BrokenPipeError:          # output piped into head & co.
+        sys.stderr.close()
+        return 0
+    except (ValueError, OSError, ArithmeticError) as e:     # invalid input: argparse-style message, exit 2
+        msg = f"{e.filename}: {e.strerror}" if isinstance(e, OSError) and e.strerror and e.filename else str(e)
+        print(f"{parser.prog} {args.cmd}: error: {msg}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

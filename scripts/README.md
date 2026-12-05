@@ -1,0 +1,83 @@
+# scripts/noise_model.py：雜訊、成本與參數模型
+
+依設計文件「NTRU Amortized Bootstrapping 實作改進方向」（現況基準、P0-C、P1、P2、必修項目、附錄）實作：
+
+- 雜訊模型：論文版（E_ksaut 算 h·ℓ_pos 次）、修正版（P0-C，只算 1 次）、P2 版（h·(4a+b)·ΔE_ep）
+- 主迴圈 transform 次數（legacy／P0-A／P2）、逐點乘加、EncV 數、金鑰大小、P0-A 之後的成本模型
+- Rejection sampling 的精確 p_acc 與 δ = −log2 p_acc（大整數，和 C++ keygen 同一條規則，含最後一項）
+- Joint search 骨架、estimator 的輸入與紀錄樣板
+
+只用 Python 3 標準函式庫（3.13 測過），不需安裝套件。**本程式不估任何安全度**：β 和 λ0 一律要用原版 Sage script 跑。
+
+## 指令
+
+```sh
+python3 scripts/noise_model.py tables              # 重現文件數字：doc / computed / match，必要項全吻合才 exit 0
+python3 scripts/noise_model.py tables --strict     # ALT 也算失敗
+python3 scripts/noise_model.py tables --json       # 機器可讀
+
+python3 scripts/noise_model.py eval --preset paper-2048                 # 論文參數，兩個模型逐項列出
+python3 scripts/noise_model.py eval --preset paper-8192 --acc 8 --p2    # 換 P1 候選（ς²=8），加 P2
+python3 scripts/noise_model.py eval --n 2048 --Q 11778049 --s2 4 --widths 6,6,6,6 --Bq 8 --drop 5
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_4096 \
+        -D ACC_PARAM_VAR8 -D KS_PARAM_SHORT --p2                         # 直接讀 C++ 的 Param.h
+
+python3 scripts/noise_model.py pacc --n 2048 --h 46 --lpos 7 [--mc 100000]
+python3 scripts/noise_model.py search --n 2048 [--p2] [--security-csv sec.csv] [--max-ksk-mib 120]
+python3 scripts/noise_model.py estimator-inputs     # Sage 片段與紀錄樣板
+python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉）
+```
+
+`eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut）和 `--p2-k0-derived`（K_0 載入時推出，每層 6 個單位）是文件沒有預設的選項。
+
+## 模型（附錄公式）
+
+```
+γ²(w) = (4^w + 2)/12            ΔE_ep = N ς² Σ γ²(w_j)        E_ksaut = N ς² Σ γ²(w_aut,j)
+E_ACC0 = 4Nv   E_ms = 1 + 16Nv   E_ks = n N ℓ_q γ²(log2 B_q) σ² + N 4^drop/12 · 16v     (v = σ² = 0.5)
+paper     : E_out = (q/Q)² [E_ACC0 + h(ℓ_pos+1)ΔE_ep + h ℓ_pos E_ksaut] + E_ms + E_ks
+corrected : E_out = (q/Q)² [E_ACC0 + h(ℓ_pos+1)ΔE_ep + E_ksaut]        + E_ms + E_ks
+p2        : E_out = (q/Q)² [E_ACC0 + h(4a+b)ΔE_ep]                      + E_ms + E_ks,  (a, b) = divmod(ℓ_pos+1, 2)
+p_fail = erfc((q/16 − 5/4) / sqrt(2 E_out))       （尾端用漸近展開，不會 underflow）
+Cost   = [h n (ℓ_pos+1) L_Q + n + h (2^ℓ_pos − 1) L_aut] C_N + (N ℓ_q + 1) C_n,  C_k = k log2 k
+```
+
+ℓ_q 的算法和 C++ `helper::init_gadget` 相同：ℓ = ceil((bit_width(mod−1) − drop) / log2 B)。
+
+## `tables` 的比對規則
+
+- σ 相差 0.1% 以內；log2 p_fail 相差 max(0.15, 文件最後一位的半個單位)；其他數字完全相等，或在文件顯示的精度內四捨五入相同。
+- 必要項：`OK`／`ALT`／`MISMATCH`。`ALT` 表示只有換一個假設才重現，假設寫在 note。預設 ALT 不算失敗，`--strict` 才算。
+- 文件中的推論（remark）只回報 `ok`／`DIFFERS`，不影響 exit code。
+- Param.h 交叉比對（paper 四組、`ACC_PARAM_VAR2/4/8`、`KS_PARAM_SHORT`）只是資訊，不影響 exit code。
+
+目前的結果：131 個必要項中 129 個 OK、2 個 ALT、0 個 MISMATCH；remark 中 1 個 DIFFERS。
+
+- **ALT：P2 表 n=4096 的 p_fail（2^-70／2^-81）。** 依文件的假設（base gadget 不變，(4,8,5)）算出來是 2^-89.1／2^-109.8。只有改用 P1 short KS 的 (8,5,6) 才得到 2^-69.6／2^-81.4。文件同一段說「2^-100 目標下 n=4096 維持 4 位」，這句只和 2^-109.8 一致，所以表中這兩格應該是誤用了 short-KS gadget。
+- **DIFFERS：方向總覽說 P2 的 BSK「約 2.7 倍」。** n=2048／4096 是 2.70／2.72 倍，n=8192 是 2.55 倍。
+- **資訊（不列入比對）：BatchBoot 加速比。** 文件的 8.09/3.57 = 2.266（≈ 2.27），取一位小數是 2.3，不是 2.2。照這個比值，stretch 目標是 2.53 / (8.09/3.57) = 1.12 ms（用 2.27 算是 1.11 ms），不是 1.15 ms。`tables` 仍照文件的 2.53/2.2 = 1.15 比對。
+- P1 表中現況那組（ς²=0.5）用論文實際的 automorphism gadget：n=2048 是 B_aut=8（[3]×7），n=4096／8192 是 [4]×5。算出 2^-75.7／2^-105.1／2^-99.0，和 P0-C 的修正版相同（文件：2^-76／2^-105／2^-99）。
+
+## 其他約定
+
+- 金鑰大小用 8-byte word 計，不含容器開銷。論文的「MB」是 MiB，而且量測時含 `sizeof(Poly)` 與 vector 開銷，約多 1%。P2 表的 BSK（約 39／34／29）等於論文實測 BSK × EncV 比 × 4/5；原始字數是 38.81／34.00／28.44 MiB。
+- P2 的逐點乘加取 h(4·L_Q·a + L_Q·b)。L_Q = 4 時就是文件的 h(16a + L_Q·b)。
+- P1/P2 的 automorphism gadget 預設等於 accumulator gadget。例外是 `tables` 的 P1 表中現況那組（ς²=0.5），用論文的 aut gadget（見上一節）。
+- δ = −log2 p_acc 由大整數計算。p_acc > 1/2 時，用整數算出 (total − count)/total，再取 −log1p(−x)/ln 2，所以 p_acc 很接近 1 時也不會因相消而失準。
+- 輸入錯誤（檔案不存在或讀不到、h 不在 (0, n]、寬度格式不對、gadget base 不是 2 的冪等）只印一行 `noise_model.py <cmd>: error: ...`，exit code 2，不印 traceback。
+
+## `search`
+
+- 成本用 P0-A 的模型（每個 external product L 次 transform），`--p2` 改用 P2；雜訊預設用修正版，可用 `--model paper` 或 `--p2` 改。
+- 列舉範圍：NTT-friendly 的 q（q ≡ 1 mod 2n，確定性 Miller–Rabin）、h、ℓ_pos、external KS gadget（B_q ∈ {2,4,8,16,32} 與 drop）、P1 的 accumulator 候選（文件寬度加上 `--acc-L` 指定位數的平均寬度，`--acc-near K` 另外加每個 Q 下面 K 個 NTT-friendly 質數）。
+- 內建的 P1 Q 只在它是 Q ≡ 1 (mod 2N) 的質數時才採用。`--N` 不是 1024 時可能被略過（例如 N=2048 時 11,778,049 與 25,417,729），輸出會列一行 `note:`；可以用 `--acc-near K` 補上 Q 下面的 NTT-friendly 質數。
+- `--aut-widths W` 只和 sum(W) ≥ bit_width(Q−1) 的 accumulator 選項配對，其餘略過並列 `note:`。全部被略過時直接報錯。
+- 沒給 `--security-csv` 時安全度標成 **UNCHECKED**，q 取滿足 p_fail 的最小質數。這時排名一定偏向小的 h，只有安全度表才能決定 h 能多小。
+- `--security-csv` 的欄位是 `n,q,h,lambda0`，λ0 由 Lattice Estimator 算出；條件是 λ0 − δ ≥ `--min-security`（預設 128），δ 由本程式精確計算。**搜尋只檢查這一條 base ring 的 Lattice Estimator 條件**。Base ring 的 DvW 檢查和 accumulator 的 DvW 要求（β ≥ 335）都不在搜尋裡，要另外用原版 `estimator.sage` 跑。輸出的 `security:` 行也會寫明這一點。
+- `--max-delta` 限制 keygen 的拒絕次數（預設 δ ≤ 8），`--max-ksk-mib` 限制 KSK 大小。
+
+## `estimator-inputs`
+
+印出 DvW estimator（NTRUFatigue `estimator.sage`）和 Lattice Estimator 的呼叫片段，以及文件第 3 項要求的紀錄樣板（維度、模數、輸入變異數、縮放方式、β、DSD 先發生的機率、λ0、δ）。規則是金鑰和雜訊取較窄的一邊：accumulator 輸入雜訊變異數 ς²，base ring 輸入稀疏金鑰變異數 h/n；另外附上兩半平衡縮放的對照呼叫。文件裡的 β（335.3 等）來自 Python 移植版，只列出來供對照，採用前一律用原版重跑。
+
+Lattice Estimator 的 secret 照常見做法用 `ND.SparseTernary` 建模，固定 h/2 個 +1、h/2 個 −1。C++ 的取樣器（include/Util.h `generate_sparse_ternary`）不一樣：h 個非零係數各自獨立、均勻地取正負號，所以 +1 的個數服從 Binomial(h, 1/2)，不一定是 h/2。兩者的係數變異數都是 h/n，但 C++ 的金鑰空間 C(n,h)·2^h 比建模的 C(n,h)·C(h,h/2) 大。程式印出的說明會寫明這個差異；紀錄 λ0 時一併註明。
