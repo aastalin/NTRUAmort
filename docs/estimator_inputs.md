@@ -1,0 +1,72 @@
+<!-- 由 python3 scripts/noise_model.py estimator-inputs 產生：必修項目 2、3 要用的輸入與紀錄樣板。用原版 estimator 跑完後，把結果填進第 3 節的表格。 -->
+
+# Estimator inputs (NOTHING is estimated by this script)
+
+Run every snippet with the ORIGINAL tools and record the outputs with the template in section 3:
+* DvW estimator: `estimator.sage` of https://github.com/WvanWoerden/NTRUFatigue (Sage), unmodified.
+* Lattice Estimator: https://github.com/malb/lattice-estimator (Sage).
+The doc's beta values came from a Python port of the DvW estimator; they are listed for comparison only.
+
+Input rule (doc, 必修 item 3): feed the NARROWER of key and noise.
+* accumulator ring: the noise variance s2. f_Q = 1 + 4f' has variance 8 >= s2, and any two EncV rows
+  give h_a * h_b^-1, an NTRU instance whose two halves are both noise (doc P1).
+* base ring: the sparse-key variance h/n (narrower than the ternary noise variance 0.5).
+
+## 1. DvW estimator (Sage)
+
+```sage
+load("estimator.sage")   # NTRUFatigue/estimator/estimator.sage
+# accumulator ring: N = 1024, lattice dimension 2048; requirement beta >= 335
+combined_attack_prob(925697, 1024, 0.5, ntru="circulant", fixed_tours=8)   # s2=0.5 ternary (current); doc (port): beta 335.3
+combined_attack_prob(5308417, 1024, 2.0, ntru="circulant", fixed_tours=8)   # s2=2 uniform {-2..2}; doc (port): beta 335.1
+combined_attack_prob(11778049, 1024, 4.0, ntru="circulant", fixed_tours=8)   # s2=4 uniform {-3..3}; doc (port): beta 335.6
+combined_attack_prob(25417729, 1024, 8.0, ntru="circulant", fixed_tours=8)   # s2=8 centered binomial, 16 pairs; doc (port): beta 335.1
+# base ring: input = sparse-key variance h/n
+combined_attack_prob(796673, 1024, 0.076171875, ntru="circulant", fixed_tours=8)   # n=1024 h=78; doc estimate beta ~208-260 (91-106 bits): below 128
+combined_attack_prob(946177, 2048, 0.0224609375, ntru="circulant", fixed_tours=8)   # n=2048 h=46; doc: beta >= 471
+combined_attack_prob(1892353, 4096, 0.0078125, ntru="circulant", fixed_tours=8)   # n=4096 h=32
+combined_attack_prob(5767169, 8192, 0.003173828125, ntru="circulant", fixed_tours=8)   # n=8192 h=26
+# sensitivity to the scaling of the two halves: rescaling the key half to the noise width is
+# equivalent (for key recovery) to an isotropic instance with variance sqrt(h/n * 0.5):
+# combined_attack_prob(796673, 1024, 0.19515618744994995, ntru="circulant", fixed_tours=8)   # n=1024 balanced scaling
+# combined_attack_prob(946177, 2048, 0.10597390598633231, ntru="circulant", fixed_tours=8)   # n=2048 balanced scaling
+# combined_attack_prob(1892353, 4096, 0.0625, ntru="circulant", fixed_tours=8)   # n=4096 balanced scaling
+# combined_attack_prob(5767169, 8192, 0.03983608994994363, ntru="circulant", fixed_tours=8)   # n=8192 balanced scaling
+```
+
+## 2. Lattice Estimator (Sage), base ring as LWE
+
+Secret: sparse ternary of weight h, modelled (as usual) by ND.SparseTernary with exactly h/2 entries +1
+and h/2 entries -1. NOTE: this differs from the C++ sampler (include/Util.h generate_sparse_ternary),
+which gives each of the h nonzero coefficients an independent uniform sign, so the number of +1 entries
+is Binomial(h, 1/2) rather than exactly h/2. Both have coefficient variance h/n; the C++ key space
+C(n,h)*2^h is larger than the modelled C(n,h)*C(h,h/2). Record this modelling choice with lambda0.
+Error: ternary with P(0) = 1/2, i.e. variance 0.5 = CenteredBinomial(1); m = n samples.
+lambda0 = log2(rop) of the cheapest attack.
+The doc requires lambda0 - delta >= 128 with the exact delta of section 3. ND.SparseTernary changed its
+positional argument order between versions, so keywords are used.
+
+```sage
+from estimator import *
+base_1024 = LWE.Parameters(n=1024, q=796673, Xs=ND.SparseTernary(n=1024, p=39, m=39), Xe=ND.CenteredBinomial(1), m=1024, tag="ntru-amort-base-n1024-h78")
+LWE.estimate(base_1024)
+base_2048 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.CenteredBinomial(1), m=2048, tag="ntru-amort-base-n2048-h46")
+LWE.estimate(base_2048)
+base_4096 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.CenteredBinomial(1), m=4096, tag="ntru-amort-base-n4096-h32")
+LWE.estimate(base_4096)
+base_8192 = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.CenteredBinomial(1), m=8192, tag="ntru-amort-base-n8192-h26")
+LWE.estimate(base_8192)
+```
+
+## 3. Record template (fill every ____ from the original tools)
+
+| set          | ring        | ring degree | lattice dim | modulus    | log2 mod | input variance                   | scaling                                  | beta (original Sage) | P[DSD first] | lambda0 (Lattice Est.) | delta (exact, this script) | lambda0 - delta | tool commit / date |
+|--------------|-------------|-------------|-------------|------------|----------|----------------------------------|------------------------------------------|----------------------|--------------|------------------------|----------------------------|-----------------|--------------------|
+| acc s2=0.5   | accumulator | 1024        | 2048        | 925,697    | 19.82    | 0.5 (noise s2; key var 8)        | none: both halves noise                  | ____ (port 335.3)    | ____         | n/a                    | n/a                        | n/a             | ____               |
+| acc s2=2     | accumulator | 1024        | 2048        | 5,308,417  | 22.34    | 2 (noise s2; key var 8)          | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                    | n/a                        | n/a             | ____               |
+| acc s2=4     | accumulator | 1024        | 2048        | 11,778,049 | 23.49    | 4 (noise s2; key var 8)          | none: both halves noise                  | ____ (port 335.6)    | ____         | n/a                    | n/a                        | n/a             | ____               |
+| acc s2=8     | accumulator | 1024        | 2048        | 25,417,729 | 24.60    | 8 (noise s2; key var 8)          | none: both halves noise                  | ____ (port 335.1)    | ____         | n/a                    | n/a                        | n/a             | ____               |
+| paper n=1024 | base        | 1024        | 2048        | 796,673    | 19.60    | 0.07617 (h/n=78/1024; noise 0.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 0.700 (R_pos=2^6)          | ____            | ____               |
+| paper n=2048 | base        | 2048        | 4096        | 946,177    | 19.85    | 0.02246 (h/n=46/2048; noise 0.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 4.829 (R_pos=2^7)          | ____            | ____               |
+| paper n=4096 | base        | 4096        | 8192        | 1,892,353  | 20.85    | 0.00781 (h/n=32/4096; noise 0.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 0.724 (R_pos=2^9)          | ____            | ____               |
+| paper n=8192 | base        | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n=26/8192; noise 0.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____                   | 1.457 (R_pos=2^10)         | ____            | ____               |
