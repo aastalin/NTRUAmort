@@ -29,7 +29,9 @@ class NTRUScheme {
 protected:
     Poly f, finv, f_acc, finv_acc;
     Poly evk;
-    std::vector<std::vector<Poly>> ksk;
+    // P3-B: external key-switching key in the NTT domain as 32-bit words (q < 2^32), laid out
+    // [i < N][j < l_q][k < n]: half the size of 64-bit Poly storage, same values
+    std::vector<uint32_t> ksk32;
 
     std::unique_ptr<intel::hexl::NTT> engine_q;
     std::unique_ptr<intel::hexl::NTT> engine_Q;
@@ -78,6 +80,8 @@ public:
     const Poly& get_sk_inv() const { return finv; }
     const Poly& get_acc_sk() const { return f_acc; }
     const Poly& get_acc_inv() const { return finv_acc; }
+    const uint32_t* ksk_ntt(size_t i, size_t j) const { return ksk32.data() + (i*l_q + j)*n; }   // P3-B
+    size_t ksk_bytes() const { return ksk32.size()*sizeof(uint32_t); }
 
 #ifdef ENABLE_PROFILE
     /* External-product counters */
@@ -235,7 +239,6 @@ public:
     const std::vector<std::vector<std::vector<Poly>>>& get_bsk_pos() const { return bsk_pos; }
     const std::vector<std::vector<Poly>>& get_bsk_sgn() const { return bsk_sgn; }
     const std::vector<Poly>& get_ksk_aut() const { return ksk_aut; }
-    const std::vector<std::vector<Poly>>& get_ksk()  const { return ksk; }
 };
 
 

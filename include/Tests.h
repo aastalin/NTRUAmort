@@ -363,7 +363,7 @@ inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
 {
     // copy of the original NTRUScheme::keySwitching (EltwiseMultMod + EltwiseAddMod per term)
     auto& engine = scheme.get_engine_q();
-    const auto& ksk = scheme.get_ksk();
+    std::vector<uint64_t> kj(n);
     std::vector<Poly> decomp = create_poly_vector(scheme.l_q, n, q);
     Poly pi(n, q), res(n, q), tmp(n, q);
     uint64_t* tmp_ptr = tmp.get_ntt_data();
@@ -381,8 +381,9 @@ inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
         helper::gadget_decomposition(decomp, pi, scheme.gadget_q);
         for( size_t j=0; j<scheme.l_q; j++ ) {
             uint64_t* a_ptr = decomp[j].get_ntt_data(&engine);
-            const uint64_t* b_ptr = ksk[i][j].get_ntt_data();
-            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, b_ptr, n, q, 1);
+            const uint32_t* k32 = scheme.ksk_ntt(i, j);
+            for( size_t k=0; k<n; k++ ) kj[k] = k32[k];
+            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, kj.data(), n, q, 1);
             intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, q);
         }
     }

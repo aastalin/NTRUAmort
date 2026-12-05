@@ -200,8 +200,8 @@ void print_parameter_report(AmortizedScheme& scheme)
 #endif
     const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
     const double aut_b  = static_cast<double>(scheme.get_ksk_aut().size())*N*8;   // 0 if not generated
-    const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*8;
-    printf("  sizes (8-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",
+    const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*4;   // P3-B: 32-bit words
+    printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, keys %.2f MiB\n",
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, (bsk_b+aut_b+ksk_b)/MiB);
 
     auto model = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
@@ -585,8 +585,8 @@ void measure_amortized(AmortizedScheme& scheme) {
     printf("  ksk_aut        : %10zu bytes = %8.2f MB\n",
            ksk_aut_bytes, ksk_aut_bytes / 1024.0 / 1024.0);
 
-    // ksk: vector<vector<Poly>>
-    size_t ksk_bytes = poly_2d_vec_bytes(scheme.get_ksk());
+    // ksk: 32-bit words (P3-B)
+    size_t ksk_bytes = scheme.ksk_bytes() + sizeof(std::vector<uint32_t>);
     printf("  KSK            : %10zu bytes = %8.2f MB\n",
            ksk_bytes, ksk_bytes / 1024.0 / 1024.0);
 

@@ -117,8 +117,9 @@ void NTRUScheme::gen_evk_key(uint64_t delta)
 
 void NTRUScheme::gen_ks_key()
 {
-    ksk.resize(N);
-    for( size_t i=0; i<N; i++ ) ksk[i] = create_poly_vector(l_q, n, q);
+    if( q>=(1ULL<<32) ) throw std::runtime_error("32-bit KSK storage needs q < 2^32");
+    ksk32.assign(static_cast<size_t>(N)*l_q*n, 0);
+    std::vector<uint64_t> tmp(n);
 
     Poly r(n, q);
     auto engine = engine_q.get();
@@ -135,10 +136,9 @@ void NTRUScheme::gen_ks_key()
             r[0]  = (data>=q) ? (data-q) : data;
 
             uint64_t* r_ntt = r.get_ntt_data(engine);
-            uint64_t* ksk_ntt = ksk[i][j].get_ntt_data();
-            intel::hexl::EltwiseMultMod(ksk_ntt, r_ntt, finv_ntt, n, q, 1);
-            ksk[i][j].mark_ntt_only();
-            ksk[i][j].release_coeff();
+            intel::hexl::EltwiseMultMod(tmp.data(), r_ntt, finv_ntt, n, q, 1);
+            uint32_t* dst = ksk32.data() + (i*l_q + j)*n;
+            for( size_t k=0; k<n; k++ ) dst[k] = static_cast<uint32_t>(tmp[k]);
         }
     }
 }
@@ -309,7 +309,7 @@ Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
         }
         for( size_t j=0; j<l_q; j++ ) {
             const uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
-            const uint64_t* b_ptr = ksk[i][j].get_ntt_data(engine);
+            const uint32_t* b_ptr = ksk_ntt(i, j);
             PROF_SEG(prof::SEG_MAC);
             if( terms+1>max_terms ) {
                 for( size_t k=0; k<n; k++ ) acc[k] = red_q.reduce(acc[k]);
