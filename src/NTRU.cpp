@@ -80,6 +80,10 @@ NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc
     // P1: Q and q are parameters now; HEXL does not check them in release builds
     if( Q % (2*N)!=1 || !intel::hexl::IsPrime(Q) ) throw std::runtime_error("Q must be a prime = 1 mod 2N");
     if( q % (2*n)!=1 || !intel::hexl::IsPrime(q) ) throw std::runtime_error("q must be a prime = 1 mod 2n");
+    // the key f_Q = 1 + 4f' (f' ternary) has variance 8: wider noise would need a wider f' (doc P1)
+    if( !(acc_noise.variance()>0.0) || acc_noise.variance()>8.0 ) {
+        throw std::runtime_error("bsk/ksk_aut noise variance must be in (0, 8]");
+    }
 
     Q_div_8 = (Q + 4) / 8;
     T = Poly(N, Q);

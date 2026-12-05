@@ -220,6 +220,7 @@ inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
     if( drop>=bits ) throw std::runtime_error("drop must be smaller than log2(mod)");
 
     size_t l = static_cast<size_t>((bits-drop+logb-1) / logb);
+    if( l>32 ) throw std::runtime_error("too many gadget digits (gadget_decomposition handles at most 32)");
     std::vector<uint64_t> matrix(l);
 
     uint64_t val = 1ULL << drop;
@@ -258,6 +259,8 @@ inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t m
     }
     if( total<bits ) throw std::runtime_error("gadget widths must cover log2(mod) (exact gadget)");
     if( total>62 )   throw std::runtime_error("gadget widths too large");
+    // the inner-product kernels hold the digits plus one extra term in arrays of kMaxTerms
+    if( widths.size()>kMaxTerms-1 ) throw std::runtime_error("too many gadget digits (at most 15)");
 
     const size_t L = widths.size();
     std::vector<uint64_t> matrix(L);

@@ -4,6 +4,21 @@ project(AmortNTRU)
 set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 20)
 
+# Options added with the P0/P1/P2 changes (ACC_*, KS_PARAM, FAIL_TRIALS, LEGACY_BOOTSTRAP,
+# ENABLE_P2, P2_DERIVE_K0) apply only to the cmake run that passes them: they are read once
+# and removed from the cache, so re-running `cmake .` without them goes back to the defaults
+# instead of silently reusing an earlier experiment's parameters. (ENABLE_PROFILE and
+# ENABLE_MEMORY_CHECK keep their original, cached behaviour.)
+macro(run_option VAR DEFAULT)
+    if(DEFINED ${VAR})
+        set(_run_option_value "${${VAR}}")
+        unset(${VAR} CACHE)
+        set(${VAR} "${_run_option_value}")
+    else()
+        set(${VAR} "${DEFAULT}")
+    endif()
+endmacro()
+
 set(HEXL_DIR "/usr/local/")
 include_directories("${HEXL_DIR}/include")
 link_directories("${HEXL_DIR}/lib")
@@ -49,7 +64,13 @@ if(PARAM STREQUAL "CONFIG_AMORTIZED_1024")
 endif()
 
 # Number of NAND + bootstrap trials of FAILURE_PROBABILITY (each gives n noise samples)
-set(FAIL_TRIALS "100" CACHE STRING "Trials of the FAILURE_PROBABILITY experiment")
+run_option(FAIL_TRIALS "100")
+if(NOT FAIL_TRIALS MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "FAIL_TRIALS must be a positive integer (got '${FAIL_TRIALS}')")
+endif()
+if(FAIL_TRIALS LESS 100)
+    message(WARNING "FAIL_TRIALS=${FAIL_TRIALS}: the doc asks for at least 100 NAND + bootstrap runs per parameter set")
+endif()
 add_definitions(-DFAIL_TRIALS=${FAIL_TRIALS})
 
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
@@ -62,27 +83,31 @@ endif()
 
 
 # P1: accumulator ring (Q, noise of bsk / ksk_aut, gadget widths), see include/Param.h
-set(ACC_PARAM "PAPER" CACHE STRING "Accumulator preset: PAPER | VAR2 | VAR4 | VAR8")
-set_property(CACHE ACC_PARAM PROPERTY STRINGS PAPER VAR2 VAR4 VAR8)
+run_option(ACC_PARAM "PAPER")   # PAPER | VAR2 | VAR4 | VAR8
 if(NOT ACC_PARAM MATCHES "^(PAPER|VAR2|VAR4|VAR8)$")
     message(FATAL_ERROR "ACC_PARAM must be PAPER, VAR2, VAR4 or VAR8 (got '${ACC_PARAM}')")
 endif()
 add_definitions(-DACC_PARAM_${ACC_PARAM})
 
 # P1: shorter external key switch (l_q 7/8/4 -> 5/5/3); meant for ACC_PARAM=VAR8 at a 2^-64 target
-set(KS_PARAM "PAPER" CACHE STRING "External key switch: PAPER | SHORT")
-set_property(CACHE KS_PARAM PROPERTY STRINGS PAPER SHORT)
+run_option(KS_PARAM "PAPER")    # PAPER | SHORT
 if(KS_PARAM STREQUAL "SHORT")
     add_definitions(-DKS_PARAM_SHORT)
+    if(PARAM STREQUAL "CONFIG_AMORTIZED_1024")
+        message(WARNING "KS_PARAM=SHORT has no effect for CONFIG_AMORTIZED_1024 (no short set defined)")
+    elseif(NOT ACC_PARAM STREQUAL "VAR8")
+        message(WARNING "KS_PARAM=SHORT is meant for ACC_PARAM=VAR8 (doc P1: it spends the variance-8 margin); "
+                        "with ACC_PARAM=${ACC_PARAM} the predicted p_fail is above 2^-64")
+    endif()
 elseif(NOT KS_PARAM STREQUAL "PAPER")
     message(FATAL_ERROR "KS_PARAM must be PAPER or SHORT (got '${KS_PARAM}')")
 endif()
 
 # Optional overrides of single accumulator parameters (empty = use the preset)
-set(ACC_Q      "" CACHE STRING "Override Q (prime, Q = 1 mod 2N, Q < 2^26)")
-set(ACC_NOISE  "" CACHE STRING "Override bsk/ksk_aut noise: TERNARY, UNIFORM<B> (values -B..B) or CBD<eta>")
-set(ACC_WIDTHS "" CACHE STRING "Override accumulator gadget digit widths, low to high, e.g. 6,6,6,6")
-set(AUT_WIDTHS "" CACHE STRING "Override automorphism gadget digit widths")
+run_option(ACC_Q      "")   # override Q (prime, Q = 1 mod 2N, Q < 2^26)
+run_option(ACC_NOISE  "")   # override bsk/ksk_aut noise: TERNARY, UNIFORM<B> (values -B..B) or CBD<eta>
+run_option(ACC_WIDTHS "")   # override accumulator gadget digit widths, low to high, e.g. 6,6,6,6
+run_option(AUT_WIDTHS "")   # override automorphism gadget digit widths
 if(ACC_Q)
     add_definitions(-DACC_Q_OVERRIDE=${ACC_Q})
 endif()
@@ -90,8 +115,15 @@ if(ACC_NOISE)
     if(ACC_NOISE STREQUAL "TERNARY")
         add_definitions(-DACC_NOISE_KIND_OVERRIDE=0 -DACC_NOISE_PARAM_OVERRIDE=0)
     elseif(ACC_NOISE MATCHES "^UNIFORM([0-9]+)$")
+        # variance B(B+1)/3 must be in (0, 8]: f_Q = 1 + 4f' (variance 8) must not be narrower than the noise
+        if(CMAKE_MATCH_1 LESS 1 OR CMAKE_MATCH_1 GREATER 4)
+            message(FATAL_ERROR "ACC_NOISE=${ACC_NOISE}: B must be 1..4 (variance B(B+1)/3 in (0,8])")
+        endif()
         add_definitions(-DACC_NOISE_KIND_OVERRIDE=1 -DACC_NOISE_PARAM_OVERRIDE=${CMAKE_MATCH_1})
     elseif(ACC_NOISE MATCHES "^CBD([0-9]+)$")
+        if(CMAKE_MATCH_1 LESS 1 OR CMAKE_MATCH_1 GREATER 16)
+            message(FATAL_ERROR "ACC_NOISE=${ACC_NOISE}: eta must be 1..16 (variance eta/2 in (0,8])")
+        endif()
         add_definitions(-DACC_NOISE_KIND_OVERRIDE=2 -DACC_NOISE_PARAM_OVERRIDE=${CMAKE_MATCH_1})
     else()
         message(FATAL_ERROR "ACC_NOISE must be TERNARY, UNIFORM<B> or CBD<eta> (got '${ACC_NOISE}')")
@@ -104,13 +136,25 @@ if(AUT_WIDTHS)
     add_definitions(-DAUT_WIDTHS_OVERRIDE=${AUT_WIDTHS})
 endif()
 message(STATUS "Accumulator: ACC_PARAM=${ACC_PARAM} KS_PARAM=${KS_PARAM} ACC_Q=${ACC_Q} ACC_NOISE=${ACC_NOISE} ACC_WIDTHS=${ACC_WIDTHS} AUT_WIDTHS=${AUT_WIDTHS}")
+if(ACC_Q OR ACC_NOISE OR ACC_WIDTHS OR AUT_WIDTHS)
+    message(WARNING "Accumulator parameters overridden (ACC_Q/ACC_NOISE/ACC_WIDTHS/AUT_WIDTHS): "
+                    "check the predicted p_fail in the parameter report and rerun the security estimators")
+endif()
 
 
 option(ENABLE_PROFILE "Enable profiling logs" OFF)
 option(ENABLE_MEMORY_CHECK "Enable memory footprint" OFF)
-option(LEGACY_BOOTSTRAP "Use the original (pre-P0) blind rotation" OFF)
-option(ENABLE_P2 "P2: 2-bit selection with shared decomposition (different key format)" OFF)
-option(P2_DERIVE_K0 "P2: derive K_0 = g - K_1 - K_2 - K_3 instead of storing it (6 noise units per layer)" OFF)
+run_option(LEGACY_BOOTSTRAP OFF)   # use the original (pre-P0) blind rotation
+run_option(ENABLE_P2 OFF)          # P2: 2-bit selection with shared decomposition (different key format)
+run_option(P2_DERIVE_K0 OFF)       # P2: derive K_0 = g - K_1 - K_2 - K_3 instead of storing it (6 noise units per layer)
+if(LEGACY_BOOTSTRAP AND ENABLE_P2)
+    message(FATAL_ERROR "LEGACY_BOOTSTRAP and ENABLE_P2 select different blind rotations; use one")
+endif()
+if(P2_DERIVE_K0 AND NOT ENABLE_P2)
+    message(WARNING "P2_DERIVE_K0 only matters with ENABLE_P2=ON")
+endif()
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0}; "
+               "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 
 if(LEGACY_BOOTSTRAP)
     add_definitions(-DLEGACY_BOOTSTRAP)
