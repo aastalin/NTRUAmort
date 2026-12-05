@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <vector>
 #include <chrono>
 #include <optional>
@@ -150,10 +151,20 @@ inline bool equal(const Poly& a, const Poly& b) {
 //   Random
 //---------------------------
 
+// Every sampler's generator is seeded from 256 bits of std::random_device. The original code
+// seeded each mt19937_64 from one 32-bit value, so the keys and noise of a run came from one of
+// 2^32 streams, open to a seed search whatever the lattice parameters (found in the P3-A review).
+// mt19937_64 is still not a cryptographic generator; this is research code.
+inline std::mt19937_64 make_seeded_rng() {
+    std::random_device rd;
+    std::seed_seq seq{ rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd() };
+    return std::mt19937_64(seq);
+}
+
 inline Poly generate_random_binary(size_t size, uint64_t mod) {
     Poly poly(size, mod);
 
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     std::uniform_int_distribution<int> dist(0, 1);
 
     for( size_t i=0; i<size; i++ ) poly[i] = dist(gen);
@@ -164,14 +175,14 @@ inline Poly generate_random_binary(size_t size, uint64_t mod) {
 // messages of a chain of bootstraps uniform)
 inline Poly generate_random_message(size_t size, uint64_t mod, uint64_t p) {
     Poly poly(size, mod);
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     std::uniform_int_distribution<uint64_t> dist(0, p-1);
     for( size_t i=0; i<size; i++ ) poly[i] = dist(gen);
     return poly;
 }
 
 inline std::vector<uint64_t> random_lut_table(uint64_t p, bool permutation) {
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     std::vector<uint64_t> t(p);
     if( permutation ) {
         for( uint64_t i=0; i<p; i++ ) t[i] = i;
@@ -188,7 +199,7 @@ inline void generate_random_ternary(Poly& poly) {
     const uint64_t mod = poly.mod();
 
     uint64_t* ptr = poly.data();
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
 
     // mapping table： index 0->0, 1->1, 2->-1, 3->0
     const uint64_t map[4] = {0, 1, mod-1, 0};
@@ -208,11 +219,12 @@ inline void generate_sparse_ternary(Poly& poly, uint64_t h) {
     const size_t size = poly.size();
     const uint64_t mod = poly.mod();
     const uint64_t neg_val = mod-1;
+    if( h>size ) throw std::runtime_error("generate_sparse_ternary: weight h larger than the degree");
 
     uint64_t* p = poly.data();
     for( size_t i=0; i<size; i++ ) p[i] = 0;
 
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     std::uniform_int_distribution<int> dist(0, 1);
 
     for( size_t i=0; i<h; i++ ) {

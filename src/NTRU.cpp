@@ -13,7 +13,7 @@ void generate_acc_noise(Poly& poly, const NoiseDist& dist)
         return;
     }
 
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     const uint64_t mod = poly.mod();
     uint64_t* ptr = poly.data();
     const size_t len = poly.size();
@@ -1106,7 +1106,7 @@ void AmortizedScheme::gen_two_key_ksk(double sigma_e, uint64_t base)
     gadget_2k = helper::init_gadget(base, q, 0);
     sigma_2k = sigma_e;
 
-    static std::mt19937_64 gen(std::random_device{}());
+    static std::mt19937_64 gen = make_seeded_rng();
     std::normal_distribution<double> gauss(0.0, sigma_e);
     const int64_t qq = static_cast<int64_t>(q);
 
