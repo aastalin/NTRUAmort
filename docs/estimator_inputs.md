@@ -2,7 +2,7 @@
 
 # Estimator inputs (NOTHING is estimated by this script)
 
-Run every snippet with the ORIGINAL tools and record the outputs with the template in section 3:
+Run every snippet with the ORIGINAL tools and record the outputs with the template in section 4:
 * DvW estimator: `estimator.sage` of https://github.com/WvanWoerden/NTRUFatigue (Sage), unmodified.
 * Lattice Estimator: https://github.com/malb/lattice-estimator (Sage).
 The doc's beta values came from a Python port of the DvW estimator; they are listed for comparison only.
@@ -43,7 +43,7 @@ is Binomial(h, 1/2) rather than exactly h/2. Both have coefficient variance h/n;
 C(n,h)*2^h is larger than the modelled C(n,h)*C(h,h/2). Record this modelling choice with lambda0.
 Error: ternary with P(0) = 1/2, i.e. variance 0.5 = CenteredBinomial(1); m = n samples.
 lambda0 = log2(rop) of the cheapest attack.
-The doc requires lambda0 - delta >= 128 with the exact delta of section 3. ND.SparseTernary changed its
+The doc requires lambda0 - delta >= 128 with the exact delta of section 4. ND.SparseTernary changed its
 positional argument order between versions, so keywords are used.
 
 ```sage

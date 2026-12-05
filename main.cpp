@@ -927,7 +927,9 @@ int main() {
     try {
         return run_experiment();
     } catch( const std::exception& e ) {
-        // e.g. TWO_KEY on a set without room for the switch noise, or an h too small for R_pos
+        // e.g. TWO_KEY on a set without room for the switch noise, or an h too small for R_pos;
+        // flush stdout first so that a combined log keeps the order of events
+        fflush(stdout);
         fprintf(stderr, "%serror: %s%s\n", RED, e.what(), RESET);
         return 1;
     }

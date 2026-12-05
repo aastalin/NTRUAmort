@@ -892,7 +892,7 @@ inline void test_two_key()
     const auto gaps = sparse_key_gaps(sparse_key_positions(s.bs_key()));
     char msg[240];
     // F is ternary with P(0) = 1/2, so its weight is Binomial(n, 1/2): within n/2 +- n/10 except with
-    // probability below 1e-10 for n >= 1024
+    // probability 1.3e-10 at n = 1024 and below 1e-18 for n >= 2048
     snprintf(msg, sizeof(msg), "F dense (weight %zu of %lu, about n/2), f_s sparse (weight %zu = h) and accepted at R_pos=2^%zu",
              wF, static_cast<unsigned long>(n), ws, l_pos);
     check(10*wF > 4*n && 10*wF < 6*n && ws==hamming && sparse_key_accepted(gaps, size_t(1) << l_pos), msg);

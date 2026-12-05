@@ -1397,6 +1397,7 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
         warnings=p.warnings(),
         noise={m: asdict(r) | {"bracket": r.bracket, "E_br": r.E_br, "E_ks": r.E_ks, "E_out": r.E_out,
                                "sigma": r.sigma, "log2_pfail": r.log2_pfail,
+                               "log2_pfail_one_key": log2_pfail(p.q, r.E_out),
                                "log2_pfail_lut": r.log2_pfail_lut(1.0), "log2_pfail_lut_sum2": r.log2_pfail_lut(2.0)}
                for m, r in res.items()},
         counts={"external_products": ext_products_per_msg(p),
@@ -1821,7 +1822,7 @@ def cmd_search(a) -> int:
 def cmd_estimator_inputs(a) -> int:
     dvw = 'combined_attack_prob({q}, {n}, {var}, ntru="circulant", fixed_tours=8)'
     print("# Estimator inputs (NOTHING is estimated by this script)\n")
-    print("Run every snippet with the ORIGINAL tools and record the outputs with the template in section 3:")
+    print("Run every snippet with the ORIGINAL tools and record the outputs with the template in section 4:")
     print("* DvW estimator: `estimator.sage` of https://github.com/WvanWoerden/NTRUFatigue (Sage), unmodified.")
     print("* Lattice Estimator: https://github.com/malb/lattice-estimator (Sage).")
     print("The doc's beta values came from a Python port of the DvW estimator; they are listed for comparison only.\n")
@@ -1855,7 +1856,7 @@ def cmd_estimator_inputs(a) -> int:
     print("C(n,h)*2^h is larger than the modelled C(n,h)*C(h,h/2). Record this modelling choice with lambda0.")
     print("Error: ternary with P(0) = 1/2, i.e. variance 0.5 = CenteredBinomial(1); m = n samples.")
     print("lambda0 = log2(rop) of the cheapest attack.")
-    print("The doc requires lambda0 - delta >= 128 with the exact delta of section 3. ND.SparseTernary changed its")
+    print("The doc requires lambda0 - delta >= 128 with the exact delta of section 4. ND.SparseTernary changed its")
     print("positional argument order between versions, so keywords are used.\n\n```sage")
     print("from estimator import *")
     for n in NS_ALL:
