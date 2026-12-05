@@ -1998,8 +1998,12 @@ def cmd_twokey(a) -> int:
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
             base = paper_params(n) if s2 is None else p1_params(n, s2)
-            for h in (base.h, TWO_KEY_H[n]):
-                ph = replace(base, h=h, msg_bits=a.msg_bits)
+            variants = [(base.h, base.l_pos), (TWO_KEY_H[n], base.l_pos)]
+            acc7, _, tot7 = pacc(n, TWO_KEY_H[n], base.R)
+            if delta_bits(acc7, tot7) > 4:   # the smaller h costs rejection-sampling bits: also try l_pos + 1
+                variants.append((TWO_KEY_H[n], base.l_pos + 1))
+            for h, lp in variants:
+                ph = replace(base, h=h, l_pos=lp, msg_bits=a.msg_bits)
                 acc, _, tot = pacc(n, h, ph.R)
                 for label, model, kw in (("P0", "corrected", {}),
                                          ("P2", "p2", {"odd_ksaut": True, "k0_derived": a.p2_k0_derived})):
@@ -2011,12 +2015,12 @@ def cmd_twokey(a) -> int:
                     doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
                     lp_doc = lp_doc.log2_pfail_lut(1.0) if a.msg_bits > 1 else lp_doc.log2_pfail
-                    rows.append([str(n), acc_name, label, str(h), str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
+                    rows.append([str(n), acc_name, label, f"{h}/{lp}", str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
                                  f"{r.sigma:,.0f}", *cells, f"{doc_sig:.1f} -> 2^{lp_doc:.1f}"])
     print(f"P3-A two keys (base-2 NAF switch, messages Z_{1 << a.msg_bits}). sigma_e: largest switching-key noise "
           f"meeting the p_fail target; 'none' if the one-key set already misses it. Last column: the note's rule of "
           f"thumb V_2k = 2 E_out and the p_fail it gives.")
-    print_table(["n", "acc", "BR", "h", "ext.prod/msg", "delta", "sigma_out", "sigma_e @2^-64", "sigma_e @2^-100",
+    print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", "sigma_e @2^-64", "sigma_e @2^-100",
                  "rule V=2E_out"], rows)
     return 0
 

@@ -106,6 +106,7 @@ add_definitions(-DMSG_BITS=${MSG_BITS})
 run_option(TWO_KEY OFF)
 run_option(TWO_KEY_SIGMA "")
 run_option(HAMMING "")
+run_option(L_POS "")   # position bits l_pos (R_pos = 2^l_pos) of the amortized sets
 if(TWO_KEY)
     if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
         message(FATAL_ERROR "TWO_KEY needs an amortized parameter set")
@@ -138,6 +139,21 @@ if(NOT HAMMING STREQUAL "")
                         "the design note's smaller weights assume the two-key mode")
     endif()
     add_definitions(-DHAMMING_OVERRIDE=${HAMMING})
+endif()
+if(NOT L_POS STREQUAL "")
+    if(NOT L_POS MATCHES "^[1-9][0-9]*$" OR L_POS GREATER 13)
+        message(FATAL_ERROR "L_POS must be an integer in 1..13 (got '${L_POS}')")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "L_POS applies to the amortized parameter sets")
+    endif()
+    # the CMux layer shifts 2^i, i < l_pos, must stay below n: 2^l_pos <= n
+    string(REGEX MATCH "[0-9]+$" _lpos_n "${PARAM}")
+    math(EXPR _lpos_r "1 << ${L_POS}")
+    if(_lpos_r GREATER _lpos_n)
+        message(FATAL_ERROR "L_POS=${L_POS} gives R_pos=${_lpos_r} > n=${_lpos_n}")
+    endif()
+    add_definitions(-DLPOS_OVERRIDE=${L_POS})
 endif()
 
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
@@ -224,7 +240,7 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
     message(WARNING "ENABLE_P2 with the paper accumulator (Q = 925,697): P2 doubles the blind-rotation noise and "
                     "the predicted p_fail misses 2^-64 (n=2048: 2^-48). P2 is meant on top of P1: use ACC_PARAM=VAR8 (or VAR4).")
 endif()
-message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING}; "
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING} L_POS=${L_POS}; "
                "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 
 if(LEGACY_BOOTSTRAP)

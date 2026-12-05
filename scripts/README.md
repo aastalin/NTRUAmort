@@ -67,7 +67,7 @@ NAND：p_fail = erfc((q/16 − 5/4) / sqrt(2 (E_out + V_2k/4)))      LUT：分�
 
 NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out（每個輸出 q/16），獨立的 key switch 雜訊加在這個和上。base 2 不用一般的平衡 digit {−1, 0}：它的平均是 −1/2，乘上固定的 e_l 之後，每個係數會留下隨金鑰而定的偏移（單一金鑰下 RMS 可以差到 ±35%）。NAF 的 digit 在 {−1, 0, 1}、平均 0，W 也從 ℓ/2 降到約 ℓ/3。更大的 base 一樣有這個問題，而且最高位 digit 很不均勻（平均可到 −B/4），所以程式只用 base 2。
 
-`twokey` 對每個 n、accumulator 組、blind rotation 和 h（論文的 h 與文件的 35／26／23），列出達到 2^-64 和 2^-100 時 σ_e 的上限、對應的 q/σ_e，以及文件的經驗法則（V_2k = 2·E_out）會得到的 p_fail。`delta` 欄是 rejection sampling 的 δ，h 變小時會變大。
+`twokey` 對每個 n、accumulator 組、blind rotation 和 h（論文的 h 與文件的 35／26／23），列出達到 2^-64 和 2^-100 時 σ_e 的上限、對應的 q/σ_e，以及文件的經驗法則（V_2k = 2·E_out）會得到的 p_fail。`delta` 欄是 rejection sampling 的 δ，h 變小時會變大；δ 超過 4 bit 時（n=2048、h=35），另外列一行 ℓ_pos + 1 的結果（C++ 用 `-DL_POS=` 設定）。
 
 q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相加而成：輸出直接當輸入時 κ = 1，兩個輸出相加（例如 p = 4 時用 a + b 做二輸入閘）時 κ = 2。`lut` 對每個 n、accumulator 組（paper、VAR2／4／8）、blind rotation（P0 用修正版模型，P2 用 P2 模型並把奇數層的 E_ksaut 算一次，和 C++ 相同）和 p，列出目前 KS gadget 下的 σ 與 p_fail，以及達到 2^-64、2^-100 所需最短的 KS gadget，和它相對二元版本的每 message 成本。k = 1 那幾列用 NAND 的公式。
 

@@ -47,7 +47,11 @@ struct NoiseDist {
 #else
     static uint64_t hamming = 78;
 #endif
+#ifdef LPOS_OVERRIDE
+    static size_t   l_pos = LPOS_OVERRIDE;   // cmake -DL_POS= (default 6)
+#else
     static size_t   l_pos = 6;
+#endif
     #define PAPER_AUT_WIDTHS 2,2,2,2,2,2,2,2,2,2   // B_aut = 4
 
 #elif defined(CONFIG_AMORTIZED_2048)
@@ -67,7 +71,11 @@ struct NoiseDist {
 #else
     static uint64_t hamming = 46;
 #endif
+#ifdef LPOS_OVERRIDE
+    static size_t   l_pos = LPOS_OVERRIDE;   // cmake -DL_POS= (default 7)
+#else
     static size_t   l_pos = 7;
+#endif
     #define PAPER_AUT_WIDTHS 3,3,3,3,3,3,3         // B_aut = 8
 
 #elif defined(CONFIG_AMORTIZED_4096)
@@ -87,7 +95,11 @@ struct NoiseDist {
 #else
     static uint64_t hamming = 32;
 #endif
+#ifdef LPOS_OVERRIDE
+    static size_t   l_pos = LPOS_OVERRIDE;   // cmake -DL_POS= (default 9)
+#else
     static size_t   l_pos = 9;
+#endif
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 
 #elif defined(CONFIG_AMORTIZED_8192)
@@ -107,7 +119,11 @@ struct NoiseDist {
 #else
     static uint64_t hamming = 26;
 #endif
+#ifdef LPOS_OVERRIDE
+    static size_t   l_pos = LPOS_OVERRIDE;   // cmake -DL_POS= (default 10)
+#else
     static size_t   l_pos = 10;
+#endif
     #define PAPER_AUT_WIDTHS 4,4,4,4,4             // B_aut = 16
 
 #elif defined(CONFIG_NATIVE_1024)

@@ -477,6 +477,9 @@ Poly NativeScheme::bootstrapping(Poly& ct)
 
 AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
 {
+    // the CMux layers shift by 2^i, i < l_pos: every shift must stay below n
+    if( l_pos<1 || (size_t(1) << l_pos) > n ) throw std::runtime_error("l_pos must satisfy 1 <= l_pos and 2^l_pos <= n");
+    if( hamming<1 || hamming>n ) throw std::runtime_error("the sparse-key weight h must be in [1, n]");
     ntt_tab.init(*engine_Q, N, Q);
 
     T_ntt.assign(N, 0);
