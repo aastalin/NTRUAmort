@@ -356,7 +356,7 @@ n=2048 和 4096 的加速來自 accumulator 從 L5 降到 L4（每個 message �
 - 表中的「報表」三個數字（σ、σ_e、σ_e = 1 時的 p_fail）和 KSK，都和上一個表的 [Mod] 值到印出的位數相同。
 - 多跑一次 n=2048、8 組金鑰（`FAIL_KEYS=8 FAIL_TRIALS=16`，32,768 個樣本）：合併 r 0.9817（SE 0.0038），每組金鑰 0.975–0.987；`[ext KS] pipeline` 1.002（每組金鑰 0.990–1.013，平均 ÷ 模型都在 ±0.024 以內）；two-key switch 1.002；0 個錯誤輸出；claim gate 0.9894 ≤ 1.0090，PASS。上表 n=2048 的 1.027 是兩組金鑰下的抽樣起伏。
 - 對照：key switch 還在 q 的預設 build，同一個 probe 只列出、不判斷。n=2048 VAR8 P2（`FIXED_SEED=7`，兩組金鑰）量到 0.958，兩組金鑰的平均是模型 σ 的 +0.226 和 +0.008 倍；n=2048 論文參數是 1.009，平均 +0.306、+0.232 倍。這就是 base 4 digit（平均 −1/2）留下的每把金鑰偏移；升高模數後，平均都在 ±0.024 倍以內。
-- 時間（開發機，`BENCH_ITERS=2`，和今天 n=2048 的 2-bit 對等設定交錯跑 3 對；沒有 taskset）：對等設定 3.63／3.50／3.45 ms，preset 2.93／2.78／2.94 ms（每個 message），成對的比值 0.807／0.793／0.853，中位數 ×0.81，和模型的 ×0.82 一致。這台 VM 的抖動有 ±10–20%，只能看倍數。
+- 時間（開發機，`BENCH_ITERS=2`，和今天 n=2048 的 2-bit 對等設定交錯跑 3 對；沒有 taskset）：對等設定 3.63／3.50／3.45 ms，preset 2.93／2.78／2.94 ms（每個 message），成對的比值 0.807／0.793／0.853，中位數 ×0.81，和模型的 ×0.82 一致。這台 VM 的抖動有 ±10–20%，只能看倍數。固定 core、更多對的量測見本節最後的「VM 計時 [M]」。
 - 這幾次只檢查變異數和模型，看不到 2^-120 的尾端：claim gate 的 PASS 表示實測 RMS 加兩個標準誤沒有超過宣稱值對應的 r_max，不代表 p_fail 已經驗證到 2^-120。
 - 正式宣稱前，請照上面的指令用 `FAIL_KEYS=16` 重跑（合併的標準誤約 0.1–0.2%）。
 
@@ -397,6 +397,32 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - 整份輸出和 a5be0ac 比（`FIXED_SEED=7`，計時的數字不算）：n=2048 VAR8 P2 的 BOOTSTRAP 和 FAILURE_PROBABILITY（`FAIL_TRIALS=4 FAIL_KEYS=2`），以及論文參數 P0、2-bit LUT、two-key、對等設定、LEGACY，原本的每一行都按順序保留，只多出新的行；`CIPHERTEXT_HASH`、`FAILURE_HASH` 相同。
 - `noise_model.py tables` 和 5 組現有設定的 `eval --param-h include/Param.h` 輸出，和 a5be0ac 逐字相同；`selftest` 原有的檢查行不變，只多了 R4-1 的檢查（見上面的 Python 對照；C++ 那個 commit 時 `selftest` 也還逐字相同）。
 - CMake：`KS_QBITS` 沒有 `TWO_KEY`、配 `KS_PARAM=SHORT`、21／31／abc、b = 26 配 `KS_BQ=4 KS_DROP=4`（l′ = 11）、`KS_DROP` ≥ b、native 參數組、n=8192 配 b = 22（Q′ < q）、`ACC_Q` 等於 Q′，都會報錯；兩種警告各自出現；選項不會留在 cache。另外 `ENABLE_PROFILE`（Q′ 上的 transform 算在 base ring：每次 bootstrap N·l′ + 1 = 3,073 次，每個 message 1.5 次）、`ENABLE_MEMORY_CHECK`（KSK 24.00 MB）、LEGACY 加升高模數（解密 PASS）和 native 參數組都編譯、執行過。
+
+**VM 計時 [M]**（這台 4 vCPU 的開發 VM。下面是同一台 VM 上成對量測的比值，不是論文數字；論文要用的時間只能來自使用者在 c8a 上的執行：`BENCH_ITERS=100`、固定 core、交錯）：
+
+- 方法：程式是 7010691，`-DSELECTED_FUNC=BOOTSTRAP`。用 `taskset -c 2 nice -n 10` 執行，對等設定和 preset 成對交錯，順序 AB、BA、AB…。每次執行取報表的 `Amortized`（每個 message 的時間），比值是同一對裡的 preset ÷ 對等設定。所有執行的解密都是 PASS。
+- 同一次執行裡的幾次 bootstrap 可以差 ±20%，同一個 binary 前後兩次執行也會差到 20%，所以只比成對的比值。
+
+| n | 成對數（`BENCH_ITERS`） | 對等設定（ms／message，中位數） | preset（ms／message，中位數） | preset ÷ 對等設定：中位數（最小–最大） | 模型 [Mod] |
+| --- | --- | --- | --- | --- | --- |
+| 2048 | 10（5） | 3.38 | 2.84 | ×0.830（0.734–0.903） | ×0.82 |
+| 4096 | 6（3） | 3.12 | 2.46 | ×0.804（0.753–0.872） | ×0.82 |
+| 8192 | 3（2） | 2.21 | 2.47 | ×1.148（1.011–1.175）；另加 4 對，7 對合計 ×1.115（1.011–1.175） | ×1.0 |
+
+- n=8192 的 preset 在每一對都比較慢。對照組是 key switch 仍在 q、但用兩把金鑰（對等設定加 `-DTWO_KEY=ON`），各 4 對：兩把金鑰 ÷ 一把金鑰 ×1.073（0.977–1.147），preset ÷ 兩把金鑰在 q ×0.988（0.934–1.134）。所以在 Q′ 做 key switch 本身和模型一樣不改變速度，多出來的時間跟著 two-key 模式（P3-A）[Inf]。兩者的 transform 和乘加次數完全相同，profile 裡變慢的是主迴圈的 transform 段（+7.7%）；第二輪已經記錄過同樣的現象（第 5 節「第二輪時間量測的說明」）。
+- 預設路徑沒有變慢：n=2048 對等設定，7010691 ÷ 970a43f，6 對（`BENCH_ITERS=3`）×1.007（0.920–1.145）。
+
+計數（`ENABLE_PROFILE`，不隨金鑰改變；每次 bootstrap 的精確次數是另外把 profile 的計數器在程式結束時印出來，這段程式沒有放進 repository）、extKS 段的時間（profile 每組 3 次，n=8192 4 次，取中位數）、大小（報表的 sizes 行）和產生金鑰的時間（報表的 `KeyGen`）。每格左邊是對等設定，右邊是 preset：
+
+| n | external KS 的 n 點 transform（每次 bootstrap） | 主迴圈 N 點 transform（每個 message） | 長度 N 的乘加（每個 message） | extKS 段（µs／message） | KSK | 全部金鑰 | 產生金鑰（ms，中位數；成對比值） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2048 | 8,193 → 3,073 | 920 → 736 | 3,864.2 → 3,128.2 | 52.9 → 34.3 | 64 → 24 MiB | 112.52 → 63.12 MiB | 246.5 → 175.0（×0.70） |
+| 4096 | 5,121 → 2,049 | 800 → 640 | 3,328.1 → 2,688.1 | 53.3 → 32.8 | 80 → 32 MiB | 122.50 → 66.66 MiB | 235.4 → 182.5（×0.78） |
+| 8192 | 6,145 → 2,049 | 624 → 624 | 2,294.5 → 2,294.5 | 62.7 → 35.5 | 192 → 64 MiB | 220.47 → 93.91 MiB | 437.2 → 246.8（×0.57，7 對） |
+
+- transform 次數和設計（design_ks 第 6 節）的模型完全相同：key switch 是 N·l + 1（preset 的 l′ = 3／2／2），主迴圈是 L5 → L4 的 920 → 736、800 → 640。two-key 的 F → f_s switch 另外每次 bootstrap 用 21／22／24 個 n 點 transform（bit_width(q−1) + 1）。主迴圈的 external product 數不變（每個 message 184.5／160.25／157.75 個），L5 → L4 少的是每個 external product 的 transform（5 → 4）和乘加。
+- extKS 段也包含 n 個 accumulator 從 Q 換到 q 或 Q′ 的 modulus switch。每個 message 省 19／20／27 µs，是一個 message 的 0.5–1.2%；n=2048、4096 的加速幾乎都來自主迴圈。
+- KSK 和全部金鑰和設計（design_ks 5.2）的數字相同（64 → 24、80 → 32、192 → 64 MiB；112.5 → 63.1、122.5 → 66.7、220.5 → 93.9 MiB）。`ENABLE_MEMORY_CHECK` 量到的 KSK 是公式加 24 bytes，全部金鑰 112.98 → 63.50、122.90 → 66.99、220.74 → 94.18 MiB。產生金鑰變快主要是因為 KSK 變小（N·l′ 列）；n=2048、4096 的 BSK 也從 L5 變成 L4。
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
