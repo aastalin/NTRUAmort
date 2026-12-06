@@ -212,7 +212,8 @@ inline void reduce_row(uint64_t* out, const uint64_t* acc, size_t len, const Laz
 //   APPROX_KS   the external key switch's gadget: drop > 0 low bits dropped, rounded half up,
 //               uniform base. Built by init_gadget(B, mod, drop > 0). Only gadget_decomposition().
 //   APPROX_ACC  an approximate accumulator gadget (mean-zero rounding; not built yet). Refused by
-//               fold_key() and gadget_decomposition().
+//               fold_key() and gadget_decomposition(). Its consumer is gadget_decompose_raw() with
+//               j0 = 0, which refuses it too until the mean-zero rounding is implemented there.
 // Default member initialisers: a default-constructed gadget is empty (L = 0), never garbage.
 struct Gadget {
     enum Kind : uint8_t { EXACT = 0, APPROX_KS = 1, APPROX_ACC = 2 };
@@ -446,6 +447,10 @@ inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len,
     if( g.kind==Gadget::APPROX_KS ) {
         throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + " is the external key switch's "
                                  "approximate gadget (dropped bits, rounded half up): use gadget_decomposition()");
+    }
+    if( g.kind==Gadget::APPROX_ACC ) {
+        throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": the mean-zero rounding of approximate "
+                                 "accumulator gadgets is not implemented yet; only exact gadgets are decomposed here");
     }
     if( g.kind!=Gadget::EXACT || g.drop ) {
         throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": only exact gadgets are decomposed here");

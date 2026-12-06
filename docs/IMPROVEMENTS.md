@@ -250,7 +250,7 @@ python3 scripts/noise_model.py twokey
 這一步不改變任何預設輸出：沒有新選項時，金鑰、密文和報表上原有的每一行都和 970a43f 相同，只多了新的行。
 
 - **逐位元比對的工具**：`FIXED_SEED`、`CIPHERTEXT_HASH`／`FAILURE_HASH` 兩行、執行結束時印出的 `BITID` 行，以及 `scripts/bitid.sh`（用法見 `scripts/README.md`）。
-- **Gadget 的種類**：`helper::Gadget` 多了 `kind`（`EXACT`、`APPROX_KS`、`APPROX_ACC`），每個欄位都有預設值（預設建構的 gadget 是空的，`L = 0`，不再是未初始化的值），另有 `rows()`、`j0()`、`fwd()`。`init_gadget` 在有捨去位元時產生 `APPROX_KS`（external key switch 的 gadget），沒有時和 `init_gadget_widths` 一樣是 `EXACT`。`fold_key` 只接受 `EXACT`；`gadget_decompose_raw` 拒絕 `APPROX_KS`；`gadget_decomposition` 拒絕 `APPROX_ACC`（之後的步驟才會產生），錯誤訊息寫出 gadget 和原因。
+- **Gadget 的種類**：`helper::Gadget` 多了 `kind`（`EXACT`、`APPROX_KS`、`APPROX_ACC`），每個欄位都有預設值（預設建構的 gadget 是空的，`L = 0`，不再是未初始化的值），另有 `rows()`、`j0()`、`fwd()`。`init_gadget` 在有捨去位元時產生 `APPROX_KS`（external key switch 的 gadget），沒有時和 `init_gadget_widths` 一樣是 `EXACT`。`fold_key` 只接受 `EXACT`；`gadget_decompose_raw` 拒絕 `APPROX_KS`；`gadget_decomposition` 拒絕 `APPROX_ACC`（之後的步驟才會產生），錯誤訊息寫出 gadget 和原因。`APPROX_ACC` 之後要交給 `gadget_decompose_raw`（j0 = 0）分解，但零平均的捨入還沒實作，所以目前它也拒絕 `APPROX_ACC`，等實作捨入的步驟再開放。
 - **雜訊模型的輸入**：`noise::ModelInputs` 和 `noise::budget(const ModelInputs&)`；原本按位置傳參數的 `budget(...)` 變成轉呼叫，算出的數字逐位元相同（對 7,776 組輸入比對過）。`main.cpp` 的 `build_model()` 是唯一填這個結構的地方。
 - **固定的產生金鑰順序**：`main.cpp` 的 `keygen_amortized()`（BOOTSTRAP、FAILURE_PROBABILITY、MEMORY_CHECK）和測試都走 `include/NTRU.h` 的 `gen_amortized_keys()`，抽亂數的順序和原本相同。
 - **FAILURE_PROBABILITY 的回報**（只多出新的行）：
@@ -272,7 +272,7 @@ python3 scripts/noise_model.py twokey
 | `[lazy]` | Reducer 的邊界值加上每個模數 4M 個隨機值；內積 kernel 在 L = 1..11（有／沒有加項、in-place）正確；P2 的累加 kernel 在 L = 1..12 正確 |
 | `[ep]` | `ep_ntt` 和原本的 external product、`autKeySwitching` 逐位元相同；折疊後展開可以還原 |
 | `[extKS]` | 延後取模的 external key switch，和原本逐項取模的版本逐位元相同（兩者讀同一份 32-bit 金鑰）；R4-0：輸入的每一列只用 const 方式讀取，NTT 旗標不會被清掉 |
-| `[gadget]` | R4-0：預設建構的 gadget 是空的；各 gadget 的種類（external KS 是 `APPROX_KS`，accumulator 和 automorphism 是 `EXACT`）；`fold_key`、`gadget_decompose_raw` 拒絕 `APPROX_KS`，`gadget_decomposition`、`fold_key` 拒絕 `APPROX_ACC`，錯誤訊息寫出 gadget；寬度不夠時的錯誤訊息指出 `-DAUT_WIDTHS`／`-DACC_WIDTHS` |
+| `[gadget]` | R4-0：預設建構的 gadget 是空的；各 gadget 的種類（external KS 是 `APPROX_KS`，accumulator 和 automorphism 是 `EXACT`）；`fold_key`、`gadget_decompose_raw` 拒絕 `APPROX_KS`，`gadget_decomposition`、`fold_key` 拒絕 `APPROX_ACC`（`gadget_decompose_raw` 在零平均捨入實作之前也拒絕），錯誤訊息寫出 gadget；寬度不夠時的錯誤訊息指出 `-DAUT_WIDTHS`／`-DACC_WIDTHS` |
 | `[boot]` | 同一組金鑰和輸入下，每個 sign step、每個 CMux 層之後，全部 n 個 accumulator 都和原本實作逐位元相同；最後的密文相同；解密正確 |
 | `[p2]` 單層 | 每個 2-bit 層、每個 digit 值：每個輸出（含繞回的）的 phase 等於被選中候選的 phase 加上雜訊；每層雜訊 σ 對模型（4 或 6 個單位）的比值在 0.85–1.05 之間 |
 | `[p2]` 邊界 | 每個同餘類只有 4 個 source（n=1024、4096 是 8 個）時的 scatter；奇數最後一層的 1-bit CMux（移位 2^(ℓ_pos−1)，繞回走 ksk_aut） |

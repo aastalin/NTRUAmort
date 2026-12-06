@@ -208,10 +208,14 @@ inline void test_gadget_kinds(AmortizedScheme& scheme)
     Gadget acc = gQ;   // no APPROX_ACC gadget is built yet: relabel a copy to check the refusals
     acc.kind = Gadget::APPROX_ACC;
     std::vector<Poly> vec = create_poly_vector(acc.L, N, Q);
+    std::vector<uint64_t> raw_acc(acc.L*N), tmp_acc(N), src_acc(N, 1);
     check(throws_with([&]{ helper::gadget_decomposition(vec, Poly(N, Q), acc); }, "APPROX_ACC gadget")
           && throws_with([&]{ AmortizedScheme::fold_key(vec, acc, Q, true); }, "APPROX_ACC gadget")
+          && throws_with([&]{ helper::gadget_decompose_raw(raw_acc.data(), src_acc.data(), N, Q, acc, 0, tmp_acc.data()); },
+                         "APPROX_ACC gadget")
           && acc.j0()==0 && acc.fwd()==acc.L,
-          "APPROX_ACC: refused by gadget_decomposition and fold_key; all L digits forward-transformed");
+          "APPROX_ACC: refused by gadget_decomposition and fold_key, and by gadget_decompose_raw until its mean-zero "
+          "rounding exists; all L digits forward-transformed");
 
     // widths that do not cover log2 Q: the error names the CMake option
     AmortizedScheme t;
