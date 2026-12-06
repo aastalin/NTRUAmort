@@ -1,4 +1,4 @@
-<!-- 由 python3 scripts/noise_model.py estimator-inputs 產生：必修項目 2、3 與 P3-A 要用的輸入與紀錄樣板。用原版 estimator 跑完後，把結果填進第 4 節的表格。 -->
+<!-- 由 python3 scripts/noise_model.py estimator-inputs 產生：必修項目 2、3、P3-A 與 R4-1（S4、σ_e = 1 的 f_s）要用的輸入與紀錄樣板。用原版 estimator 跑完後，把結果填進第 4 節的表格；R4-1 的結果填進第 5.4 節。 -->
 
 # Estimator inputs (NOTHING is estimated by this script)
 
@@ -174,6 +174,7 @@ combined_attack_prob(268369921, 4096, 0.5, ntru="circulant", fixed_tours=8)   # 
 combined_attack_prob(536690689, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=29 (log2 Q'=29.000)
 combined_attack_prob(1073692673, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=30 (log2 Q'=30.000)
 combined_attack_prob(4079617, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=22 (log2 Q'=21.960)
+#   no need to run the line above: Q' <= q = 5767169 at n=8192, so CMake, set_ks_modulus() and noise_model.py refuse KS_QBITS=22 there
 combined_attack_prob(8273921, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=23 (log2 Q'=22.980)
 combined_attack_prob(16760833, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=24 (log2 Q'=23.999)
 combined_attack_prob(33538049, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=25 (log2 Q'=24.999)

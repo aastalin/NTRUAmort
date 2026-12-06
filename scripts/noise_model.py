@@ -1731,7 +1731,8 @@ def cmd_eval(a) -> int:
         c, lp = claim["claim"], claim["log2_pfail"]
         print(f"claim (--p-fail-claim, CMake P_FAIL_CLAIM): p_fail <= 2^{c:g} per output; the {claim['model']} model "
               f"gives 2^{lp:.1f}" + ("" if claim["claim_met"] else ", above the claim"))
-        print(f"claim margin: the model's 2^{lp:.1f} is {'at or below' if claim['margin_met'] else 'above'} "
+        gap = "" if claim["margin_met"] else f"{lp - (c - 2):.3g} bit "   # main.cpp: %.1f alone can round to c - 2
+        print(f"claim margin: the model's 2^{lp:.1f} is {gap}{'at or below' if claim['margin_met'] else 'above'} "
               f"2^{c - 2:g} = claim - 2 (2-bit margin {'met' if claim['margin_met'] else 'NOT met'})")
 
     schemes = ["legacy", "p0a"] + (["p2"] if a.p2 else [])
@@ -2236,6 +2237,9 @@ def estimator_inputs_s4(tab: KsTable, dvw: str, hdr) -> None:
     for n in NS_DOC:
         for b, Qk in sorted(tab.mod.items()):
             print(f"{dvw.format(q=Qk, n=n, var=0.5)}   # S4 n={n} KS_QBITS={b} (log2 Q'={math.log2(Qk):.3f})")
+            if Qk <= paper_params(n).q:   # kept from the design grid (design_ks 7.2), but not a usable configuration
+                print(f"#   no need to run the line above: Q' <= q = {paper_params(n).q} at n={n}, so CMake, "
+                      f"set_ks_modulus() and noise_model.py refuse KS_QBITS={b} there")
     print("# contingency (TWO_KEY_DIST=CBD<eta>: F and KSK error both variance eta/2), n=2048 only; only if S4 fails at")
     print("# n=2048 (design_ks 5.4); TWO_KEY_DIST is not implemented")
     for var in S4_CONTINGENCY:
@@ -2339,6 +2343,25 @@ def ks_base_params(p: Params, a) -> Params:
     return p
 
 
+def ks_ns(a) -> tuple[list[int], list[str]]:
+    """lut/twokey: the n to tabulate (--n, else every documented n) and a note per n left out. R4-1:
+    without --n, an n that cannot take --ks-qbits b (n=8192 with b=22: Q' <= q) is left out with a
+    note instead of stopping the command; when no n can take it, that error stops the command."""
+    if a.n or not a.ks_qbits:
+        return ([a.n] if a.n else list(NS_DOC)), []
+    ns, notes, first = [], [], None
+    for n in NS_DOC:
+        try:
+            ks_base_params(replace(paper_params(n), tk_sigma=1.0), a)
+            ns.append(n)
+        except InputError as e:
+            first = first or e
+            notes.append(f"R4-1: n={n} left out: {e}")
+    if not ns:
+        raise first
+    return ns, notes
+
+
 def ks_header(a, ns) -> str:
     """lut/twokey: one line describing the raised key switch of --ks-qbits ('' at q)."""
     if not a.ks_qbits:
@@ -2358,7 +2381,7 @@ def cmd_lut(a) -> int:
     kappa outputs summed, plus the rounding of the input to Z_2N).  R4-1 --ks-qbits b: the key
     switch at Q' (gadget at Q', searched over bases 2..1024 with l' <= 4) with two keys at the
     floor sigma_e = 1."""
-    ns = [a.n] if a.n else list(NS_DOC)
+    ns, notes = ks_ns(a)
     bits = parse_int_list(a.msg_bits) if a.msg_bits else [1, 2, 3]
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
@@ -2393,6 +2416,8 @@ def cmd_lut(a) -> int:
           f"per message, relative to the binary scheme with the preset KS gadget on the same set."
           + ks_header(a, ns) + (" Two keys at the floor sigma_e = 1 (p_fail with the switch); searched gadgets at Q': "
                                 f"bases 2..1024, l' <= {KS_MAX_L_RAISED}." if raised else ""))
+    for note in notes:
+        print(note)
     print_table(["n", "acc", "BR", "p", "sigma", "threshold",
                  "KS at Q' (B',l',drop') log2 p_fail" if raised else "preset KS (B,l_q,drop) log2 p_fail",
                  *(f"for 2^{t:g}" for t in targets)], rows)
@@ -2412,7 +2437,7 @@ def cmd_twokey(a) -> int:
     base 2), the q/sigma_e it gives the sparse key, and the doc's rule of thumb (V_2k = 2 E_out).
     R4-1 --ks-qbits b: the external key switch at Q' (gadget at Q': Param.h's default or --Bq/--drop);
     sigma_e is printed with two decimals and the last column is p_fail at the floor sigma_e = 1."""
-    ns = [a.n] if a.n else list(NS_DOC)
+    ns, notes = ks_ns(a)
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
     rows = []
@@ -2448,6 +2473,8 @@ def cmd_twokey(a) -> int:
           + ("Column 'rule V=2E_out'" if raised else "Last column") + ": the note's rule of thumb V_2k = 2 E_out and "
           "the p_fail it gives." + (" Last column: p_fail with the switch at the floor sigma_e = 1." if raised else "")
           + ks_header(a, ns))
+    for note in notes:
+        print(note)
     print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", *(f"sigma_e @2^{t:g}" for t in targets),
                  "rule V=2E_out", *(["p_fail @sigma_e=1"] if raised else [])], rows)
     return 0
