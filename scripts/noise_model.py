@@ -18,6 +18,11 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   input to Z_2N), and the external key-switch gadget each p needs (`lut`)
 * P3-A (two keys): the noise V_2k of the F -> f_s switch (NAF digits for base 2), its place in
   the failure probability, and the largest sigma_e each set allows (`twokey`)
+* R4-1 (two keys, external key switch at a raised modulus Q' under F): the accumulators are switched
+  Q -> Q', the key switch runs at Q' with a gadget at Q', the n-ring result is switched Q' -> q
+  (eval/lut/twokey --ks-qbits b). Q' and the default gadget come from include/Param.h
+  (ks_mod_for_bits / ks_default_base / ks_default_drop), the one source of truth; `estimator-inputs`
+  lists the new instance S4 (F at Q') and f_s at the floor sigma_e = 1
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -59,6 +64,9 @@ MIB = 1 << 20
 NS_DOC = (2048, 4096, 8192)        # parameter sets kept by the doc
 NS_ALL = (1024, 2048, 4096, 8192)  # including n = 1024 (P0-C table only)
 KS_BASES = (2, 4, 8, 16, 32)       # external key-switch gadget bases considered
+KS_BASES_RAISED = KS_BASES + (64, 128, 256, 512, 1024)   # R4-1: bases of a gadget at Q' (CMake KS_BQ: 2..1024)
+KS_MAX_L_RAISED = 4                # R4-1: CMake refuses a gadget at Q' with more digits (l' <= 4)
+V_F = 0.5                          # R4-1: variance of the dense user key F (ternary, P(0) = 1/2)
 
 
 class InputError(ValueError):
@@ -237,7 +245,8 @@ def ntt_primes_below(m: int, x: int, k: int) -> list[int]:
 @dataclass(frozen=True)
 class Params:
     """A complete parameter set.  Accumulator and automorphism gadgets are digit widths
-    (bits, low to high); the external key-switch gadget is (B_q, drop_q) as in the C++ code."""
+    (bits, low to high); the external key-switch gadget is (B_q, drop_q) as in the C++ code,
+    at q, or at Q' = ks_mod when ks_qbits is set (R4-1)."""
 
     name: str
     n: int                       # base ring dimension
@@ -255,14 +264,29 @@ class Params:
     sigma2: float = SIGMA2_BASE
     msg_bits: int = 1            # P3-C: messages in Z_p, p = 2^msg_bits (1 = the binary scheme)
     tk_sigma: float = 0.0        # P3-A: noise sigma_e of the F -> f_s switching key (0 = one key; base 2, NAF)
+    ks_qbits: int = 0            # R4-1: external key switch at Q' = ks_mod_for_bits(b) under F (0: at q); two keys only
+    v_F: float = V_F             # R4-1: variance of F (the Q' -> q rounding multiplies F)
 
     @property
     def p_msg(self) -> int:
         return 1 << self.msg_bits
 
     @property
+    def ks_mod(self) -> int:
+        """Modulus of the external key switch: q, or (R4-1) Q' = ks_mod_for_bits(ks_qbits) of
+        include/Param.h (the table is read from there, see ks_table())."""
+        if not self.ks_qbits:
+            return self.q
+        tab = ks_table()
+        if self.ks_qbits not in tab.mod:
+            raise InputError(f"ks_qbits = {self.ks_qbits} is not in the Q' table of {tab.path} "
+                             f"(b = {min(tab.mod)}..{max(tab.mod)})")
+        return tab.mod[self.ks_qbits]
+
+    @property
     def l_q(self) -> int:
-        return gadget_len(self.q, self.Bq, self.drop_q)
+        """Digits of the external key-switch gadget, at ks_mod (l' at Q' in raised mode)."""
+        return gadget_len(self.ks_mod, self.Bq, self.drop_q)
 
     @property
     def L_Q(self) -> int:
@@ -287,12 +311,17 @@ class Params:
         return divmod(self.bits, 2)
 
     def describe(self) -> str:
+        ks = (f"(B_q,l_q,drop)=({self.Bq},{self.l_q},{self.drop_q})" if not self.ks_qbits else
+              f"KS at Q'={self.ks_mod:,} (KS_QBITS={self.ks_qbits}): (B',l',drop')=({self.Bq},{self.l_q},{self.drop_q})")
         return (f"n={self.n} q={self.q:,} h={self.h} l_pos={self.l_pos} (R_pos={self.R}) | "
                 f"N={self.N} Q={self.Q:,} s2={self.s2:g} acc={fmt_widths(self.acc_widths)} "
-                f"aut={fmt_widths(self.aut_widths)} | (B_q,l_q,drop)=({self.Bq},{self.l_q},{self.drop_q})")
+                f"aut={fmt_widths(self.aut_widths)} | " + ks)
 
     def warnings(self) -> list[str]:
         out, qbits = [], (self.Q - 1).bit_length()
+        if self.ks_qbits and self.l_q > KS_MAX_L_RAISED:
+            out.append(f"gadget at Q' (B',l',drop')=({self.Bq},{self.l_q},{self.drop_q}) has more than {KS_MAX_L_RAISED} "
+                       f"digits: CMake refuses it (with KS_QBITS, KS_BQ/KS_DROP are the gadget at Q', not at q)")
         if sum(self.acc_widths) < qbits:
             out.append(f"accumulator gadget {fmt_widths(self.acc_widths)} covers {sum(self.acc_widths)} < {qbits} bits of Q")
         if sum(self.aut_widths) < qbits:
@@ -317,12 +346,34 @@ class Params:
             raise InputError(f"need l_pos >= 0 (got {self.l_pos})")
         if min(self.s2, self.v, self.sigma2) < 0:
             raise InputError(f"variances must be >= 0 (got s2={self.s2:g}, v={self.v:g}, sigma2={self.sigma2:g})")
+        if self.v_F < 0:
+            raise InputError(f"the variance v_F of F must be >= 0 (got {self.v_F:g})")
         if not 1 <= self.msg_bits or self.p_msg > self.N // 2:
             raise InputError(f"need 1 <= msg_bits and p = 2^msg_bits <= N/2 (got msg_bits={self.msg_bits})")
         for what, ws in (("accumulator", self.acc_widths), ("automorphism", self.aut_widths)):
             if not ws or min(ws) < 1:
                 raise InputError(f"{what} gadget needs at least one digit, every width >= 1 (got {ws})")
+        if self.ks_qbits:
+            self.check_raised()
         self.l_q                     # raises ValueError for a bad external KS gadget (B_q, drop)
+        if self.ks_qbits and not self.tk_sigma > 0:
+            raise InputError(f"the raised key switch (ks_qbits = {self.ks_qbits}) needs two keys (tk_sigma > 0): with one "
+                             "key the KSK would put the sparse key at Q', a modulus no estimate covers (design_ks 7.5)")
+
+    def check_raised(self) -> None:
+        """R4-1: Q' must be in the table and pass AmortizedScheme::set_ks_modulus (prime, = 1 mod 2n,
+        q < Q' <= 2^30); the table guarantees the prime."""
+        tab = ks_table()
+        if self.ks_qbits not in tab.mod:
+            raise InputError(f"ks_qbits = {self.ks_qbits} is not in the Q' table of {tab.path} "
+                             f"(b = {min(tab.mod)}..{max(tab.mod)})")
+        Qk = tab.mod[self.ks_qbits]
+        if not self.q < Qk <= 1 << 30:
+            raise InputError(f"Q' = {Qk:,} (ks_qbits = {self.ks_qbits}) must lie in (q, 2^30] = ({self.q:,}, 2^30] "
+                             "(AmortizedScheme::set_ks_modulus)")
+        if Qk % (2 * self.n) != 1:
+            raise InputError(f"Q' = {Qk:,} is not = 1 mod 2n = {2 * self.n}: no n-point NTT "
+                             "(AmortizedScheme::set_ks_modulus)")
 
 
 @dataclass(frozen=True)
@@ -419,6 +470,13 @@ class Noise:
     p: int = 2            # P3-C message modulus
     E_round: float = 0.0  # P3-C: rounding of the input phase to Z_2N, (q/2N)^2 h/12
     V_2k: float = 0.0     # P3-A: noise of the F -> f_s switch of the bootstrap input
+    # R4-1: external key switch at q_ks = Q' (0: at q). E_ms, E_ks_gadget and E_ks_round above are then
+    # the raised terms (true rounding variances, all at the scale of q): E_ms = E_ms1 + E_ms2,
+    # E_ks_gadget = (q/Q')^2 n N l' gamma2(w') sigma^2, E_ks_round = (q/Q')^2 N 4^drop'/12 fv
+    q_ks: int = 0
+    ks_scale: float = 0.0  # (q/Q')^2
+    E_ms1: float = 0.0     # (q/Q')^2 (1 + N fv)/12: Q -> Q' rounding times f_Q
+    E_ms2: float = 0.0     # n v_F/12: Q' -> q rounding times F
 
     @property
     def bracket(self) -> float:
@@ -480,18 +538,37 @@ def E_ks_terms(n: int, N: int, l_q: int, Bq: int, drop: int, sigma2: float, v: f
     return n * N * l_q * gamma2(log2_pow2(Bq)) * sigma2, N * (4 ** drop / 12) * 4 * p_msg * p_msg * v
 
 
+def raised_terms(p: Params) -> dict:
+    """R4-1 (design_ks 3.1 with the /12 of critique F8; same arithmetic as include/NoiseModel.h):
+    the accumulators are switched Q -> Q' instead of Q -> q, the key switch runs at Q' with the
+    gadget (B_q, drop_q) at Q', and the n-ring result is switched Q' -> q:
+        E_ms = (q/Q')^2 (1 + N fv)/12 + n v_F/12
+        E_ks = (q/Q')^2 [n N l' gamma2(log2 B') sigma^2 + N 4^drop'/12 fv]."""
+    fv = 4 * p.p_msg * p.p_msg * p.v
+    Qk = p.ks_mod
+    s = (p.q / Qk) ** 2
+    ms1, ms2 = s * (1 + p.N * fv) / 12, p.n * p.v_F / 12
+    return dict(q_ks=Qk, ks_scale=s, E_ms1=ms1, E_ms2=ms2, E_ms=ms1 + ms2,
+                E_ks_gadget=s * (p.n * p.N * p.l_q * gamma2(log2_pow2(p.Bq)) * p.sigma2),
+                E_ks_round=s * (p.N * (4 ** p.drop_q / 12) * fv))
+
+
 def noise(p: Params, model: str = "corrected", *, odd_ksaut: bool = False,
           k0_derived: bool = False) -> Noise:
-    """Output-noise budget of p under the paper / corrected (P0-C) / P2 model."""
+    """Output-noise budget of p under the paper / corrected (P0-C) / P2 model; with ks_qbits set,
+    E_ms and E_ks are the raised-mode terms of raised_terms() (R4-1)."""
     n_ep, n_aut = ep_terms(model, p.h, p.l_pos, odd_ksaut=odd_ksaut, k0_derived=k0_derived)
-    ks_g, ks_r = E_ks_terms(p.n, p.N, p.l_q, p.Bq, p.drop_q, p.sigma2, p.v, p.p_msg)
     fv = 4 * p.p_msg * p.p_msg * p.v          # Var(2p f'_i): 16 v for the binary scheme
+    if p.ks_qbits:
+        ks = raised_terms(p)
+    else:   # the default keeps the paper's E_ms = 1 + N fv (12 times the rounding variance)
+        ks_g, ks_r = E_ks_terms(p.n, p.N, p.l_q, p.Bq, p.drop_q, p.sigma2, p.v, p.p_msg)
+        ks = dict(E_ms=1 + p.N * fv, E_ks_gadget=ks_g, E_ks_round=ks_r)
     return Noise(model=model, q=p.q, scale=(p.q / p.Q) ** 2, E_acc0=p.N * fv / 4,
                  dE_ep=p.N * p.s2 * sum(map(gamma2, p.acc_widths)), n_ep=n_ep,
                  E_ksaut=p.N * p.s2 * sum(map(gamma2, p.aut_widths)), n_aut=n_aut,
-                 E_ms=1 + p.N * fv, E_ks_gadget=ks_g, E_ks_round=ks_r,
                  p=p.p_msg, E_round=(p.q / (2 * p.N)) ** 2 * p.h / 12,
-                 V_2k=two_key_variance(p.n, p.q, p.tk_sigma))
+                 V_2k=two_key_variance(p.n, p.q, p.tk_sigma), **ks)
 
 
 @lru_cache(maxsize=None)
@@ -674,6 +751,61 @@ def delta_bits(count: int, total: int) -> float:
 DEFAULT_PARAM_H = Path(__file__).resolve().parent.parent / "include" / "Param.h"
 
 
+# R4-1: Q' = ks_mod_for_bits(b) and the default gadget at Q' (ks_default_base(b), ks_default_drop(b)).
+# include/Param.h is the one source of truth: its "case <b>: return <value>;" lines are parsed here and
+# no copy of the table is kept in this script. eval/lut/twokey/estimator-inputs/selftest --param-h X
+# read it from X instead (set_param_h).
+KS_TABLE_FUNCS = ("ks_mod_for_bits", "ks_default_base", "ks_default_drop")
+_param_h_path = DEFAULT_PARAM_H
+
+
+@dataclass(frozen=True)
+class KsTable:
+    """The R4-1 table of a Param.h: Q' = mod[b], default gadget at Q' (base[b], drop[b])."""
+
+    path: str
+    mod: dict
+    base: dict
+    drop: dict
+
+
+def set_param_h(path) -> None:
+    """Read the R4-1 table (Params.ks_mod, the default gadget) from this Param.h from now on."""
+    global _param_h_path
+    _param_h_path = Path(path)
+
+
+@lru_cache(maxsize=None)
+def _ks_table_at(path: str) -> KsTable:
+    text = Path(path).read_text()
+    vals = {}
+    for fn in KS_TABLE_FUNCS:
+        m = re.search(rf"^inline\s+uint64_t\s+{fn}\s*\(\s*int\s+\w+\s*\)\s*\{{(.*?)^\}}", text, re.M | re.S)
+        if not m:
+            raise ValueError(f"{path}: no 'inline uint64_t {fn}(int b)' (the R4-1 table of include/Param.h)")
+        cases = re.findall(r"^\s*case\s+(\d+)\s*:\s*return\s+(\d+)\s*;", m.group(1), re.M)
+        if not cases:
+            raise ValueError(f"{path}: {fn}() has no 'case <b>: return <value>;' line")
+        vals[fn] = {int(b): int(v) for b, v in cases}
+    if len({tuple(sorted(t)) for t in vals.values()}) != 1:
+        raise ValueError(f"{path}: {', '.join(KS_TABLE_FUNCS)} list different values of b")
+    return KsTable(path, *(vals[fn] for fn in KS_TABLE_FUNCS))
+
+
+def ks_table(path=None) -> KsTable:
+    """The R4-1 table of `path`, or of the Param.h selected by set_param_h() (default: the one next to
+    this script, include/Param.h)."""
+    return _ks_table_at(str(path if path is not None else _param_h_path))
+
+
+def raised_gadget(b: int, path=None) -> tuple[int, int]:
+    """(B', drop') of the default gadget at Q' for KS_QBITS = b (raises for a b outside the table)."""
+    tab = ks_table(path)
+    if b not in tab.base:
+        raise InputError(f"KS_QBITS = {b} is not in the Q' table of {tab.path} (b = {min(tab.base)}..{max(tab.base)})")
+    return tab.base[b], tab.drop[b]
+
+
 def _c_int(expr: str) -> int | None:
     """Integer value of a simple C constant expression: 925697, 1ULL<<4, (1ULL << 4)."""
     e = re.sub(r"(?<=\d)(?:ULL|ull|UL|ul|LL|ll|U|u|L|l)\b", "", expr.strip())
@@ -800,17 +932,31 @@ def _noise_variance(init: str) -> float:
 def params_from_param_h(path, config: str, defines=()) -> Params:
     """Params of one amortized config of Param.h; `defines` are extra -D flags ('NAME' or
     'NAME=VALUE'), e.g. ACC_PARAM_VAR8 or KS_PARAM_SHORT.  Understands both the original
-    layout (amortized_bQ / amortized_bA) and explicit width lists (acc/aut_gadget_widths)."""
+    layout (amortized_bQ / amortized_bA) and explicit width lists (acc/aut_gadget_widths).
+    R4-1: KS_QBITS_OVERRIDE=b (CMake -DKS_QBITS=b) sets ks_qbits; without KS_BQ_OVERRIDE the default
+    gadget at Q' of the Param.h table is injected as KS_BQ_OVERRIDE/KS_DROP_OVERRIDE, which selects
+    the same values as Param.h's own KS_QBITS_OVERRIDE branch."""
     d = {config: ""}
     text = Path(path).read_text()
+    code = re.sub(r"/\*.*?\*/", " ", "\n".join(_strip_comment(s) for s in text.splitlines()), flags=re.S)
     for x in defines:
         name, _, val = x.partition("=")
         d[name] = val
-        if not re.search(rf"\b{re.escape(name)}\b", text):
+        if not re.search(rf"\b{re.escape(name)}\b", code):
             # CMake option names are not the macros Param.h tests (e.g. KS_BQ -> KS_BQ_OVERRIDE)
             print(f"warning: -D {name} is not used by {path} and has no effect; Param.h tests macros such as "
-                  f"KS_BQ_OVERRIDE/KS_DROP_OVERRIDE, HAMMING_OVERRIDE, LPOS_OVERRIDE (eval also has --Bq/--drop)",
+                  f"KS_BQ_OVERRIDE/KS_DROP_OVERRIDE, HAMMING_OVERRIDE, LPOS_OVERRIDE (eval also has --Bq/--drop)"
+                  + ("; -DKS_QBITS=b is -D KS_QBITS_OVERRIDE=b (or eval --ks-qbits b)" if name == "KS_QBITS" else ""),
                   file=sys.stderr)
+    if "KS_QBITS_OVERRIDE" in d:
+        if "KS_PARAM_SHORT" in d:   # CMake refuses this pair (Param.h would silently take the KS_QBITS branch)
+            raise ValueError("KS_QBITS_OVERRIDE and KS_PARAM_SHORT (a gadget at q) do not go together: give "
+                             "KS_BQ_OVERRIDE/KS_DROP_OVERRIDE for the gadget at Q', or neither for the default gadget")
+        b = _c_int(d["KS_QBITS_OVERRIDE"])
+        if b is None:
+            raise ValueError(f"KS_QBITS_OVERRIDE = {d['KS_QBITS_OVERRIDE']!r} is not an integer")
+        if "KS_BQ_OVERRIDE" not in d:
+            d["KS_BQ_OVERRIDE"], d["KS_DROP_OVERRIDE"] = map(str, raised_gadget(b, path))
     macros, vals = preprocess_c(path, d)
 
     def num(name, default=None):
@@ -834,7 +980,7 @@ def params_from_param_h(path, config: str, defines=()) -> Params:
     return Params(name=" ".join([config, *defines]), n=num("n"), q=num("q"), h=num("hamming"), l_pos=num("l_pos"),
                   Q=num("Q"), s2=s2, acc_widths=widths("acc_gadget_widths", "amortized_bQ"),
                   aut_widths=widths("aut_gadget_widths", "amortized_bA"), Bq=num("amortized_bq"),
-                  drop_q=num("amortized_dropq", 0), N=num("N"))
+                  drop_q=num("amortized_dropq", 0), N=num("N"), ks_qbits=num("ks_qbits", 0))
 
 
 # ---------------------------------------------------------------------------
@@ -984,10 +1130,10 @@ def explain_by_base_gadget(pairs, model: str, bases=KS_BASES, **kw) -> list[tupl
     p0 = pairs[0][0]
     hits = []
     for B in bases:
-        for drop in range((p0.q - 1).bit_length()):
+        for drop in range((p0.ks_mod - 1).bit_length()):
             vals = [noise(replace(p, Bq=B, drop_q=drop), model, **kw).log2_pfail for p, _ in pairs]
             if all(within("log2p", d, v) for (_, d), v in zip(pairs, vals)):
-                hits.append((B, drop, gadget_len(p0.q, B, drop), vals))
+                hits.append((B, drop, gadget_len(p0.ks_mod, B, drop), vals))
     return hits
 
 
@@ -1017,28 +1163,35 @@ def min_digits(n: int, s2: float, model: str, target: float, Ls=range(2, 11), **
     return None
 
 
-def min_lq(p: Params, model: str, target: float, bases=KS_BASES, **kw):
-    """Smallest external-KS gadget length l_q (over B_q and drop) meeting the target.
+def ks_gadgets(p: Params, bases=None):
+    """External-KS gadgets (B, drop) to search for p: drop over the bits of ks_mod (q, or Q' in raised
+    mode); bases KS_BASES, plus 64..1024 at Q' (R4-1), where at most KS_MAX_L_RAISED digits are kept."""
+    for B in bases or (KS_BASES_RAISED if p.ks_qbits else KS_BASES):
+        for drop in range((p.ks_mod - 1).bit_length()):
+            if not p.ks_qbits or gadget_len(p.ks_mod, B, drop) <= KS_MAX_L_RAISED:
+                yield B, drop
+
+
+def min_lq(p: Params, model: str, target: float, bases=None, **kw):
+    """Smallest external-KS gadget length l_q (over B_q and drop, see ks_gadgets) meeting the target.
     Returns (l_q, B_q, drop, log2 p_fail) of the best option at that l_q, or None."""
     best = None
-    for B in bases:
-        for drop in range((p.q - 1).bit_length()):
-            pp = replace(p, Bq=B, drop_q=drop)
-            v = noise(pp, model, **kw).log2_pfail
-            if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
-                best = (pp.l_q, B, drop, v)
+    for B, drop in ks_gadgets(p, bases):
+        pp = replace(p, Bq=B, drop_q=drop)
+        v = noise(pp, model, **kw).log2_pfail
+        if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
+            best = (pp.l_q, B, drop, v)
     return best
 
 
-def min_lq_lut(p: Params, model: str, target: float, kappa: float = 1.0, bases=KS_BASES, **kw):
+def min_lq_lut(p: Params, model: str, target: float, kappa: float = 1.0, bases=None, **kw):
     """P3-C: smallest external-KS gadget length l_q meeting the LUT target (see min_lq)."""
     best = None
-    for B in bases:
-        for drop in range((p.q - 1).bit_length()):
-            pp = replace(p, Bq=B, drop_q=drop)
-            v = noise(pp, model, **kw).log2_pfail_lut(kappa)
-            if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
-                best = (pp.l_q, B, drop, v)
+    for B, drop in ks_gadgets(p, bases):
+        pp = replace(p, Bq=B, drop_q=drop)
+        v = noise(pp, model, **kw).log2_pfail_lut(kappa)
+        if v <= target and (best is None or (pp.l_q, v) < (best[0], best[3])):
+            best = (pp.l_q, B, drop, v)
     return best
 
 
@@ -1372,23 +1525,64 @@ def params_from_args(a) -> Params:
     if a.short_ks:
         if p.n not in SHORT_KS:
             raise InputError(f"--short-ks is defined for n in {sorted(SHORT_KS)}")
+        if getattr(a, "ks_qbits", None) or p.ks_qbits:
+            raise InputError("--short-ks (a gadget at q) and the raised key switch do not go together (CMake refuses "
+                             "KS_QBITS with KS_PARAM=SHORT): give --Bq/--drop for the gadget at Q'")
         p = replace(p, Bq=SHORT_KS[p.n][0], drop_q=SHORT_KS[p.n][1])
         mods.append("short KS")
+    if getattr(a, "ks_qbits", None) is not None and a.ks_qbits != p.ks_qbits:
+        # R4-1: the external key switch at Q'; --Bq/--drop below are then the gadget at Q' (default: Param.h's)
+        B, drop = raised_gadget(a.ks_qbits)
+        p = replace(p, ks_qbits=a.ks_qbits, Bq=B, drop_q=drop)
+        mods.append(f"KS at Q' (KS_QBITS={a.ks_qbits})")
     if a.Bq is not None:
         p = replace(p, Bq=a.Bq)
     if a.drop is not None:
         p = replace(p, drop_q=a.drop)
     if a.Bq is not None or a.drop is not None:
-        mods.append(f"KS gadget ({p.Bq},{p.drop_q})")
+        mods.append(("KS gadget at Q' " if p.ks_qbits else "KS gadget ") + f"({p.Bq},{p.drop_q})")
+    if getattr(a, "v_F", None) is not None and a.v_F != p.v_F:
+        p = replace(p, v_F=a.v_F)
+        mods.append(f"v_F={a.v_F:g}")
     if getattr(a, "msg_bits", None) is not None and a.msg_bits != p.msg_bits:
         p = replace(p, msg_bits=a.msg_bits)
         mods.append(f"LUT on Z_{p.p_msg}")
     if getattr(a, "two_key_sigma", None):
         p = replace(p, tk_sigma=a.two_key_sigma)
         mods.append(f"two keys sigma_e={a.two_key_sigma:g}")
+    elif getattr(a, "two_key", False):
+        # as the C++ setup_two_key(): the largest sigma_e whose model p_fail (this build's model and
+        # formula) is <= 2^target, target = P_FAIL_CLAIM - 2 or -64
+        model, kw, target = eval_build_model(a)
+        replace(p, tk_sigma=1.0).check()               # everything else must be valid before the search
+        sig = two_key_sigma_for(p, model, target, p.msg_bits > 1, **kw)
+        if not sig >= 1.0:
+            raise InputError(f"two keys: this configuration leaves no room for the switch noise at p_fail 2^{target:g} "
+                             f"({model} model, sigma_e < 1); give --two-key-sigma explicitly")
+        p = replace(p, tk_sigma=sig)
+        mods.append(f"two keys sigma_e={sig:.2f} (largest within 2^{target:g})")
     p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
     p.check()
     return p
+
+
+def eval_build_model(a) -> tuple[str, dict, float]:
+    """(model, P2 keywords, sigma_e target) of the C++ build that `eval` mirrors: the P2 model with --p2,
+    else the corrected one; target P_FAIL_CLAIM - 2 (the fixed 2-bit margin) or 2^-64 (main.cpp)."""
+    model = "p2" if a.p2 else "corrected"
+    kw = dict(odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived) if a.p2 else {}
+    claim = getattr(a, "p_fail_claim", None)
+    if claim is not None and not -999 <= claim <= -1:
+        raise InputError(f"--p-fail-claim must be a negative integer in -999..-1 like CMake's P_FAIL_CLAIM (got {claim})")
+    return model, kw, (claim - 2.0 if claim is not None else -64.0)
+
+
+RAISED_PARAM_KEYS = ("ks_qbits", "v_F")                  # R4-1 fields: in the JSON only in raised mode
+RAISED_NOISE_KEYS = ("q_ks", "ks_scale", "E_ms1", "E_ms2")
+
+
+def _without(d: dict, keys) -> dict:
+    return {k: v for k, v in d.items() if k not in keys}
 
 
 def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
@@ -1398,13 +1592,21 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
     res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
     acc, acc_nl, tot = pacc(p.n, p.h, p.R)
     schemes = ["legacy", "p0a"] + (["p2"] if show_p2 else [])
+    raised = bool(p.ks_qbits)
+
+    def floor(r):   # R4-1: p_fail with the two-key switch at the floor sigma_e = 1
+        f = replace(r, V_2k=two_key_variance(p.n, p.q, 1.0))
+        return {"log2_pfail_sigma_e_1": f.log2_pfail, "log2_pfail_lut_sigma_e_1": f.log2_pfail_lut(1.0)}
     return dict(
-        params=asdict(p) | {"l_q": p.l_q, "L_Q": p.L_Q, "L_aut": p.L_aut, "R_pos": p.R},
+        params=(asdict(p) if raised else _without(asdict(p), RAISED_PARAM_KEYS))
+        | {"l_q": p.l_q, "L_Q": p.L_Q, "L_aut": p.L_aut, "R_pos": p.R} | ({"ks_mod": p.ks_mod} if raised else {}),
         warnings=p.warnings(),
-        noise={m: asdict(r) | {"bracket": r.bracket, "E_br": r.E_br, "E_ks": r.E_ks, "E_out": r.E_out,
-                               "sigma": r.sigma, "log2_pfail": r.log2_pfail,
-                               "log2_pfail_one_key": log2_pfail(p.q, r.E_out),
-                               "log2_pfail_lut": r.log2_pfail_lut(1.0), "log2_pfail_lut_sum2": r.log2_pfail_lut(2.0)}
+        noise={m: (asdict(r) if raised else _without(asdict(r), RAISED_NOISE_KEYS))
+               | {"bracket": r.bracket, "E_br": r.E_br, "E_ks": r.E_ks, "E_out": r.E_out,
+                  "sigma": r.sigma, "log2_pfail": r.log2_pfail,
+                  "log2_pfail_one_key": log2_pfail(p.q, r.E_out),
+                  "log2_pfail_lut": r.log2_pfail_lut(1.0), "log2_pfail_lut_sum2": r.log2_pfail_lut(2.0)}
+               | (floor(r) if raised else {})
                for m, r in res.items()},
         counts={"external_products": ext_products_per_msg(p),
                 "transforms": {s: transforms_per_msg(p, s) for s in schemes},
@@ -1419,16 +1621,36 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
     )
 
 
+def eval_claim(a, p: Params, res: dict) -> dict | None:
+    """--p-fail-claim c: the build model's p_fail (this build's formula, with the two-key switch)
+    against the claim and against c - 2, as main.cpp's report (1e-9 bit tolerance at c - 2)."""
+    c = getattr(a, "p_fail_claim", None)
+    if c is None:
+        return None
+    model, _, target = eval_build_model(a)
+    r = res[model]
+    lp = r.log2_pfail_lut(1.0) if p.msg_bits > 1 else r.log2_pfail
+    return {"claim": c, "margin_target": c - 2.0, "model": model, "log2_pfail": lp, "claim_met": lp <= c,
+            "margin_met": lp <= c - 2 + 1e-9,
+            "two_key_target": target if getattr(a, "two_key", False) and not getattr(a, "two_key_sigma", None) else None}
+
+
 def cmd_eval(a) -> int:
+    eval_build_model(a)              # validates --p-fail-claim before any output
     p = params_from_args(a)
     kw = dict(odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived)
     if a.json:
-        json.dump(eval_dict(p, a.p2, kw), sys.stdout, indent=1)
+        d = eval_dict(p, a.p2, kw)
+        claim = eval_claim(a, p, {m: noise(p, m, **(kw if m == "p2" else {})) for m in d["noise"]})
+        json.dump(d | ({"claim": claim} if claim else {}), sys.stdout, indent=1)
         print()
         return 0
     print(f"== eval: {p.name} ==\n{p.describe()}")
     for w in p.warnings():
         print(f"WARNING: {w}")
+    if p.ks_qbits and getattr(a, "two_key", False) and not a.two_key_sigma and getattr(a, "p_fail_claim", None) is None:
+        print("WARNING: KS_QBITS without a claim: sigma_e targets 2^-64 and uses up the gain of the raised key switch "
+              "(as CMake warns); give --p-fail-claim c (target c - 2) or --two-key-sigma")
     models = ["paper", "corrected"] + (["p2"] if a.p2 else [])
     res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
     a2, b2 = p.layers
@@ -1446,19 +1668,39 @@ def cmd_eval(a) -> int:
         row("  # E_ksaut terms", "h l_pos | 1 | 0 (1: odd layer + --p2-odd-ksaut)", lambda r: r.n_aut, "{:,}"),
         row("bracket", "E_ACC0 + #ep dE_ep + #aut E_ksaut", lambda r: r.bracket),
         row("(q/Q)^2 bracket", "blind rotation, scaled to q", lambda r: r.E_br),
-        row("E_ms", f"1 + N ({fv})", lambda r: r.E_ms),
-        row("E_ks gadget", "n N l_q gamma2(log2 B_q) sigma^2", lambda r: r.E_ks_gadget),
-        row("E_ks rounding", f"N 4^drop/12 * {fv}", lambda r: r.E_ks_round),
+    ]
+    if p.ks_qbits:   # R4-1: E_ms and E_ks are the raised-mode terms (true rounding variances)
+        rows += [
+            row("Q'", f"KS_QBITS={p.ks_qbits}: largest prime = 1 mod 2^14 below 2^{p.ks_qbits}", lambda r: r.q_ks, "{:,}"),
+            row("(q/Q')^2", "", lambda r: r.ks_scale, "{:.6g}"),
+            row("E_ms1", f"(q/Q')^2 (1 + N ({fv}))/12: Q -> Q' rounding x f_Q", lambda r: r.E_ms1, "{:.4g}"),
+            row("E_ms2", "n v_F/12: Q' -> q rounding x F", lambda r: r.E_ms2),
+            row("E_ms", "E_ms1 + E_ms2 (raised; at q: 1 + N fv)", lambda r: r.E_ms),
+            row("E_ks gadget", "(q/Q')^2 n N l' gamma2(log2 B') sigma^2", lambda r: r.E_ks_gadget),
+            row("E_ks rounding", f"(q/Q')^2 N 4^drop'/12 * {fv}", lambda r: r.E_ks_round),
+        ]
+    else:
+        rows += [
+            row("E_ms", f"1 + N ({fv})", lambda r: r.E_ms),
+            row("E_ks gadget", "n N l_q gamma2(log2 B_q) sigma^2", lambda r: r.E_ks_gadget),
+            row("E_ks rounding", f"N 4^drop/12 * {fv}", lambda r: r.E_ks_round),
+        ]
+    rows += [
         row("E_out", "", lambda r: r.E_out),
         row("sigma", "sqrt(E_out)", lambda r: r.sigma),
         row("threshold", "q/16 - 5/4", lambda r: threshold(p.q)),
         row("log2 p_fail", "log2 erfc(thr / sqrt(2 E_out))", lambda r: log2_pfail(p.q, r.E_out), "{:.3f}"),
     ]
+    floor = {}   # R4-1: the budget with the switch at the floor sigma_e = 1 (f_s gate), in raised mode or with a claim
+    if p.tk_sigma > 0 and (p.ks_qbits or getattr(a, "p_fail_claim", None) is not None):
+        floor = {m: replace(r, V_2k=two_key_variance(p.n, p.q, 1.0)) for m, r in res.items()}
     if p.tk_sigma > 0:
         rows += [
             row("V_2k (two keys)", "n W sigma_e^2 (W = mean NAF weight)", lambda r: r.V_2k),
             row("NAND log2 p_fail", "erfc(thr / sqrt(2 (E_out + V_2k/4)))", lambda r: r.log2_pfail, "{:.3f}"),
         ]
+        if floor and p.msg_bits == 1:
+            rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail:.3f}" for m in models])
     if p.msg_bits > 1:
         one = {m: replace(r, V_2k=0.0) for m, r in res.items()}   # the same budget with one key
         rows += [
@@ -1474,8 +1716,23 @@ def cmd_eval(a) -> int:
                 row("LUT log2 p_fail, two keys", "erfc(q/(4p) / sqrt(2 (E_out + E_round + V_2k)))",
                     lambda r: r.log2_pfail_lut(1.0), "{:.3f}"),
             ]
+            if floor:
+                rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail_lut(1.0):.3f}" for m in models])
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
+    if p.tk_sigma > 0 and getattr(a, "two_key", False) and not a.two_key_sigma:
+        model, _, target = eval_build_model(a)
+        print(f"two keys: sigma_e = {p.tk_sigma:.2f} (2^{math.log2(p.tk_sigma):.2f}), the largest whose {model} model "
+              f"p_fail ({'LUT' if p.msg_bits > 1 else 'NAND'} formula) is <= 2^{target:g}"
+              + (" = P_FAIL_CLAIM - 2" if getattr(a, "p_fail_claim", None) is not None else "")
+              + f"; q/sigma_e = 2^{math.log2(p.q / p.tk_sigma):.2f}")
+    claim = eval_claim(a, p, res)
+    if claim:
+        c, lp = claim["claim"], claim["log2_pfail"]
+        print(f"claim (--p-fail-claim, CMake P_FAIL_CLAIM): p_fail <= 2^{c:g} per output; the {claim['model']} model "
+              f"gives 2^{lp:.1f}" + ("" if claim["claim_met"] else ", above the claim"))
+        print(f"claim margin: the model's 2^{lp:.1f} is {'at or below' if claim['margin_met'] else 'above'} "
+              f"2^{c - 2:g} = claim - 2 (2-bit margin {'met' if claim['margin_met'] else 'NOT met'})")
 
     schemes = ["legacy", "p0a"] + (["p2"] if a.p2 else [])
 
@@ -1491,7 +1748,8 @@ def cmd_eval(a) -> int:
         ["BSK MiB (raw words)", *[f"{bsk_bytes(p, s, kd(s)) / MIB:.2f}" for s in schemes]],
     ])
     print(f"ksk_aut: {ksk_aut_bytes(p) / 1024:.1f} KiB (L_aut={p.L_aut})   "
-          f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n 4-byte words, l_q={p.l_q})")
+          + (f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n 4-byte words, l_q={p.l_q})" if not p.ks_qbits else
+             f"KSK at Q': {ksk_bytes(p) / MIB:.2f} MiB (N l' n 4-byte words, l'={p.l_q})"))
 
     print("\n-- cost model per message, units of C_N = N log2 N --")
     rows = []
@@ -1613,9 +1871,11 @@ def search_acc_options(a, N: int) -> tuple[list[AccOption], list[str]]:
 
 
 def ks_front(n: int, N: int, bits: int, bases, sigma2: float, v: float) -> tuple:
-    """Pareto front of external-KS gadgets for a q of `bits` bits: per l_q the (B_q, drop) with
-    the least E_ks, keeping only entries whose E_ks decreases as l_q grows.
-    Entries: (l_q, B_q, drop, E_ks), ascending l_q."""
+    """Pareto front of external-KS gadgets for a key-switch modulus of `bits` bits: per l_q the
+    (B_q, drop) with the least E_ks, keeping only entries whose E_ks decreases as l_q grows.
+    Entries: (l_q, B_q, drop, E_ks), ascending l_q.  The modulus is q for `search`; for a gadget at
+    Q' (R4-1) pass bits(Q') and KS_BASES_RAISED: E_ks is then at the scale of Q' (both terms carry the
+    same (q/Q')^2, so the front is the same) and every drop below bits(Q') is tried."""
     best: dict[int, tuple] = {}
     for B in bases:
         for drop in range(bits):
@@ -1827,6 +2087,10 @@ def cmd_search(a) -> int:
 
 def cmd_estimator_inputs(a) -> int:
     dvw = 'combined_attack_prob({q}, {n}, {var}, ntru="circulant", fixed_tours=8)'
+    try:                             # R4-1 (section 5): read the Q' table of Param.h before printing anything
+        tab = ks_table()
+    except (OSError, ValueError) as e:
+        raise InputError(f"section 5 needs the Q' table of include/Param.h: {e}; give --param-h") from None
     print("# Estimator inputs (NOTHING is estimated by this script)\n")
     print("Run every snippet with the ORIGINAL tools and record the outputs with the template in section 4:")
     print("* DvW estimator: `estimator.sage` of https://github.com/WvanWoerden/NTRUFatigue (Sage), unmodified.")
@@ -1933,7 +2197,108 @@ def cmd_estimator_inputs(a) -> int:
                      "____", "____", "____ (K_0) / ____ (all K_l)", f"{delta_bits(acc, tot):.3f} (R_pos=2^{pp.l_pos})",
                      "____", "____"])
     print_table(hdr, rows)
+    estimator_inputs_s4(tab, dvw, hdr)
     return 0
+
+
+S4_PRESETS = {2048: 26, 4096: 27, 8192: 27}                  # R4-1 presets (KS_QBITS per n, docs/IMPROVEMENTS.md)
+S4_BETA_MIN = {2048: 331, 4096: 328, 8192: 324}               # DvW requirement, lattice dimension 2n (TCHES Table 4)
+S4_LE_ROWS = ((2048, 26), (2048, 28), (4096, 27), (8192, 27))   # Lattice Estimator rows: presets, n=2048 2-digit option
+S4_CONTINGENCY = (2.0, 8.0)        # n=2048 only: variance of F and of the KSK error with TWO_KEY_DIST (not implemented)
+
+
+def estimator_inputs_s4(tab: KsTable, dvw: str, hdr) -> None:
+    """estimator-inputs section 5 (R4-1): S4 = the user key F at Q' (DvW grid over the whole Q' table of
+    Param.h, Lattice Estimator rows with m = 2n and m = N l'_max n), and f_s at the floor sigma_e = 1."""
+    print("\n## 5. R4-1 raised KS: S4\n")
+    print("With -DTWO_KEY=ON -DKS_QBITS=b the external key switch runs at Q' = ks_mod_for_bits(b) of include/Param.h,")
+    print("the largest prime = 1 mod 2^14 below 2^b (b = 22..30), under the dense user key F:")
+    print("KSK_ij = (e_ij + g'_j f_Q[i]) F^-1 mod Q' (i < N, j < l'). This is a new NTRU instance, S4: dimension n,")
+    print("modulus Q', key F ternary with P(0) = 1/2 (variance 0.5), error e_ij of the same distribution, N l' ring")
+    print("samples. Rows with f_Q[i] = 0 are e/F; the ratio of two rows is e_a/e_b. DvW input: the narrower of key and")
+    print("error, 0.5. Lattice Estimator: LWE with secret F = CenteredBinomial(1) and error CenteredBinomial(1). The users'")
+    print("ciphertexts and evk under F stay at q (the \"two-key F\" rows of section 3).")
+    print("Gate: the R4-1 presets (n=2048: KS_QBITS=26 with the gadget (64, 3, 8); n=4096 / 8192: KS_QBITS=27 with the")
+    print("default gadget (256, 2, 11); docs/IMPROVEMENTS.md) may be claimed only after 5.1-5.3 pass with the ORIGINAL")
+    print("tools: DvW beta >= 331 / 328 / 324 for n = 2048 / 4096 / 8192 (lattice dimension 2n, the TCHES Table 4 cost")
+    print("model), lambda0 >= 128 for S4 and lambda0 - delta >= 128 for f_s in the Lattice Estimator. Run n=2048 first:")
+    print("it is the only n whose Q' may be near the DvW boundary. Record the outputs in 5.4.")
+    print("Not covered by any estimator (state them as assumptions): the key cycle F -> f_s -> f_Q -> F (circular/KDM")
+    print("security; the two-key mode already has it, R4-1 moves only the f_Q -> F edge to Q'); F used at two moduli")
+    print("(q for users and evk, Q' for the KSK) taken as separate instances; the multi-sample lattice of several KSK rows.")
+
+    print("\n### 5.1 DvW estimator: S4 for every b of the table\n\n```sage")
+    print('load("estimator.sage")   # NTRUFatigue/estimator/estimator.sage (DvW), unmodified')
+    print("# S4: dense user key F (ternary, P(0)=1/2, variance 1/2) and external-KSK error (same distribution) at Q'.")
+    print("# Input = the narrower of key and error = 0.5. Requirement: beta >= "
+          + " / ".join(str(S4_BETA_MIN[n]) for n in NS_DOC) + " (lattice dim " + " / ".join(str(2 * n) for n in NS_DOC) + ").")
+    print("# presets: " + ", ".join(f"n={n} KS_QBITS={b}" for n, b in S4_PRESETS.items()) + "; run n=2048 first")
+    for n in NS_DOC:
+        for b, Qk in sorted(tab.mod.items()):
+            print(f"{dvw.format(q=Qk, n=n, var=0.5)}   # S4 n={n} KS_QBITS={b} (log2 Q'={math.log2(Qk):.3f})")
+    print("# contingency (TWO_KEY_DIST=CBD<eta>: F and KSK error both variance eta/2), n=2048 only; only if S4 fails at")
+    print("# n=2048 (design_ks 5.4); TWO_KEY_DIST is not implemented")
+    for var in S4_CONTINGENCY:
+        for b, Qk in sorted(tab.mod.items()):
+            if b >= S4_PRESETS[2048]:    # the n=2048 preset's b and above (design_ks 7.2)
+                print(f"{dvw.format(q=Qk, n=2048, var=var)}   # S4 n=2048 KS_QBITS={b}, variance {var}")
+    print("```\n")
+
+    print("### 5.2 Lattice Estimator: S4 as LWE\n")
+    print(f"m = 2n, and m = N l'_max n with l'_max = {KS_MAX_L_RAISED}: every KSK row of the longest gadget CMake accepts at")
+    print("Q' (the 3- and 4-bit lookup tables may use l' = 3-4 at the same Q', critique F9).\n\n```sage")
+    print("from estimator import *   # Lattice Estimator: S4 as LWE (secret F, error e; rows with f_Q[i] = 0 have b = 0)")
+    for n, b in S4_LE_ROWS:
+        Qk, name = tab.mod[b], f"S4_{n}_b{b}"
+        xs = "Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1)"
+        print(f"{name} = LWE.Parameters(n={n}, q={Qk}, {xs}, m={2 * n}, tag=\"ntru-amort-r4-S4-n{n}-b{b}\")")
+        print(f"LWE.estimate({name})")
+        print(f"{name}_all = LWE.Parameters(n={n}, q={Qk}, {xs}, m={N_ACC * KS_MAX_L_RAISED * n}, "
+              f"tag=\"ntru-amort-r4-S4-n{n}-b{b}-all\")")
+        print(f"LWE.estimate({name}_all)   # conservative: every KSK row of a gadget with l' = {KS_MAX_L_RAISED} "
+              f"(N l' = {N_ACC * KS_MAX_L_RAISED} ring samples)")
+    print("```\n")
+
+    print("### 5.3 f_s at the floor sigma_e = 1\n")
+    print("Every R4 preset is a two-key build whose sigma_e is tuned (the largest within P_FAIL_CLAIM - 2), so f_s is")
+    print("recorded once per n at sigma_e = 1, the floor setup_two_key() enforces: the attacks the Lattice Estimator")
+    print("models do not get easier with a larger error [Inf], so one run per n covers every preset (plan C4). h is the")
+    print("paper weight. K_0 alone (m = n) and all L = bit_width(q-1) ring samples (m = L n), both at error stddev")
+    print("sigma_e = 1 (conservative: K_0's error e_0 + F has variance sigma_e^2 + 1/2, the differences K_l - 2 K_(l-1)")
+    print("have 5 sigma_e^2). The DvW input min(h/n, sigma_e^2 + 1/2) = h/n does not depend on sigma_e: the base-ring")
+    print("lines of section 1 cover f_s.\n\n```sage")
+    print("from estimator import *   # Lattice Estimator")
+    fs_rows = []
+    for n in NS_DOC:
+        p = paper_params(n)
+        L, h = gadget_len(p.q, 2), p.h
+        xs = f"Xs=ND.SparseTernary(n={n}, p={h // 2}, m={h - h // 2})"
+        name = f"fs_{n}_h{h}_floor"
+        print(f"{name} = LWE.Parameters(n={n}, q={p.q}, {xs}, Xe=ND.DiscreteGaussian(stddev=1.0), m={n}, "
+              f"tag=\"ntru-amort-r4-fs-n{n}-h{h}-floor-K0\")")
+        print(f"LWE.estimate({name})   # K_0 alone; sigma_e = 1, q/sigma_e = 2^{math.log2(p.q):.2f}")
+        print(f"{name}_all = LWE.Parameters(n={n}, q={p.q}, {xs}, Xe=ND.DiscreteGaussian(stddev=1.0), m={L * n}, "
+              f"tag=\"ntru-amort-r4-fs-n{n}-h{h}-floor-all\")")
+        print(f"LWE.estimate({name}_all)   # conservative: all L={L} ring samples at the smallest error")
+        fs_rows.append((n, p))
+    print("```\n")
+
+    print("### 5.4 Record template (fill every ____ from the original tools)\n")
+    rows = []
+    for n, b in S4_LE_ROWS:
+        Qk = tab.mod[b]
+        rows.append([f"S4 n={n} b={b}" + (" (preset)" if S4_PRESETS[n] == b else ""), "KSK at Q' (user key F)", n,
+                     2 * n, f"{Qk:,}", f"{math.log2(Qk):.3f}", "0.5 (F and e both P(0)=1/2)", "none: halves alike",
+                     f"____ (need >= {S4_BETA_MIN[n]})", "____", "____ (m=2n) / ____ (all)", "n/a",
+                     "n/a (need lambda0 >= 128)", "____"])
+    for n, p in fs_rows:
+        acc, _, tot = pacc(n, p.h, p.R)
+        rows.append([f"f_s floor n={n} h={p.h}", "base (sparse key)", n, 2 * n, f"{p.q:,}", f"{math.log2(p.q):.2f}",
+                     f"{p.h / n:.5f} (h/n; error sigma_e=1)", "narrower side (key), halves not rescaled",
+                     "section 1 (h/n)", "section 1", "____ (K_0) / ____ (all K_l)",
+                     f"{delta_bits(acc, tot):.3f} (R_pos=2^{p.l_pos})", "____", "____"])
+    print_table(hdr, rows)
+    print("\nAdd a row for every other b you run (5.1 lists the whole table).")
 
 
 # ---------------------------------------------------------------------------
@@ -1947,20 +2312,62 @@ def cmd_estimator_inputs(a) -> int:
 LUT_ACCS = (("paper", None), ("VAR2", 2.0), ("VAR4", 4.0), ("VAR8", 8.0))
 
 
+def parse_targets(s: str | None) -> tuple[float, ...]:
+    """--targets '-64,-100' -> (-64.0, -100.0): log2 p_fail targets, each < 0."""
+    if s is None:
+        return (-64.0, -100.0)
+    try:
+        ts = tuple(float(t) for t in s.split(",") if t.strip())
+    except ValueError:
+        raise InputError(f"invalid targets {s!r} (expected e.g. -64,-100)") from None
+    if not ts or max(ts) >= 0:
+        raise InputError(f"invalid targets {s!r}: need at least one log2 p_fail target, each < 0")
+    return ts
+
+
+def ks_base_params(p: Params, a) -> Params:
+    """lut/twokey: R4-1 --ks-qbits b puts the external key switch at Q' with the default gadget of
+    Param.h; --Bq/--drop set the gadget (at Q' with --ks-qbits, else at q)."""
+    if a.ks_qbits:
+        B, drop = raised_gadget(a.ks_qbits)
+        p = replace(p, ks_qbits=a.ks_qbits, Bq=B, drop_q=drop)
+    if a.Bq is not None:
+        p = replace(p, Bq=a.Bq)
+    if a.drop is not None:
+        p = replace(p, drop_q=a.drop)
+    replace(p, tk_sigma=max(p.tk_sigma, 1.0) if p.ks_qbits else p.tk_sigma).check()
+    return p
+
+
+def ks_header(a, ns) -> str:
+    """lut/twokey: one line describing the raised key switch of --ks-qbits ('' at q)."""
+    if not a.ks_qbits:
+        given = [f"{k}={v}" for k, v in (("B_q", a.Bq), ("drop", a.drop)) if v is not None]
+        return f" External KS gadget at q with {', '.join(given)}." if given else ""
+    p = ks_base_params(replace(paper_params(ns[0]), tk_sigma=1.0), a)
+    return (f" R4-1: external key switch at Q'={p.ks_mod:,} (KS_QBITS={p.ks_qbits}, include/Param.h) under F, "
+            f"gadget at Q' (B',l',drop')=({p.Bq},{p.l_q},{p.drop_q}); E_ms/E_ks are the raised terms.")
+
+
 def cmd_lut(a) -> int:
     """P3-C: lookup tables on Z_p, p = 2^k. For each base ring, accumulator set and blind
     rotation (P0 = 1-bit CMux, corrected model; P2 with E_ksaut once for an odd last layer):
     sigma and p_fail with the preset external-KS gadget, and the shortest KS gadget reaching
-    2^-64 / 2^-100 with its cost per message relative to the binary scheme on the same set.
-    k = 1 rows use the NAND formula (q/16 - 5/4); k >= 2 rows the LUT one (half box q/(4p),
-    kappa outputs summed, plus the rounding of the input to Z_2N)."""
+    2^-64 / 2^-100 (--targets) with its cost per message relative to the binary scheme on the same
+    set.  k = 1 rows use the NAND formula (q/16 - 5/4); k >= 2 rows the LUT one (half box q/(4p),
+    kappa outputs summed, plus the rounding of the input to Z_2N).  R4-1 --ks-qbits b: the key
+    switch at Q' (gadget at Q', searched over bases 2..1024 with l' <= 4) with two keys at the
+    floor sigma_e = 1."""
     ns = [a.n] if a.n else list(NS_DOC)
     bits = parse_int_list(a.msg_bits) if a.msg_bits else [1, 2, 3]
-    targets = (-64.0, -100.0)
+    targets = parse_targets(a.targets)
+    raised = bool(a.ks_qbits)
+    lname = "l'" if raised else "l_q"
     rows = []
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
             base = paper_params(n) if s2 is None else p1_params(n, s2)
+            base = ks_base_params(replace(base, tk_sigma=1.0) if raised else base, a)
             p2kw = {"odd_ksaut": True, "k0_derived": a.p2_k0_derived}
             for label, model, scheme, kw in (("P0", "corrected", "p0a", {}), ("P2", "p2", "p2", p2kw)):
                 ckw = {"odd_ksaut": True} if scheme == "p2" else {}
@@ -1978,14 +2385,17 @@ def cmd_lut(a) -> int:
                             continue
                         l, B, drop, v = best
                         c = cost_per_msg(replace(p, Bq=B, drop_q=drop), scheme, **ckw)
-                        cells.append(f"l_q={l} ({B},{drop}) {v:.0f} cost {c / ref_cost:.3f}x")
-                    rows.append([str(n), acc_name, label, str(p.p_msg), f"{r.sigma:,.0f}",
+                        cells.append(f"{lname}={l} ({B},{drop}) {v:.0f} cost {c / ref_cost:.3f}x")
+                    rows.append([str(n), acc_name, label, str(p.p_msg), f"{r.sigma:,.1f}" if raised else f"{r.sigma:,.0f}",
                                  f"{p.q / (4 * p.p_msg) if k > 1 else threshold(p.q):,.0f}",
                                  f"({p.Bq},{p.l_q},{p.drop_q}) {lp:.1f}", *cells])
     print(f"P3-C lookup tables (kappa={a.kappa:g}; k=1 rows: binary NAND formula). Cost: the model of the appendix "
-          f"per message, relative to the binary scheme with the preset KS gadget on the same set.")
-    print_table(["n", "acc", "BR", "p", "sigma", "threshold", "preset KS (B,l_q,drop) log2 p_fail",
-                 "for 2^-64", "for 2^-100"], rows)
+          f"per message, relative to the binary scheme with the preset KS gadget on the same set."
+          + ks_header(a, ns) + (" Two keys at the floor sigma_e = 1 (p_fail with the switch); searched gadgets at Q': "
+                                f"bases 2..1024, l' <= {KS_MAX_L_RAISED}." if raised else ""))
+    print_table(["n", "acc", "BR", "p", "sigma", "threshold",
+                 "KS at Q' (B',l',drop') log2 p_fail" if raised else "preset KS (B,l_q,drop) log2 p_fail",
+                 *(f"for 2^{t:g}" for t in targets)], rows)
     return 0
 
 
@@ -1998,13 +2408,17 @@ TWO_KEY_H = {2048: 35, 4096: 26, 8192: 23}   # the design note's smaller weights
 
 def cmd_twokey(a) -> int:
     """P3-A: for each base ring, accumulator set, blind rotation and weight h: the largest
-    sigma_e of the switching key that keeps p_fail at 2^-64 / 2^-100 (NAF digits, base 2), the
-    q/sigma_e it gives the sparse key, and the doc's rule of thumb (V_2k = 2 E_out)."""
+    sigma_e of the switching key that keeps p_fail at 2^-64 / 2^-100 (--targets; NAF digits,
+    base 2), the q/sigma_e it gives the sparse key, and the doc's rule of thumb (V_2k = 2 E_out).
+    R4-1 --ks-qbits b: the external key switch at Q' (gadget at Q': Param.h's default or --Bq/--drop);
+    sigma_e is printed with two decimals and the last column is p_fail at the floor sigma_e = 1."""
     ns = [a.n] if a.n else list(NS_DOC)
+    targets = parse_targets(a.targets)
+    raised = bool(a.ks_qbits)
     rows = []
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
-            base = paper_params(n) if s2 is None else p1_params(n, s2)
+            base = ks_base_params(paper_params(n) if s2 is None else p1_params(n, s2), a)
             variants = [(base.h, base.l_pos), (TWO_KEY_H[n], base.l_pos)]
             acc7, _, tot7 = pacc(n, TWO_KEY_H[n], base.R)
             if delta_bits(acc7, tot7) > 4:   # the smaller h costs rejection-sampling bits: also try l_pos + 1
@@ -2016,19 +2430,26 @@ def cmd_twokey(a) -> int:
                                          ("P2", "p2", {"odd_ksaut": True, "k0_derived": a.p2_k0_derived})):
                     r = noise(ph, model, **kw)
                     cells = []
-                    for t in (-64.0, -100.0):
+                    for t in targets:
                         sig = two_key_sigma_for(ph, model, t, a.msg_bits > 1, **kw)
-                        cells.append(f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f})" if sig >= 1 else "none")
+                        cells.append(f"{sig:6.2f} (q/s=2^{math.log2(ph.q / sig):.2f})" if raised and sig >= 1 else
+                                     f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f})" if sig >= 1 else "none")
                     doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
                     lp_doc = lp_doc.log2_pfail_lut(1.0) if a.msg_bits > 1 else lp_doc.log2_pfail
+                    cells.append(f"{doc_sig:.1f} -> 2^{lp_doc:.1f}")
+                    if raised:   # R4-1: p_fail at the floor sigma_e = 1
+                        f1 = noise(replace(ph, tk_sigma=1.0), model, **kw)
+                        cells.append(f"2^{f1.log2_pfail_lut(1.0) if a.msg_bits > 1 else f1.log2_pfail:.1f}")
                     rows.append([str(n), acc_name, label, f"{h}/{lp}", str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
-                                 f"{r.sigma:,.0f}", *cells, f"{doc_sig:.1f} -> 2^{lp_doc:.1f}"])
+                                 f"{r.sigma:,.1f}" if raised else f"{r.sigma:,.0f}", *cells])
     print(f"P3-A two keys (base-2 NAF switch, messages Z_{1 << a.msg_bits}). sigma_e: largest switching-key noise "
-          f"meeting the p_fail target; 'none' if the one-key set already misses it. Last column: the note's rule of "
-          f"thumb V_2k = 2 E_out and the p_fail it gives.")
-    print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", "sigma_e @2^-64", "sigma_e @2^-100",
-                 "rule V=2E_out"], rows)
+          f"meeting the p_fail target; 'none' if the one-key set already misses it. "
+          + ("Column 'rule V=2E_out'" if raised else "Last column") + ": the note's rule of thumb V_2k = 2 E_out and "
+          "the p_fail it gives." + (" Last column: p_fail with the switch at the floor sigma_e = 1." if raised else "")
+          + ks_header(a, ns))
+    print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", *(f"sigma_e @2^{t:g}" for t in targets),
+                 "rule V=2E_out", *(["p_fail @sigma_e=1"] if raised else [])], rows)
     return 0
 
 
@@ -2109,8 +2530,110 @@ def cmd_selftest(a) -> int:
         c = cost_terms(paper_params(n))
         expect(abs(c["main loop"] / n / ntt_cost(1024) - transforms_per_msg(paper_params(n), "p0a")) < 1e-9,
                f"n={n} cost-model main loop / (n C_N) == P0-A transforms per message")
+    selftest_raised(expect)
     print(f"\n{len(fails)} failure(s)")
     return 1 if fails else 0
+
+
+# R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
+# the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3)
+R4_CPP_CHECKS = {
+    2048: dict(sigma=4496.4226259434117, sigma_e=4.9747778756454952, log2_pfail_sigma1=-123.86159030494031,
+               E_ms1=0.54389563624075343, E_ms2=85.333333333333329, E_ks_gadget=213966.36472695065,
+               E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.15")),
+    4096: dict(sigma=8736.2248644618194, sigma_e=15.404672061517573, log2_pfail_sigma1=-132.40301751476366,
+               E_ms1=0.54576068885614704, E_ms2=170.66666666666666, E_ks_gadget=4578172.4806241859,
+               E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.96")),
+    8192: dict(sigma=25644.776607000458, sigma_e=43.81763564790478, log2_pfail_sigma1=-142.99217878445953,
+               E_ms1=5.0690117781944801, E_ms2=341.33333333333331, E_ks_gadget=85043905.509312883,
+               E_ks_drop=21260327.563620836, ksk_bytes=67108864, printed=("25644.8", "43.82", "46.25")),
+}
+
+
+def raised_preset(n: int) -> Params:
+    """The R4-1 preset of docs/IMPROVEMENTS.md (one key until sigma_e is set): VAR8, P2 L4, 2-bit LUT,
+    n=2048 KS_QBITS=26 with the gadget (64, 3, 8), n=4096/8192 KS_QBITS=27 with Param.h's default gadget."""
+    b = S4_PRESETS[n]
+    B, drop = (64, 8) if n == 2048 else raised_gadget(b)
+    return replace(p1_params(n, 8.0), name=f"R4-1 preset n={n}", msg_bits=2, ks_qbits=b, Bq=B, drop_q=drop)
+
+
+def selftest_raised(expect) -> None:
+    """R4-1 checks of selftest: the Q' table of Param.h, the default gadget, the default model untouched,
+    the raised model against the C++ reports, and the Param.h reader."""
+    def rel(x, y):
+        return abs(x - y) / abs(y)
+
+    def raises(fn):
+        try:
+            fn()
+        except ValueError:
+            return True
+        return False
+    try:
+        tab = ks_table()
+    except (OSError, ValueError) as e:
+        expect(False, f"R4-1: cannot read the Q' table of Param.h ({e}); give --param-h")
+        return
+    expect(sorted(tab.mod) == list(range(22, 31)), f"R4-1 table of {Path(tab.path).name}: b = 22..30 in "
+                                                    + ", ".join(KS_TABLE_FUNCS))
+    text = Path(tab.path).read_text()
+    for b in sorted(tab.mod):
+        Qk, B, drop = tab.mod[b], tab.base[b], tab.drop[b]
+        expect(is_prime(Qk) and Qk % (1 << 14) == 1 and (Qk - 1).bit_length() == b
+               and Qk == ntt_primes_below(1 << 14, 1 << b, 1)[0],
+               f"b={b}: Q'={Qk:,} is prime, = 1 mod 2^14, bit_length(Q'-1) = b, the largest such prime below 2^b")
+        cmake = [re.search(rf"{fn}\(int b\)[^}}]*case {b}: return ([0-9]+);", text) for fn in KS_TABLE_FUNCS]
+        w = (b - 1) // 3
+        expect([int(m.group(1)) if m else None for m in cmake] == [Qk, B, drop] and (B, drop) == (1 << w, b - 2 * w)
+               and gadget_len(Qk, B, drop) == 2,
+               f"b={b}: case lines read as by CMake (param_h_case) = ({Qk}, {B}, {drop}); default gadget "
+               f"w'=floor((b-1)/3)={w}, drop'=b-2w'={drop}, l'=2")
+    same = True             # ks_qbits = 0: the default model is the paper's arithmetic, v_F is not used
+    for n in NS_ALL:
+        for k in (1, 2, 3):
+            for sig in (0.0, 40.0):
+                p = replace(paper_params(n), msg_bits=k, tk_sigma=sig)
+                for model, kw in (("paper", {}), ("corrected", {}), ("p2", {"odd_ksaut": True})):
+                    r = noise(p, model, **kw)
+                    fv = 4 * p.p_msg * p.p_msg * p.v
+                    same &= (r == noise(replace(p, v_F=0.37), model, **kw) and p.ks_mod == p.q
+                             and (r.q_ks, r.ks_scale, r.E_ms1, r.E_ms2) == (0, 0.0, 0.0, 0.0) and r.E_ms == 1 + p.N * fv
+                             and (r.E_ks_gadget, r.E_ks_round) == E_ks_terms(p.n, p.N, gadget_len(p.q, p.Bq, p.drop_q),
+                                                                           p.Bq, p.drop_q, p.sigma2, p.v, p.p_msg))
+    expect(same, "ks_qbits = 0: E_ms = 1 + N fv, E_ks at q, no raised term, v_F unused (paper/corrected/P2, p = 2/4/8)")
+    rep = Report()
+    for part in (_tables_baseline, _tables_p0c, _tables_p1, _tables_p2, _tables_remarks, _tables_cost, _tables_misc):
+        part(rep)
+    bad = [c["item"] for c in rep.checks if c["status"] == "MISMATCH"]
+    expect(not bad, f"tables: {len(rep.checks)} checks, no MISMATCH with the R4-1 model in place" + (f" ({bad})" if bad else ""))
+    for n, c in R4_CPP_CHECKS.items():
+        p = raised_preset(n)
+        kw = {"odd_ksaut": True}               # the C++ P2 model counts E_ksaut for an odd last layer
+        r = noise(p, "p2", **kw)
+        s122, s120 = (two_key_sigma_for(p, "p2", t, True, **kw) for t in (-122.0, -120.0))
+        lp1 = noise(replace(p, tk_sigma=1.0), "p2", **kw).log2_pfail_lut(1.0)
+        got = dict(sigma=r.sigma, sigma_e=s122, log2_pfail_sigma1=lp1, E_ms1=r.E_ms1, E_ms2=r.E_ms2,
+                   E_ks_gadget=r.E_ks_gadget, E_ks_drop=r.E_ks_round)
+        worst = max(rel(got[k], c[k]) for k in got)
+        expect(worst < 1e-9 and ksk_bytes(p) == c["ksk_bytes"],
+               f"n={n} preset (KS_QBITS={p.ks_qbits}, ({p.Bq},{p.l_q},{p.drop_q})): sigma, sigma_e at 2^-122, p_fail at "
+               f"sigma_e=1, E_ms1/2, E_ks terms == C++ BITID (max rel. diff {worst:.1e}), KSK {c['ksk_bytes']:,} B")
+        expect((f"{r.sigma:.1f}", f"{s122:.2f}", f"{s120:.2f}") == c["printed"],
+               f"n={n} preset: sigma {c['printed'][0]}, sigma_e {c['printed'][1]} at 2^-122 and {c['printed'][2]} at 2^-120")
+    for n, defs, want in ((4096, ("ACC_PARAM_VAR8", "KS_QBITS_OVERRIDE=27"), raised_preset(4096)),
+                          (2048, ("ACC_PARAM_VAR8", "KS_QBITS_OVERRIDE=26", "KS_BQ_OVERRIDE=64", "KS_DROP_OVERRIDE=8"),
+                           raised_preset(2048))):
+        ph = params_from_param_h(tab.path, f"CONFIG_AMORTIZED_{n}", defs)
+        fields = ("n", "q", "h", "l_pos", "Q", "s2", "acc_widths", "aut_widths", "Bq", "drop_q", "N", "ks_qbits")
+        expect(all(getattr(ph, f) == getattr(want, f) for f in fields),
+               f"Param.h -D {' -D '.join(defs)}: ks_qbits={ph.ks_qbits}, gadget at Q' ({ph.Bq},{ph.drop_q})"
+               + (" (default gadget injected)" if len(defs) == 2 else ""))
+    expect(raises(lambda: replace(raised_preset(2048)).check())
+           and raises(lambda: replace(raised_preset(2048), ks_qbits=21, tk_sigma=1.0).check())
+           and raises(lambda: replace(raised_preset(8192), ks_qbits=22, tk_sigma=1.0).check())
+           and not raises(lambda: replace(raised_preset(8192), tk_sigma=1.0).check()),
+           "check(): the raised key switch needs two keys, a b of the table and q < Q' (n=8192, b=22 refused)")
 
 
 # ---------------------------------------------------------------------------
@@ -2157,6 +2680,15 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--p2-k0-derived", action="store_true", help="P2: K_0 derived at use (6 units per layer, 1 EncV less per layer)")
     e.add_argument("--msg-bits", type=int, help="P3-C: messages in Z_p, p = 2^k (default 1, the binary scheme)")
     e.add_argument("--two-key-sigma", type=float, help="P3-A: sigma_e of the F -> f_s switching key (base 2, NAF)")
+    e.add_argument("--two-key", action="store_true",
+                   help="P3-A two keys with sigma_e chosen as the C++ build does (CMake -DTWO_KEY=ON): the largest whose "
+                        "model p_fail is <= 2^-64, or 2^(c-2) with --p-fail-claim c (--two-key-sigma wins)")
+    e.add_argument("--p-fail-claim", type=int, help="claimed log2 p_fail c (CMake -DP_FAIL_CLAIM=c): sets the --two-key "
+                                                    "target to c - 2 and prints the model against c and c - 2")
+    e.add_argument("--ks-qbits", type=int, help="R4-1 (CMake -DKS_QBITS=b): external key switch at Q' (include/Param.h, "
+                                                "b = 22..30) under F; needs two keys; --Bq/--drop are then the gadget "
+                                                "at Q' (default: Param.h's default gadget)")
+    e.add_argument("--v-F", type=float, help="R4-1: variance of the dense user key F (default 0.5)")
     e.add_argument("--json", action="store_true")
     e.set_defaults(func=cmd_eval)
 
@@ -2196,7 +2728,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_search)
 
     x = sub.add_parser("estimator-inputs", help="Sage snippets and a record template for the estimators")
+    x.add_argument("--param-h", help="read the R4-1 Q' table (section 5) from this Param.h (default include/Param.h)")
     x.set_defaults(func=cmd_estimator_inputs)
+
+    def ks_options(sp):   # R4-1 options shared by lut and twokey
+        sp.add_argument("--ks-qbits", type=int, help="R4-1: external key switch at Q' (include/Param.h, b = 22..30) "
+                                                     "under F, with Param.h's default gadget at Q'")
+        sp.add_argument("--Bq", type=int, help="external key-switch gadget base (at Q' with --ks-qbits)")
+        sp.add_argument("--drop", type=int, help="bits dropped by the external key-switch gadget (at Q' with --ks-qbits)")
+        sp.add_argument("--targets", help="comma list of log2 p_fail targets (default -64,-100)")
+        sp.add_argument("--param-h", help="read the Q' table from this Param.h (default include/Param.h)")
 
     lt = sub.add_parser("lut", help="P3-C: 2^k-message lookup tables: noise, p_fail and the KS gadget they need")
     lt.add_argument("--n", type=int, choices=NS_DOC)
@@ -2204,15 +2745,18 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--kappa", type=float, default=1.0,
                     help="outputs summed at the next bootstrap's input (default 1: an output read alone)")
     lt.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
+    ks_options(lt)
     lt.set_defaults(func=cmd_lut)
 
     tk = sub.add_parser("twokey", help="P3-A: largest switching-key noise sigma_e per set and q/sigma_e")
     tk.add_argument("--n", type=int, choices=NS_DOC)
     tk.add_argument("--msg-bits", type=int, default=1, help="P3-C message bits (default 1: NAND)")
     tk.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
+    ks_options(tk)
     tk.set_defaults(func=cmd_twokey)
 
     st = sub.add_parser("selftest", help="internal consistency checks")
+    st.add_argument("--param-h", help="check the R4-1 Q' table of this Param.h (default include/Param.h)")
     st.set_defaults(func=cmd_selftest)
     return ap
 
@@ -2221,6 +2765,8 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "param_h", None):
+            set_param_h(args.param_h)     # R4-1: the Q' table comes from the same Param.h
         return args.func(args)
     except BrokenPipeError:          # output piped into head & co.
         sys.stderr.close()

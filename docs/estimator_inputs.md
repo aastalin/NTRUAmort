@@ -129,3 +129,134 @@ LWE.estimate(fs_8192_h23_all)   # conservative: all L=23 ring samples at the sma
 | two-key f_s n=4096 h=26 | base (sparse key) | 4096        | 8192        | 1,892,353  | 20.85    | 0.00635 (h/n; error sigma_e=124.3) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 1.453 (R_pos=2^9)          | ____            | ____               |
 | two-key f_s n=8192 h=26 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00317 (h/n; error sigma_e=239.0) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 1.457 (R_pos=2^10)         | ____            | ____               |
 | two-key f_s n=8192 h=23 | base (sparse key) | 8192        | 16384       | 5,767,169  | 22.46    | 0.00281 (h/n; error sigma_e=243.5) | narrower side (key), halves not rescaled | ____                 | ____         | ____ (K_0) / ____ (all K_l) | 2.071 (R_pos=2^10)         | ____            | ____               |
+
+## 5. R4-1 raised KS: S4
+
+With -DTWO_KEY=ON -DKS_QBITS=b the external key switch runs at Q' = ks_mod_for_bits(b) of include/Param.h,
+the largest prime = 1 mod 2^14 below 2^b (b = 22..30), under the dense user key F:
+KSK_ij = (e_ij + g'_j f_Q[i]) F^-1 mod Q' (i < N, j < l'). This is a new NTRU instance, S4: dimension n,
+modulus Q', key F ternary with P(0) = 1/2 (variance 0.5), error e_ij of the same distribution, N l' ring
+samples. Rows with f_Q[i] = 0 are e/F; the ratio of two rows is e_a/e_b. DvW input: the narrower of key and
+error, 0.5. Lattice Estimator: LWE with secret F = CenteredBinomial(1) and error CenteredBinomial(1). The users'
+ciphertexts and evk under F stay at q (the "two-key F" rows of section 3).
+Gate: the R4-1 presets (n=2048: KS_QBITS=26 with the gadget (64, 3, 8); n=4096 / 8192: KS_QBITS=27 with the
+default gadget (256, 2, 11); docs/IMPROVEMENTS.md) may be claimed only after 5.1-5.3 pass with the ORIGINAL
+tools: DvW beta >= 331 / 328 / 324 for n = 2048 / 4096 / 8192 (lattice dimension 2n, the TCHES Table 4 cost
+model), lambda0 >= 128 for S4 and lambda0 - delta >= 128 for f_s in the Lattice Estimator. Run n=2048 first:
+it is the only n whose Q' may be near the DvW boundary. Record the outputs in 5.4.
+Not covered by any estimator (state them as assumptions): the key cycle F -> f_s -> f_Q -> F (circular/KDM
+security; the two-key mode already has it, R4-1 moves only the f_Q -> F edge to Q'); F used at two moduli
+(q for users and evk, Q' for the KSK) taken as separate instances; the multi-sample lattice of several KSK rows.
+
+### 5.1 DvW estimator: S4 for every b of the table
+
+```sage
+load("estimator.sage")   # NTRUFatigue/estimator/estimator.sage (DvW), unmodified
+# S4: dense user key F (ternary, P(0)=1/2, variance 1/2) and external-KSK error (same distribution) at Q'.
+# Input = the narrower of key and error = 0.5. Requirement: beta >= 331 / 328 / 324 (lattice dim 4096 / 8192 / 16384).
+# presets: n=2048 KS_QBITS=26, n=4096 KS_QBITS=27, n=8192 KS_QBITS=27; run n=2048 first
+combined_attack_prob(4079617, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=22 (log2 Q'=21.960)
+combined_attack_prob(8273921, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=23 (log2 Q'=22.980)
+combined_attack_prob(16760833, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=24 (log2 Q'=23.999)
+combined_attack_prob(33538049, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=25 (log2 Q'=24.999)
+combined_attack_prob(67043329, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=26 (log2 Q'=25.999)
+combined_attack_prob(133857281, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=27 (log2 Q'=26.996)
+combined_attack_prob(268369921, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=28 (log2 Q'=28.000)
+combined_attack_prob(536690689, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=29 (log2 Q'=29.000)
+combined_attack_prob(1073692673, 2048, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=30 (log2 Q'=30.000)
+combined_attack_prob(4079617, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=22 (log2 Q'=21.960)
+combined_attack_prob(8273921, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=23 (log2 Q'=22.980)
+combined_attack_prob(16760833, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=24 (log2 Q'=23.999)
+combined_attack_prob(33538049, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=25 (log2 Q'=24.999)
+combined_attack_prob(67043329, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=26 (log2 Q'=25.999)
+combined_attack_prob(133857281, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=27 (log2 Q'=26.996)
+combined_attack_prob(268369921, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=28 (log2 Q'=28.000)
+combined_attack_prob(536690689, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=29 (log2 Q'=29.000)
+combined_attack_prob(1073692673, 4096, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=4096 KS_QBITS=30 (log2 Q'=30.000)
+combined_attack_prob(4079617, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=22 (log2 Q'=21.960)
+combined_attack_prob(8273921, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=23 (log2 Q'=22.980)
+combined_attack_prob(16760833, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=24 (log2 Q'=23.999)
+combined_attack_prob(33538049, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=25 (log2 Q'=24.999)
+combined_attack_prob(67043329, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=26 (log2 Q'=25.999)
+combined_attack_prob(133857281, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=27 (log2 Q'=26.996)
+combined_attack_prob(268369921, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=28 (log2 Q'=28.000)
+combined_attack_prob(536690689, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=29 (log2 Q'=29.000)
+combined_attack_prob(1073692673, 8192, 0.5, ntru="circulant", fixed_tours=8)   # S4 n=8192 KS_QBITS=30 (log2 Q'=30.000)
+# contingency (TWO_KEY_DIST=CBD<eta>: F and KSK error both variance eta/2), n=2048 only; only if S4 fails at
+# n=2048 (design_ks 5.4); TWO_KEY_DIST is not implemented
+combined_attack_prob(67043329, 2048, 2.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=26, variance 2.0
+combined_attack_prob(133857281, 2048, 2.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=27, variance 2.0
+combined_attack_prob(268369921, 2048, 2.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=28, variance 2.0
+combined_attack_prob(536690689, 2048, 2.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=29, variance 2.0
+combined_attack_prob(1073692673, 2048, 2.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=30, variance 2.0
+combined_attack_prob(67043329, 2048, 8.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=26, variance 8.0
+combined_attack_prob(133857281, 2048, 8.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=27, variance 8.0
+combined_attack_prob(268369921, 2048, 8.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=28, variance 8.0
+combined_attack_prob(536690689, 2048, 8.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=29, variance 8.0
+combined_attack_prob(1073692673, 2048, 8.0, ntru="circulant", fixed_tours=8)   # S4 n=2048 KS_QBITS=30, variance 8.0
+```
+
+### 5.2 Lattice Estimator: S4 as LWE
+
+m = 2n, and m = N l'_max n with l'_max = 4: every KSK row of the longest gadget CMake accepts at
+Q' (the 3- and 4-bit lookup tables may use l' = 3-4 at the same Q', critique F9).
+
+```sage
+from estimator import *   # Lattice Estimator: S4 as LWE (secret F, error e; rows with f_Q[i] = 0 have b = 0)
+S4_2048_b26 = LWE.Parameters(n=2048, q=67043329, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=4096, tag="ntru-amort-r4-S4-n2048-b26")
+LWE.estimate(S4_2048_b26)
+S4_2048_b26_all = LWE.Parameters(n=2048, q=67043329, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=8388608, tag="ntru-amort-r4-S4-n2048-b26-all")
+LWE.estimate(S4_2048_b26_all)   # conservative: every KSK row of a gadget with l' = 4 (N l' = 4096 ring samples)
+S4_2048_b28 = LWE.Parameters(n=2048, q=268369921, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=4096, tag="ntru-amort-r4-S4-n2048-b28")
+LWE.estimate(S4_2048_b28)
+S4_2048_b28_all = LWE.Parameters(n=2048, q=268369921, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=8388608, tag="ntru-amort-r4-S4-n2048-b28-all")
+LWE.estimate(S4_2048_b28_all)   # conservative: every KSK row of a gadget with l' = 4 (N l' = 4096 ring samples)
+S4_4096_b27 = LWE.Parameters(n=4096, q=133857281, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=8192, tag="ntru-amort-r4-S4-n4096-b27")
+LWE.estimate(S4_4096_b27)
+S4_4096_b27_all = LWE.Parameters(n=4096, q=133857281, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=16777216, tag="ntru-amort-r4-S4-n4096-b27-all")
+LWE.estimate(S4_4096_b27_all)   # conservative: every KSK row of a gadget with l' = 4 (N l' = 4096 ring samples)
+S4_8192_b27 = LWE.Parameters(n=8192, q=133857281, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=16384, tag="ntru-amort-r4-S4-n8192-b27")
+LWE.estimate(S4_8192_b27)
+S4_8192_b27_all = LWE.Parameters(n=8192, q=133857281, Xs=ND.CenteredBinomial(1), Xe=ND.CenteredBinomial(1), m=33554432, tag="ntru-amort-r4-S4-n8192-b27-all")
+LWE.estimate(S4_8192_b27_all)   # conservative: every KSK row of a gadget with l' = 4 (N l' = 4096 ring samples)
+```
+
+### 5.3 f_s at the floor sigma_e = 1
+
+Every R4 preset is a two-key build whose sigma_e is tuned (the largest within P_FAIL_CLAIM - 2), so f_s is
+recorded once per n at sigma_e = 1, the floor setup_two_key() enforces: the attacks the Lattice Estimator
+models do not get easier with a larger error [Inf], so one run per n covers every preset (plan C4). h is the
+paper weight. K_0 alone (m = n) and all L = bit_width(q-1) ring samples (m = L n), both at error stddev
+sigma_e = 1 (conservative: K_0's error e_0 + F has variance sigma_e^2 + 1/2, the differences K_l - 2 K_(l-1)
+have 5 sigma_e^2). The DvW input min(h/n, sigma_e^2 + 1/2) = h/n does not depend on sigma_e: the base-ring
+lines of section 1 cover f_s.
+
+```sage
+from estimator import *   # Lattice Estimator
+fs_2048_h46_floor = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=1.0), m=2048, tag="ntru-amort-r4-fs-n2048-h46-floor-K0")
+LWE.estimate(fs_2048_h46_floor)   # K_0 alone; sigma_e = 1, q/sigma_e = 2^19.85
+fs_2048_h46_floor_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=1.0), m=40960, tag="ntru-amort-r4-fs-n2048-h46-floor-all")
+LWE.estimate(fs_2048_h46_floor_all)   # conservative: all L=20 ring samples at the smallest error
+fs_4096_h32_floor = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=1.0), m=4096, tag="ntru-amort-r4-fs-n4096-h32-floor-K0")
+LWE.estimate(fs_4096_h32_floor)   # K_0 alone; sigma_e = 1, q/sigma_e = 2^20.85
+fs_4096_h32_floor_all = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=1.0), m=86016, tag="ntru-amort-r4-fs-n4096-h32-floor-all")
+LWE.estimate(fs_4096_h32_floor_all)   # conservative: all L=21 ring samples at the smallest error
+fs_8192_h26_floor = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=1.0), m=8192, tag="ntru-amort-r4-fs-n8192-h26-floor-K0")
+LWE.estimate(fs_8192_h26_floor)   # K_0 alone; sigma_e = 1, q/sigma_e = 2^22.46
+fs_8192_h26_floor_all = LWE.Parameters(n=8192, q=5767169, Xs=ND.SparseTernary(n=8192, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=1.0), m=188416, tag="ntru-amort-r4-fs-n8192-h26-floor-all")
+LWE.estimate(fs_8192_h26_floor_all)   # conservative: all L=23 ring samples at the smallest error
+```
+
+### 5.4 Record template (fill every ____ from the original tools)
+
+| set                     | ring                   | ring degree | lattice dim | modulus     | log2 mod | input variance                 | scaling                                  | beta (original Sage) | P[DSD first] | lambda0 (Lattice Est.)      | delta (exact, this script) | lambda0 - delta           | tool commit / date |
+|-------------------------|------------------------|-------------|-------------|-------------|----------|--------------------------------|------------------------------------------|----------------------|--------------|-----------------------------|----------------------------|---------------------------|--------------------|
+| S4 n=2048 b=26 (preset) | KSK at Q' (user key F) | 2048        | 4096        | 67,043,329  | 25.999   | 0.5 (F and e both P(0)=1/2)    | none: halves alike                       | ____ (need >= 331)   | ____         | ____ (m=2n) / ____ (all)    | n/a                        | n/a (need lambda0 >= 128) | ____               |
+| S4 n=2048 b=28          | KSK at Q' (user key F) | 2048        | 4096        | 268,369,921 | 28.000   | 0.5 (F and e both P(0)=1/2)    | none: halves alike                       | ____ (need >= 331)   | ____         | ____ (m=2n) / ____ (all)    | n/a                        | n/a (need lambda0 >= 128) | ____               |
+| S4 n=4096 b=27 (preset) | KSK at Q' (user key F) | 4096        | 8192        | 133,857,281 | 26.996   | 0.5 (F and e both P(0)=1/2)    | none: halves alike                       | ____ (need >= 328)   | ____         | ____ (m=2n) / ____ (all)    | n/a                        | n/a (need lambda0 >= 128) | ____               |
+| S4 n=8192 b=27 (preset) | KSK at Q' (user key F) | 8192        | 16384       | 133,857,281 | 26.996   | 0.5 (F and e both P(0)=1/2)    | none: halves alike                       | ____ (need >= 324)   | ____         | ____ (m=2n) / ____ (all)    | n/a                        | n/a (need lambda0 >= 128) | ____               |
+| f_s floor n=2048 h=46   | base (sparse key)      | 2048        | 4096        | 946,177     | 19.85    | 0.02246 (h/n; error sigma_e=1) | narrower side (key), halves not rescaled | section 1 (h/n)      | section 1    | ____ (K_0) / ____ (all K_l) | 4.829 (R_pos=2^7)          | ____                      | ____               |
+| f_s floor n=4096 h=32   | base (sparse key)      | 4096        | 8192        | 1,892,353   | 20.85    | 0.00781 (h/n; error sigma_e=1) | narrower side (key), halves not rescaled | section 1 (h/n)      | section 1    | ____ (K_0) / ____ (all K_l) | 0.724 (R_pos=2^9)          | ____                      | ____               |
+| f_s floor n=8192 h=26   | base (sparse key)      | 8192        | 16384       | 5,767,169   | 22.46    | 0.00317 (h/n; error sigma_e=1) | narrower side (key), halves not rescaled | section 1 (h/n)      | section 1    | ____ (K_0) / ____ (all K_l) | 1.457 (R_pos=2^10)         | ____                      | ____               |
+
+Add a row for every other b you run (5.1 lists the whole table).
