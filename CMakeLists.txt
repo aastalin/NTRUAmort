@@ -156,6 +156,33 @@ if(NOT L_POS STREQUAL "")
     add_definitions(-DLPOS_OVERRIDE=${L_POS})
 endif()
 
+# R4-0: FIXED_SEED=s makes every run reproducible: the k-th random generator created (k = 0, 1, ...
+# in the order the samplers are first used) is seeded with seed_seq{s, k}. For bit-identity checks
+# (scripts/bitid.sh) only, never for real keys.
+run_option(FIXED_SEED "")
+if(NOT FIXED_SEED STREQUAL "")
+    if(NOT FIXED_SEED MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "FIXED_SEED must be a non-negative integer (got '${FIXED_SEED}')")
+    endif()
+    message(WARNING "FIXED_SEED: reproducible keys, for bit-identity checks only, never for real keys")
+    add_definitions(-DNTRU_FIXED_SEED=${FIXED_SEED})
+endif()
+
+# R4-0: P_FAIL_CLAIM=c, the claimed log2 failure probability (e.g. -120). FAILURE_PROBABILITY then
+# checks the measured output noise against it (claim gate) and the parameter report compares the
+# model with it. Reporting only: it changes no key and no parameter.
+run_option(P_FAIL_CLAIM "")
+if(NOT P_FAIL_CLAIM STREQUAL "")
+    if(NOT P_FAIL_CLAIM MATCHES "^-[1-9][0-9]?[0-9]?$")
+        message(FATAL_ERROR "P_FAIL_CLAIM must be a negative integer in -999..-1, the claimed log2 p_fail (got '${P_FAIL_CLAIM}')")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "P_FAIL_CLAIM applies to the amortized parameter sets (the native ones have no noise model)")
+    endif()
+    add_definitions(-DP_FAIL_CLAIM=${P_FAIL_CLAIM})
+endif()
+message(STATUS "Checks: FIXED_SEED=${FIXED_SEED} P_FAIL_CLAIM=${P_FAIL_CLAIM}")
+
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     add_definitions(-DREJECT_SAMPLING)
 elseif(SELECTED_FUNC STREQUAL "FAILURE_PROBABILITY")

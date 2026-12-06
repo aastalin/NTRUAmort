@@ -279,7 +279,9 @@ void NTRUScheme::modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod)
     }
 }
 
-Poly NTRUScheme::keySwitching(std::vector<Poly>& ct)
+// ct is read through the const overloads only: the non-const Poly::data() would clear the NTT
+// flags of every input row (a write, and a data race once several threads gather from the rows)
+Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
 {
     PROF_CAT(prof::CAT_EXTKS);
     std::vector<Poly> decomp = create_poly_vector(l_q, n, q);
@@ -616,6 +618,22 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
     gadget_q = helper::init_gadget(base_q, q, drop_q);
     l_q = gadget_q.L;
 
+    // both exact gadgets must cover log2 Q; the error names the option that sets the widths (the
+    // automorphism gadget keeps its preset widths when only ACC_Q or ACC_WIDTHS is given)
+    auto check_cover = [](const std::vector<uint32_t>& w, const char* which, const char* option) {
+        uint64_t total = 0;
+        std::string ws;
+        for( size_t j=0; j<w.size(); j++ ) { total += w[j]; ws += (j ? "," : "") + std::to_string(w[j]); }
+        const uint64_t bits = std::bit_width(Q-1);
+        if( !w.empty() && total<bits ) {
+            throw std::runtime_error(std::string(which) + " gadget widths {" + ws + "} cover " + std::to_string(total)
+                                     + " bits, but Q = " + std::to_string(Q) + " needs " + std::to_string(bits)
+                                     + ": give widths that cover it with " + option);
+        }
+    };
+    check_cover(widths_Q, "accumulator", "-DACC_WIDTHS=...");
+    check_cover(widths_aut, "automorphism", "-DAUT_WIDTHS=... (ACC_WIDTHS does not change the automorphism gadget)");
+
     gadget_Q = helper::init_gadget_widths(widths_Q, Q);
     l_Q = gadget_Q.L;
 
@@ -804,7 +822,10 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly&
 // Folding the key once lets an external product skip the NTT of digit 0.
 void AmortizedScheme::fold_key(std::vector<Poly>& key, const helper::Gadget& g, uint64_t mod, bool to_folded)
 {
-    if( g.drop ) throw std::runtime_error("fold_key: exact gadget (drop==0) required");
+    if( g.kind!=helper::Gadget::EXACT || g.drop ) {
+        throw std::runtime_error("fold_key: " + helper::gadget_name(g) + ": folding (K_0, K_j - g_j K_0) needs an "
+                                 "exact gadget (sum_j g_j d_j = x)");
+    }
     if( key.size()!=g.L ) throw std::runtime_error("fold_key: key/gadget length mismatch");
 
     const uint64_t* k0 = key[0].get_ntt_data();

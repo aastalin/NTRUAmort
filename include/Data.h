@@ -28,12 +28,16 @@ public:
     Poly(Poly&&) = default; 
     Poly& operator=(Poly&&) = default;
 
+    // The non-const data() and operator[] assume a write and clear the NTT flags. Code that only
+    // reads (in particular a gather from Polys another thread may read too) must use the const
+    // overloads, which write nothing.
     uint64_t* data() {
         ntt_valid = false;
         ntt_only  = false;
         return coeff.data();
     }
     const uint64_t* data() const { return coeff.data(); }
+    bool ntt_cached() const { return ntt_valid; }   // the NTT form is up to date (tests)
 
     /* ntt */
     uint64_t* get_ntt_data(intel::hexl::NTT* ntt_engine=nullptr) {

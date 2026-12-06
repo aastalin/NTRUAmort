@@ -206,17 +206,31 @@ inline void reduce_row(uint64_t* out, const uint64_t* acc, size_t len, const Laz
 //   Gadget
 //---------------------------
 
+// R4-0: every gadget carries its kind, and each consumer checks it.
+//   EXACT       sum_j g_j d_j = x exactly. Built by init_gadget(B, mod, 0) and init_gadget_widths().
+//               Accepted everywhere; the only kind fold_key() accepts.
+//   APPROX_KS   the external key switch's gadget: drop > 0 low bits dropped, rounded half up,
+//               uniform base. Built by init_gadget(B, mod, drop > 0). Only gadget_decomposition().
+//   APPROX_ACC  an approximate accumulator gadget (mean-zero rounding; not built yet). Refused by
+//               fold_key() and gadget_decomposition().
+// Default member initialisers: a default-constructed gadget is empty (L = 0), never garbage.
 struct Gadget {
+    enum Kind : uint8_t { EXACT = 0, APPROX_KS = 1, APPROX_ACC = 2 };
     std::vector<uint64_t> mat;
-    uint64_t base;
-    size_t L;
-    uint64_t logb;
-    uint64_t mask;
-    uint64_t thres;
-    uint64_t offmod;
-    uint64_t drop;
+    uint64_t base = 0;
+    size_t L = 0;
+    uint64_t logb = 0;
+    uint64_t mask = 0;
+    uint64_t thres = 0;
+    uint64_t offmod = 0;
+    uint64_t drop = 0;
     std::vector<uint32_t> width;   // bits of digit j (low to high)
     std::vector<uint32_t> shift;   // bit position of digit j above the dropped bits
+    Kind kind = EXACT;
+
+    size_t rows() const { return L; }                          // operand rows of one MAC
+    size_t j0()   const { return kind==APPROX_ACC ? 0 : 1; }   // first digit that is forward-transformed
+    size_t fwd()  const { return L>j0() ? L-j0() : 0; }        // forward NTTs per decomposed source
 };
 
 inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
@@ -251,7 +265,7 @@ inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
     std::vector<uint32_t> shift(l);
     for( size_t i=0; i<l; i++ ) shift[i] = static_cast<uint32_t>(i*logb);
 
-    return {matrix, base, l, logb, mask, thres, offmod, drop, width, shift};
+    return {matrix, base, l, logb, mask, thres, offmod, drop, width, shift, drop ? Gadget::APPROX_KS : Gadget::EXACT};
 }
 
 // P1: exact gadget with per-digit widths (low to high), e.g. {7,6,6,6} for Q < 2^25.
@@ -282,17 +296,38 @@ inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t m
     const bool uniform = std::all_of(widths.begin(), widths.end(), [&](uint32_t w) { return w==widths[0]; });
     const uint64_t logb = uniform ? widths[0] : 0;
     const uint64_t base = uniform ? (uint64_t(1) << logb) : 0;
-    return {matrix, base, L, logb, uniform ? base-1 : 0, uniform ? base>>1 : 0, offset % mod, 0, widths, shift};
+    return {matrix, base, L, logb, uniform ? base-1 : 0, uniform ? base>>1 : 0, offset % mod, 0, widths, shift, Gadget::EXACT};
 }
 
 inline std::string gadget_str(const Gadget& g) {
+    if( g.L==0 ) return "{}";
     std::string s = "{";
     for( size_t j=0; j<g.L; j++ ) s += std::to_string(g.width[j]) + (j+1<g.L ? "," : "}");
     return s;
 }
 
-inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, Gadget& g)
+inline const char* gadget_kind_name(Gadget::Kind k) {
+    switch( k ) {
+        case Gadget::EXACT:      return "EXACT";
+        case Gadget::APPROX_KS:  return "APPROX_KS";
+        case Gadget::APPROX_ACC: return "APPROX_ACC";
+    }
+    return "unknown kind";
+}
+
+// for error messages, e.g. "APPROX_KS gadget {2,2,2,2,2,2,2} (drop 6)"
+inline std::string gadget_name(const Gadget& g) {
+    std::string s = std::string(gadget_kind_name(g.kind)) + " gadget " + gadget_str(g);
+    if( g.drop ) s += " (drop " + std::to_string(g.drop) + ")";
+    return s;
+}
+
+inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, const Gadget& g)
 {
+    if( g.kind==Gadget::APPROX_ACC ) {
+        throw std::runtime_error("gadget_decomposition: " + gadget_name(g) + ": the accumulator's approximate "
+                                 "gadget rounds to mean zero; this decomposition rounds half up (external key switch)");
+    }
     const size_t len = src.size();
     const uint64_t mod = src.mod();
 
@@ -408,7 +443,13 @@ inline double naf_weight_mean(uint64_t mod)
 inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
                                  const Gadget& g, size_t j0, uint64_t* tmp)
 {
-    if( g.drop ) throw std::runtime_error("gadget_decompose_raw: exact gadget (drop==0) required");
+    if( g.kind==Gadget::APPROX_KS ) {
+        throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + " is the external key switch's "
+                                 "approximate gadget (dropped bits, rounded half up): use gadget_decomposition()");
+    }
+    if( g.kind!=Gadget::EXACT || g.drop ) {
+        throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": only exact gadgets are decomposed here");
+    }
 
     const uint64_t offmod = g.offmod;
     for( size_t k=0; k<len; k++ ) {

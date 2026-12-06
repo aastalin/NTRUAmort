@@ -71,7 +71,7 @@ public:
 
     /* bootstrapping */
     void modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod);
-    Poly keySwitching(std::vector<Poly>& ct);
+    Poly keySwitching(const std::vector<Poly>& ct);   // reads ct through const access only
 
     /* NTT engines (tests) */
     intel::hexl::NTT& get_engine_Q() { return *engine_Q; }
@@ -305,6 +305,33 @@ public:
     const std::vector<std::vector<Poly>>& get_bsk_sgn() const { return bsk_sgn; }
     const std::vector<Poly>& get_ksk_aut() const { return ksk_aut; }
 };
+
+
+//---------------------------
+//   R4-0: canonical key-generation sequence (amortized scheme)
+//---------------------------
+//
+// One sequence for BOOTSTRAP, FAILURE_PROBABILITY, MEMORY_CHECK (main.cpp keygen_amortized()) and
+// the tests. The steps that draw random numbers keep the order they have always had, so a
+// FIXED_SEED build draws the same keys; later additions must only insert steps that draw none.
+// set_message_modulus() and set_two_key() come first (they shape gen_sk_key()).
+struct KeygenSteps {
+    std::function<void(AmortizedScheme&)> two_key;   // after gen_gadget_matrix(): the F -> f_s switching key
+    bool p2_keys = false;                            // gen_bs_key_p2() instead of gen_bs_key()
+    bool ksk_aut = true;                             // gen_automorphism_ks_key()
+};
+
+inline void gen_amortized_keys(AmortizedScheme& scheme, const KeygenSteps& steps)
+{
+    scheme.gen_sk_key();
+    scheme.gen_evk_key((5*q+4) / 8);
+    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+    if( steps.two_key ) steps.two_key(scheme);
+    if( steps.p2_keys ) scheme.gen_bs_key_p2((Q+2) / 4);
+    else                scheme.gen_bs_key((Q+2) / 4);
+    scheme.gen_ks_key();
+    if( steps.ksk_aut ) scheme.gen_automorphism_ks_key();
+}
 
 
 #endif

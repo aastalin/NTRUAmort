@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -155,11 +156,43 @@ inline bool equal(const Poly& a, const Poly& b) {
 // seeded each mt19937_64 from one 32-bit value, so the keys and noise of a run came from one of
 // 2^32 streams, open to a seed search whatever the lattice parameters (found in the P3-A review).
 // mt19937_64 is still not a cryptographic generator; this is research code.
+#ifdef NTRU_FIXED_SEED
+// R4-0, cmake -DFIXED_SEED=s (bit-identity checks only, never real keys): the k-th generator
+// created, k = 0, 1, ... in the order the samplers are first used, is seeded with seed_seq{s, k}.
+// The seed is read as a decimal string, as the reference patch of the bit-identity protocol reads
+// its NTRU_FIXED_SEED environment variable, so both give the same streams.
+#define NTRU_SEED_STRING_(x) #x
+#define NTRU_SEED_STRING(x) NTRU_SEED_STRING_(x)
+inline std::mt19937_64 make_seeded_rng() {
+    static uint64_t calls = 0;
+    std::seed_seq seq{ static_cast<uint64_t>(std::strtoull(NTRU_SEED_STRING(NTRU_FIXED_SEED), nullptr, 10)), calls++ };
+    return std::mt19937_64(seq);
+}
+#else
 inline std::mt19937_64 make_seeded_rng() {
     std::random_device rd;
     std::seed_seq seq{ rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd() };
     return std::mt19937_64(seq);
 }
+#endif
+
+
+//---------------------------
+//   R4-0: ciphertext hash (CIPHERTEXT_HASH, FAILURE_HASH lines of the bit-identity protocol)
+//---------------------------
+
+// Mixes coefficients in index order into h; add() of several ciphertexts folds them in order.
+struct CoeffHash {
+    uint64_t h = 0x243F6A8885A308D3ULL;
+    void add(const Poly& c) {
+        const uint64_t* p = c.data();
+        for( size_t i=0; i<c.size(); i++ ) {
+            uint64_t x = p[i] + 0x9E3779B97F4A7C15ULL + (h<<6) + (h>>2);
+            x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 29;
+            h ^= x;
+        }
+    }
+};
 
 inline Poly generate_random_binary(size_t size, uint64_t mod) {
     Poly poly(size, mod);

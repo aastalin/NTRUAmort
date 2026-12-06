@@ -60,22 +60,43 @@ struct Budget {
     double V_2k = 0;       // two-key switch of the bootstrap input (0 with one key)
 };
 
-inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h, size_t lpos,
-                     const helper::Gadget& gQ, const helper::Gadget& gAut, const helper::Gadget& gq,
-                     double s2, double v=0.5, double sigma2=0.5, uint64_t p_msg=2)
+// R4-0: everything the output-noise model reads. main.cpp's build_model() is the one place that
+// fills it for a build; later steps append fields whose defaults keep today's arithmetic.
+struct ModelInputs {
+    size_t n = 0;  uint64_t q = 0;  size_t N = 0;  uint64_t Q = 0;  uint64_t h = 0;  size_t lpos = 0;
+    const helper::Gadget* gQ   = nullptr;   // accumulator gadget (EncV)
+    const helper::Gadget* gAut = nullptr;   // automorphism key-switch gadget
+    const helper::Gadget* gq   = nullptr;   // external key-switch gadget
+    double s2 = 0;            // noise variance of bsk / ksk_aut
+    double v = 0.5;           // variance of f' (ternary)
+    double sigma2 = 0.5;      // noise variance of the external KSK
+    uint64_t p_msg = 2;       // message modulus p (2: NAND)
+    uint64_t q_ks = 0;        // modulus of the external key switch; 0 = q (a raised modulus comes later)
+    double vF = 0.5;          // variance of the dense key F (used with a raised key-switch modulus)
+};
+
+inline Budget budget(const ModelInputs& in)
 {
+    if( !in.gQ || !in.gAut || !in.gq ) throw std::runtime_error("noise::budget: a gadget is missing in ModelInputs");
+    if( in.q_ks!=0 && in.q_ks!=in.q ) throw std::runtime_error("noise::budget: an external key switch at q_ks != q is not modelled yet");
+    const helper::Gadget& gQ   = *in.gQ;
+    const helper::Gadget& gAut = *in.gAut;
+    const helper::Gadget& gq   = *in.gq;
+    const uint64_t h = in.h;
+    const size_t lpos = in.lpos;
+
     Budget b{};
-    const double dn = static_cast<double>(n_), dN = static_cast<double>(N_);
-    const double fv = 4.0*static_cast<double>(p_msg)*static_cast<double>(p_msg)*v;   // Var(2p f'_i): 16v for p = 2
-    b.p       = p_msg;
-    b.scale   = std::pow(static_cast<double>(q_)/static_cast<double>(Q_), 2.0);
+    const double dn = static_cast<double>(in.n), dN = static_cast<double>(in.N);
+    const double fv = 4.0*static_cast<double>(in.p_msg)*static_cast<double>(in.p_msg)*in.v;   // Var(2p f'_i): 16v for p = 2
+    b.p       = in.p_msg;
+    b.scale   = std::pow(static_cast<double>(in.q)/static_cast<double>(in.Q), 2.0);
     b.E_acc0  = dN*fv/4.0;
-    b.dE_ep   = dN*s2*gadget_gamma2_sum(gQ);
-    b.E_ksaut = dN*s2*gadget_gamma2_sum(gAut);
+    b.dE_ep   = dN*in.s2*gadget_gamma2_sum(gQ);
+    b.E_ksaut = dN*in.s2*gadget_gamma2_sum(gAut);
     b.E_ms    = 1.0 + dN*fv;
-    b.E_ks    = dn*dN*static_cast<double>(gq.L)*gamma2(static_cast<uint32_t>(gq.logb))*sigma2
+    b.E_ks    = dn*dN*static_cast<double>(gq.L)*gamma2(static_cast<uint32_t>(gq.logb))*in.sigma2
               + dN*(std::ldexp(1.0, 2*static_cast<int>(gq.drop))/12.0)*fv;
-    b.E_round = std::pow(static_cast<double>(q_)/(2.0*dN), 2.0)*static_cast<double>(h)/12.0;
+    b.E_round = std::pow(static_cast<double>(in.q)/(2.0*dN), 2.0)*static_cast<double>(h)/12.0;
 
     const double hh = static_cast<double>(h);
     b.blind_paper     = b.E_acc0 + hh*static_cast<double>(lpos+1)*b.dE_ep + hh*static_cast<double>(lpos)*b.E_ksaut;
@@ -93,6 +114,18 @@ inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h,
     b.blind_p2 = b.E_acc0 + hh*(units*layers2 + last1)*b.dE_ep + last1*b.E_ksaut;
     b.E_p2     = b.scale*b.blind_p2 + b.E_ms + b.E_ks;
     return b;
+}
+
+// the original positional interface (tests use it), a thin wrapper: same arithmetic
+inline Budget budget(size_t n_, uint64_t q_, size_t N_, uint64_t Q_, uint64_t h, size_t lpos,
+                     const helper::Gadget& gQ, const helper::Gadget& gAut, const helper::Gadget& gq,
+                     double s2, double v=0.5, double sigma2=0.5, uint64_t p_msg=2)
+{
+    ModelInputs in;
+    in.n = n_;  in.q = q_;  in.N = N_;  in.Q = Q_;  in.h = h;  in.lpos = lpos;
+    in.gQ = &gQ;  in.gAut = &gAut;  in.gq = &gq;
+    in.s2 = s2;  in.v = v;  in.sigma2 = sigma2;  in.p_msg = p_msg;
+    return budget(in);
 }
 
 // log2 of erfc(t/sqrt(2E)), with an asymptotic expansion once erfc underflows

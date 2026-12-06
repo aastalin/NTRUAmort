@@ -6,9 +6,13 @@
 //---------------------------------------------------------------------------
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
+#include <string>
 #include <vector>
 #include "NTRU.h"
 #include "NoiseModel.h"
@@ -41,13 +45,25 @@ inline Poly random_poly(size_t len, uint64_t mod, std::mt19937_64& gen) {
     return p;
 }
 
+// the canonical key-generation sequence (include/NTRU.h) with the 1-bit keys and ksk_aut, which
+// the tests compare against; the tests set the message modulus and the two-key mode themselves
 inline void keygen_amortized(AmortizedScheme& scheme) {
-    scheme.gen_sk_key();
-    scheme.gen_evk_key((5*q+4)/8);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-    scheme.gen_bs_key((Q+2)/4);
-    scheme.gen_ks_key();
-    scheme.gen_automorphism_ks_key();
+    gen_amortized_keys(scheme, KeygenSteps{});
+}
+
+// the same with two keys: the F -> f_s switching key with a given sigma_e
+inline void keygen_two_key(AmortizedScheme& scheme, double sigma_e) {
+    scheme.set_two_key(true);
+    KeygenSteps steps;
+    steps.two_key = [sigma_e](AmortizedScheme& s) { s.gen_two_key_ksk(sigma_e); };
+    gen_amortized_keys(scheme, steps);
+}
+
+// f() throws an exception whose message contains `needle`
+template <typename F>
+inline bool throws_with(F&& f, const char* needle) {
+    try { f(); } catch( const std::exception& e ) { return std::string(e.what()).find(needle)!=std::string::npos; }
+    return false;
 }
 
 inline std::vector<Poly> folded(std::vector<Poly> key, const helper::Gadget& g) {
@@ -151,6 +167,58 @@ inline void test_decomposition(AmortizedScheme& scheme)
         snprintf(msg, sizeof(msg), "%s: exact, sum_j g_j d_j == x (mod Q)", names[gi]);
         check(exact, msg);
     }
+}
+
+
+//---------------------------
+//   R4-0: gadget kinds
+//---------------------------
+
+inline void test_gadget_kinds(AmortizedScheme& scheme)
+{
+    printf("  [gadget] default gadget, gadget kinds, and the consumers that refuse a kind\n");
+    using helper::Gadget;
+    const Gadget d;
+    check(d.mat.empty() && d.base==0 && d.L==0 && d.logb==0 && d.mask==0 && d.thres==0 && d.offmod==0 && d.drop==0
+          && d.width.empty() && d.shift.empty() && d.kind==Gadget::EXACT && d.rows()==0 && d.fwd()==0,
+          "a default-constructed Gadget is empty (L = 0, kind EXACT, no forward NTT), not uninitialised");
+
+    const Gadget& gq = scheme.gadget_q;
+    const Gadget& gQ = scheme.gadget_Q;
+    char msg[200];
+    snprintf(msg, sizeof(msg), "external key-switch gadget (drop %lu) is %s", static_cast<unsigned long>(gq.drop),
+             helper::gadget_kind_name(gq.kind));
+    check(gq.kind==(gq.drop ? Gadget::APPROX_KS : Gadget::EXACT), msg);
+    check(gQ.kind==Gadget::EXACT && scheme.gadget_aut.kind==Gadget::EXACT && gQ.rows()==gQ.L && gQ.j0()==1 && gQ.fwd()==gQ.L-1,
+          "accumulator and automorphism gadgets are EXACT: L operand rows, digits 1..L-1 forward-transformed");
+    const Gadget ks = helper::init_gadget(4, q, 6);
+    check(ks.kind==Gadget::APPROX_KS && helper::init_gadget(2, q, 0).kind==Gadget::EXACT,
+          "init_gadget: APPROX_KS with dropped bits, EXACT without");
+
+    std::vector<Poly> key = create_poly_vector(ks.L, n, q);
+    check(throws_with([&]{ AmortizedScheme::fold_key(key, ks, q, true); }, "APPROX_KS gadget"),
+          "fold_key refuses the APPROX_KS gadget and names it");
+    std::vector<uint64_t> raw(ks.L*n), tmp(n), src(n, 1);
+    check(throws_with([&]{ helper::gadget_decompose_raw(raw.data(), src.data(), n, q, ks, 1, tmp.data()); }, "APPROX_KS gadget"),
+          "gadget_decompose_raw refuses the APPROX_KS gadget and names it");
+    std::vector<Poly> dec = create_poly_vector(ks.L, n, q);
+    check(!throws_with([&]{ helper::gadget_decomposition(dec, Poly(n, q), ks); }, ""),
+          "gadget_decomposition takes the APPROX_KS gadget");
+
+    Gadget acc = gQ;   // no APPROX_ACC gadget is built yet: relabel a copy to check the refusals
+    acc.kind = Gadget::APPROX_ACC;
+    std::vector<Poly> vec = create_poly_vector(acc.L, N, Q);
+    check(throws_with([&]{ helper::gadget_decomposition(vec, Poly(N, Q), acc); }, "APPROX_ACC gadget")
+          && throws_with([&]{ AmortizedScheme::fold_key(vec, acc, Q, true); }, "APPROX_ACC gadget")
+          && acc.j0()==0 && acc.fwd()==acc.L,
+          "APPROX_ACC: refused by gadget_decomposition and fold_key; all L digits forward-transformed");
+
+    // widths that do not cover log2 Q: the error names the CMake option
+    AmortizedScheme t;
+    check(throws_with([&]{ t.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, {3, 3}); }, "-DAUT_WIDTHS"),
+          "automorphism widths not covering log2 Q: the error names -DAUT_WIDTHS");
+    check(throws_with([&]{ t.gen_gadget_matrix(amortized_bq, amortized_dropq, {3, 3}, aut_gadget_widths); }, "-DACC_WIDTHS"),
+          "accumulator widths not covering log2 Q: the error names -DACC_WIDTHS");
 }
 
 
@@ -404,6 +472,17 @@ inline void test_key_switch(AmortizedScheme& scheme)
         ok &= equal(ref, res);
     }
     check(ok, "keySwitching == original term-by-term version (2 random inputs)");
+
+    // R4-0: the gather reads the input rows through const access only. The non-const Poly::data()
+    // would clear their NTT flags (a write to shared rows; a data race once threads gather).
+    std::vector<Poly> ct;
+    for( size_t k=0; k<n; k++ ) ct.push_back(random_poly(N, q, gen));
+    Poly ref = scheme.keySwitching(ct);
+    for( auto& p : ct ) p.mark_ntt_only();   // flags only: the coefficients stay what they are
+    Poly res = scheme.keySwitching(ct);
+    bool flags = true;
+    for( const auto& p : ct ) flags &= p.ntt_cached();
+    check(flags && equal(ref, res), "keySwitching gathers through const access: the input rows' NTT flags stay set");
 }
 
 
@@ -878,14 +957,7 @@ inline void test_two_key()
     const double sigma_e = 40.0;
     printf("  [twokey] dense user key F, sparse bootstrapping key f_s, switch with sigma_e=%.0f (base 2, NAF)\n", sigma_e);
     AmortizedScheme s;
-    s.set_two_key(true);
-    s.gen_sk_key();
-    s.gen_evk_key((5*q+4)/8);
-    s.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-    s.gen_two_key_ksk(sigma_e);
-    s.gen_bs_key((Q+2)/4);
-    s.gen_ks_key();
-    s.gen_automorphism_ks_key();
+    keygen_two_key(s, sigma_e);
 
     size_t wF = 0, ws = 0;
     for( size_t i=0; i<n; i++ ) { wF += (s.get_sk()[i]!=0); ws += (s.bs_key()[i]!=0); }
@@ -987,14 +1059,7 @@ inline void test_two_key_lut()
     printf("  [twokey] p=%lu lookup table under two keys (sigma_e=%.0f), P0 and P2 paths\n", static_cast<unsigned long>(p), sigma_e);
     AmortizedScheme s;
     s.set_message_modulus(p);
-    s.set_two_key(true);
-    s.gen_sk_key();
-    s.gen_evk_key((5*q+4)/8);
-    s.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-    s.gen_two_key_ksk(sigma_e);
-    s.gen_bs_key((Q+2)/4);
-    s.gen_ks_key();
-    s.gen_automorphism_ks_key();
+    keygen_two_key(s, sigma_e);
 
     const auto lut = s.make_lut({1, 3, 0, 2});
     Poly m = generate_random_message(n, q, p);
@@ -1020,28 +1085,98 @@ inline void test_two_key_lut()
     check(wrong2==0, msg);
 }
 
+//---------------------------
+//   R4-0: FIXED_SEED
+//---------------------------
+
+// The samplers keep one stream each for the whole process, so the key sets of one run differ
+// (FAILURE_PROBABILITY with FAIL_KEYS > 1 needs that), also when every stream has a fixed seed.
+inline void test_seed()
+{
+#ifdef NTRU_FIXED_SEED
+    printf("  [seed] FIXED_SEED=%s: two key generations in one process give different keys\n",
+           NTRU_SEED_STRING(NTRU_FIXED_SEED));
+    AmortizedScheme a, b;
+    keygen_amortized(a);
+    keygen_amortized(b);
+    const bool bsk = std::memcmp(a.get_bsk_sgn()[0][0].get_ntt_data(), b.get_bsk_sgn()[0][0].get_ntt_data(),
+                                 N*sizeof(uint64_t))!=0;
+    const bool ksk = std::memcmp(a.ksk_ntt(0, 0), b.ksk_ntt(0, 0), n*sizeof(uint32_t))!=0;
+    check(!equal(a.get_sk(), b.get_sk()) && !equal(a.get_acc_sk(), b.get_acc_sk()) && bsk && ksk,
+          "the second key set differs from the first (f, f_Q, BSK, KSK)");
+#endif
+}
+
+// Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
+// those groups; without it every group runs.
 inline int run_all()
 {
     printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
-    AmortizedScheme scheme;
+    AmortizedScheme scheme;   // keys below, once the group filter is known to be valid
+
+#ifdef NTRU_FIXED_SEED
+    const char* seed_skip = nullptr;
+#else
+    const char* seed_skip = "needs a FIXED_SEED build";
+#endif
+    struct Group { const char* tag; std::function<void()> run; const char* skip = nullptr; };
+    const std::vector<Group> groups = {
+        { "ntt",    [&]{ test_ntt_tables(scheme); } },
+        { "decomp", [&]{ test_decomposition(scheme); } },
+        { "gadget", [&]{ test_gadget_kinds(scheme); } },
+        { "p1",     [&]{ test_p1_noise_and_gadgets(); } },
+        { "lazy",   [&]{ test_lazy_reduction(); } },
+        { "ep",     [&]{ test_external_product(scheme); } },
+        { "extKS",  [&]{ test_key_switch(scheme); } },
+        { "boot",   [&]{ test_bootstrap_bit_exact(scheme); } },
+        { "p2",     [&]{ test_p2_layers(scheme); test_p2_small_m(scheme); test_p2_last_layer(scheme); test_p2_end_to_end(scheme); } },
+        { "lut",    [&]{ test_lut_test_vector(); test_lut_binary(scheme); test_lut_end_to_end(4); } },
+        { "twokey", [&]{ test_two_key(); test_two_key_lut(); } },
+        { "seed",   [&]{ test_seed(); }, seed_skip },
+    };
+
+    auto lower = [](std::string t) {
+        for( auto& c : t ) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return t;
+    };
+    std::vector<std::string> wanted;
+    const char* filter = std::getenv("NTRU_TESTS");
+    if( filter && *filter ) {
+        std::string list = filter;
+        for( size_t pos=0; pos<=list.size(); ) {
+            const size_t end = std::min(list.find(',', pos), list.size());
+            std::string tag = list.substr(pos, end-pos);
+            tag.erase(0, tag.find_first_not_of(' '));
+            tag.erase(tag.find_last_not_of(' ')+1);
+            if( !tag.empty() ) wanted.push_back(lower(tag));
+            pos = end+1;
+        }
+        for( const auto& w : wanted ) {
+            bool known = false;
+            for( const auto& g : groups ) known |= (lower(g.tag)==w);
+            if( !known ) {
+                printf("NTRU_TESTS=%s: unknown group '%s'; the groups are:", filter, w.c_str());
+                for( const auto& g : groups ) printf(" %s", g.tag);
+                printf("\n");
+                return 2;
+            }
+        }
+    }
     keygen_amortized(scheme);
 
-    test_ntt_tables(scheme);
-    test_decomposition(scheme);
-    test_p1_noise_and_gadgets();
-    test_lazy_reduction();
-    test_external_product(scheme);
-    test_key_switch(scheme);
-    test_bootstrap_bit_exact(scheme);
-    test_p2_layers(scheme);
-    test_p2_small_m(scheme);
-    test_p2_last_layer(scheme);
-    test_p2_end_to_end(scheme);
-    test_lut_test_vector();
-    test_lut_binary(scheme);
-    test_lut_end_to_end(4);
-    test_two_key();
-    test_two_key_lut();
+    std::string skipped;
+    for( const auto& g : groups ) {
+        const bool selected = wanted.empty() || std::find(wanted.begin(), wanted.end(), lower(g.tag))!=wanted.end();
+        if( !selected || g.skip ) {
+            skipped += std::string(skipped.empty() ? "" : ", ") + "[" + g.tag + "]" + (g.skip ? std::string(" (") + g.skip + ")" : "");
+            continue;
+        }
+        g.run();
+    }
+    if( !skipped.empty() ) {
+        const std::string why = wanted.empty() ? "" : std::string(" (NTRU_TESTS=") + filter + ")";
+        printf("\nskipped groups%s: %s\n", why.c_str(), skipped.c_str());
+    }
 
     printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

@@ -1,5 +1,7 @@
 #include <iostream>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include "NTRU.h"
 #include "NoiseModel.h"
 #ifdef ENABLE_PROFILE
@@ -42,6 +44,57 @@ const char* LINE       = "--------------------------------------------------";
 
 
 //---------------------------
+//   R4-0: bit-identity support
+//---------------------------
+
+// FIXED_SEED builds say so in every report
+void print_seed_warning()
+{
+#ifdef NTRU_FIXED_SEED
+    printf("  %sFIXED_SEED=%s: reproducible keys, for bit-identity checks only, never for real keys%s\n",
+           RED, NTRU_SEED_STRING(NTRU_FIXED_SEED), RESET);
+#endif
+}
+
+// Machine-readable lines "BITID <name> <value>" (scripts/bitid.sh compares them between trees):
+// one value per line, doubles with %.17g so that any change of a model number, a size or a
+// statistic shows. Names and values contain no spaces. They are collected while the experiment
+// runs and printed together at its end, after the human-readable report.
+std::vector<std::string> bitid_lines;
+void bitid_s(const std::string& name, const std::string& v) { bitid_lines.push_back("BITID " + name + " " + v); }
+void bitid_u(const std::string& name, uint64_t v) { bitid_s(name, std::to_string(v)); }
+void bitid_f(const std::string& name, double v)
+{
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%.17g", v);
+    bitid_s(name, buf);
+}
+void print_bitid_lines()
+{
+    for( const auto& l : bitid_lines ) printf("%s\n", l.c_str());
+    bitid_lines.clear();
+}
+void bitid_stats(const std::string& prefix, const NoiseStats& s)
+{
+    bitid_u(prefix + ".count", s.count());
+    bitid_f(prefix + ".mean", s.mean());
+    bitid_f(prefix + ".rms", s.rms());
+    bitid_f(prefix + ".max", s.max_abs());
+}
+
+// CIPHERTEXT_HASH of a bootstrapped ciphertext (and its BITID line)
+void print_ciphertext_hash(const Poly& bs)
+{
+    CoeffHash hash;
+    hash.add(bs);
+    printf("CIPHERTEXT_HASH %016llx\n", static_cast<unsigned long long>(hash.h));
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash.h));
+    bitid_s("ciphertext_hash", hex);
+}
+
+
+//---------------------------
 //   Bootstrapping (native)
 //---------------------------
 
@@ -66,6 +119,7 @@ void benchmark_native_bootstrapping()
     scheme.gen_ks_key();
     auto t1 = timer.GetElapsedMicroseconds();
 
+    print_seed_warning();
     printf("  Base scheme: n=%lu, q=%lu\n", n, q);
     scheme.get_sk().print("  > f ");
     scheme.get_sk_inv().print("  > f'");
@@ -106,6 +160,7 @@ void benchmark_native_bootstrapping()
         t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
+    print_ciphertext_hash(bs);
 
     auto f   = scheme.get_sk();
     auto res = poly_mul(bs, f, n, q);
@@ -159,6 +214,7 @@ void benchmark_native_bootstrapping()
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
     printf("%s%-20s%s : %s%s%s\n", BOLD_WHITE, "Verification", RESET, is_passed ? GREEN : RED, is_passed ? "✔ PASS" : "✘ FAIL", RESET);
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    bitid_u("verification", is_passed ? 1 : 0);
 }
 
 
@@ -173,19 +229,41 @@ bool needs_ksk_aut(const AmortizedScheme& scheme) {
 }
 
 
-// model of this build: P2 or the corrected one, with the message modulus and the two-key switch
+// this build's output variance E_out: the P2 model, or the corrected one (P0 and the original path)
+double model_E_out(const noise::Budget& b)
+{
+#if defined(BLIND_ROTATION_P2)
+    return b.E_p2;
+#else
+    return b.E_corrected;
+#endif
+}
+
+// this build's p_fail formula at output variance E_out (the report's "predicted p_fail"): NAND,
+// or a LUT output read alone by the next bootstrap; with the two-key switch of the model
+double model_log2_pfail(const noise::Budget& b, double E_out)
+{
+#if MSG_BITS > 1
+    return noise::log2_pfail_lut(b, E_out, q, 1.0);
+#else
+    return noise::log2_pfail_nand(b, E_out, q);
+#endif
+}
+
+// model of this build: P2 or the corrected one, with the message modulus and the two-key switch.
+// R4-0: the one place that fills the noise-model inputs (noise::ModelInputs) of a build.
 noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
 {
-    auto b = noise::budget(n, q, N, Q, hamming, l_pos, scheme.gadget_Q, scheme.gadget_aut, scheme.gadget_q,
-                           acc_noise.variance(), 0.5, 0.5, scheme.message_modulus());
+    noise::ModelInputs in;
+    in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
+    in.gQ = &scheme.gadget_Q;  in.gAut = &scheme.gadget_aut;  in.gq = &scheme.gadget_q;
+    in.s2 = acc_noise.variance();
+    in.p_msg = scheme.message_modulus();
+    auto b = noise::budget(in);
     if( scheme.two_key() && scheme.two_key_sigma()>0 ) {
         b.V_2k = noise::two_key_variance(n, scheme.two_key_sigma(), q);
     }
-#if defined(BLIND_ROTATION_P2)
-    if( E_build ) *E_build = b.E_p2;
-#else
-    if( E_build ) *E_build = b.E_corrected;
-#endif
+    if( E_build ) *E_build = model_E_out(b);
     return b;
 }
 
@@ -220,6 +298,21 @@ void setup_two_key(AmortizedScheme& scheme)
 #endif
 }
 
+// R4-0: the canonical key generation of the amortized experiments (BOOTSTRAP, FAILURE_PROBABILITY,
+// MEMORY_CHECK): pre_keygen(), then the shared sequence gen_amortized_keys() (include/NTRU.h). The
+// steps that draw random numbers keep their order, so a FIXED_SEED build reproduces the same keys.
+void keygen_amortized(AmortizedScheme& scheme)
+{
+    pre_keygen(scheme);
+    KeygenSteps steps;
+    steps.two_key = setup_two_key;
+#ifdef BLIND_ROTATION_P2
+    steps.p2_keys = true;
+#endif
+    steps.ksk_aut = needs_ksk_aut(scheme);
+    gen_amortized_keys(scheme, steps);
+}
+
 
 //---------------------------
 //   Parameter report (doc: "measurement and reporting")
@@ -232,6 +325,7 @@ void print_parameter_report(AmortizedScheme& scheme)
 #if defined(CONFIG_AMORTIZED_1024)
     printf("  %sWARNING: n=1024 is estimated below 128-bit security; paper reproduction only%s\n", RED, RESET);
 #endif
+    print_seed_warning();
     printf("  n=%lu  N=%lu  q=%lu  Q=%lu  h=%lu  R_pos=2^%zu\n", n, N, q, Q, hamming, l_pos);
     printf("  bsk/ksk_aut noise: %s (param %u), variance %.3g\n",
            dist_name[acc_noise.kind], acc_noise.param, acc_noise.variance());
@@ -305,24 +399,101 @@ void print_parameter_report(AmortizedScheme& scheme)
     if( lp > -64.0 ) {
         printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
     }
+#ifdef P_FAIL_CLAIM
+    // R4-0: the claimed p_fail (reporting only; FAILURE_PROBABILITY checks the measured noise against it)
+    if( lp <= P_FAIL_CLAIM ) {
+        printf("  claim (P_FAIL_CLAIM): p_fail <= 2^%d per output; the model gives 2^%.1f\n", P_FAIL_CLAIM, lp);
+    } else {
+        printf("  %sclaim (P_FAIL_CLAIM): p_fail <= 2^%d per output; the model gives 2^%.1f, above the claim%s\n",
+               RED, P_FAIL_CLAIM, lp, RESET);
+    }
+#endif
 
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
     printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
            N, Q, acc_noise.variance());
+    double base_variance = static_cast<double>(hamming)/static_cast<double>(n);
     if( scheme.two_key() ) {
         const double se = scheme.two_key_sigma();
         printf("    base ring, user key F (ternary, P(0) = 1/2): DvW estimator n=%lu, q=%lu, variance 0.5 (key and noise alike)\n", n, q);
         printf("    base ring, sparse key f_s: Lattice Estimator n=%lu, q=%lu, secret sparse ternary weight %lu, error Gaussian "
                "sigma_e=%.2f; samples: n from K_0 alone, up to %zu n from all K_l (errors e_l - 2 e_(l-1), sigma_e sqrt 5)\n",
                n, q, hamming, se, scheme.two_key_gadget().L);
+        base_variance = std::min(static_cast<double>(hamming)/static_cast<double>(n), se*se + 0.5);
         printf("    base ring, sparse key f_s: DvW estimator n=%lu, q=%lu, variance min(h/n, sigma_e^2 + 1/2) = %.4f\n", n, q,
-               std::min(static_cast<double>(hamming)/static_cast<double>(n), se*se + 0.5));
-        return;
+               base_variance);
+    } else {
+        printf("    base ring, DvW estimator: n=%lu, q=%lu, variance h/n = %.4f (sparse key)\n",
+               n, q, static_cast<double>(hamming)/static_cast<double>(n));
+        printf("    base ring, Lattice Estimator: n=%lu, q=%lu, secret sparse ternary weight %lu, error ternary (var 0.5)\n",
+               n, q, hamming);
     }
-    printf("    base ring, DvW estimator: n=%lu, q=%lu, variance h/n = %.4f (sparse key)\n",
-           n, q, static_cast<double>(hamming)/static_cast<double>(n));
-    printf("    base ring, Lattice Estimator: n=%lu, q=%lu, secret sparse ternary weight %lu, error ternary (var 0.5)\n",
-           n, q, hamming);
+
+    // R4-0: the numbers of this report, machine-readable (scripts/bitid.sh)
+    bitid_u("param.n", n);
+    bitid_u("param.N", N);
+    bitid_u("param.q", q);
+    bitid_u("param.Q", Q);
+    bitid_u("param.h", hamming);
+    bitid_u("param.l_pos", l_pos);
+    bitid_u("param.msg_p", scheme.message_modulus());
+    bitid_f("param.acc_noise_variance", acc_noise.variance());
+    bitid_u("gadget.q.base", scheme.gadget_q.base);
+    bitid_u("gadget.q.l", scheme.l_q);
+    bitid_u("gadget.q.drop", scheme.gadget_q.drop);
+    bitid_s("gadget.Q.widths", helper::gadget_str(scheme.gadget_Q));
+    bitid_u("gadget.Q.l", scheme.l_Q);
+    bitid_s("gadget.aut.widths", helper::gadget_str(scheme.gadget_aut));
+    bitid_u("gadget.aut.l", scheme.l_aut);
+#if defined(LEGACY_BOOTSTRAP)
+    bitid_s("blind_rotation", "LEGACY");
+#elif defined(BLIND_ROTATION_P2)
+    bitid_s("blind_rotation", "P2");
+    bitid_u("blind_rotation.p2_layers2", scheme.p2_layers2());
+    bitid_u("blind_rotation.p2_has_last", scheme.p2_has_last() ? 1 : 0);
+#else
+    bitid_s("blind_rotation", "P0");
+#endif
+    bitid_f("blind_rotation.encv_per_coeff", encv);
+    bitid_f("size.ciphertext_bytes", ct_b);
+    bitid_f("size.bsk_bytes", bsk_b);
+    bitid_f("size.ksk_aut_bytes", aut_b);
+    bitid_f("size.ksk_bytes", ksk_b);
+    bitid_f("size.two_key_ksk_bytes", tk_b);
+    bitid_f("size.keys_bytes", bsk_b+aut_b+ksk_b+tk_b);
+    bitid_f("model.scale", model.scale);
+    bitid_f("model.E_acc0", model.E_acc0);
+    bitid_f("model.dE_ep", model.dE_ep);
+    bitid_f("model.E_ksaut", model.E_ksaut);
+    bitid_f("model.E_ms", model.E_ms);
+    bitid_f("model.E_ks", model.E_ks);
+    bitid_f("model.E_round", model.E_round);
+    bitid_f("model.V_2k", model.V_2k);
+    bitid_f("model.E_paper", model.E_paper);
+    bitid_f("model.E_corrected", model.E_corrected);
+    bitid_f("model.E_p2", model.E_p2);
+    bitid_f("model.log2_pfail_nand_paper", noise::log2_pfail(model.E_paper, q));
+    bitid_f("model.log2_pfail_nand_corrected", noise::log2_pfail(model.E_corrected, q));
+    bitid_f("model.log2_pfail_nand_p2", noise::log2_pfail(model.E_p2, q));
+    bitid_f("model.E_out", E_build);
+    bitid_f("model.sigma", std::sqrt(E_build));
+    bitid_f("model.log2_pfail", lp);
+    if( scheme.two_key() ) {
+        bitid_u("two_key.l", scheme.two_key_gadget().L);
+        bitid_f("two_key.sigma_e", scheme.two_key_sigma());
+        bitid_f("two_key.W", helper::naf_weight_mean(q));
+        bitid_f("two_key.log2_pfail_without", MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
+                                                         : noise::log2_pfail(E_build, q));
+    }
+#if MSG_BITS > 1
+    bitid_f("lut.half_box", q/(4.0*model.p));
+    bitid_f("lut.sigma_round", std::sqrt(model.E_round));
+    bitid_f("lut.log2_pfail_sum2", noise::log2_pfail_lut(model, E_build, q, 2.0));
+#endif
+#ifdef P_FAIL_CLAIM
+    bitid_f("claim.log2_pfail", P_FAIL_CLAIM);
+#endif
+    bitid_f("sec.base_variance", base_variance);
 }
 
 
@@ -336,26 +507,13 @@ void benchmark_amortized_bootstrapping()
 
     AmortizedScheme scheme;
     uint64_t delta_q   = (q+2) / 4;
-    uint64_t delta_Q   = (Q+2) / 4;
-    uint64_t delta_evk = (5*q+4) / 8;
 
     Timer timer("Total");
 
     printf("\n%s%s%s\n", BR_YELLOW, "Key Generation ...", RESET);
 
     auto t0 = timer.GetElapsedMicroseconds();
-    pre_keygen(scheme);
-    scheme.gen_sk_key();
-    scheme.gen_evk_key(delta_evk);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-    setup_two_key(scheme);
-#ifdef BLIND_ROTATION_P2
-    scheme.gen_bs_key_p2(delta_Q);
-#else
-    scheme.gen_bs_key(delta_Q);
-#endif
-    scheme.gen_ks_key();
-    if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
+    keygen_amortized(scheme);
     auto t1 = timer.GetElapsedMicroseconds();
     print_parameter_report(scheme);
 
@@ -422,6 +580,7 @@ void benchmark_amortized_bootstrapping()
         t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
+    print_ciphertext_hash(bs);
 
 #if MSG_BITS > 1
     auto res = scheme.decrypt_msg(bs, MSG_P);
@@ -484,6 +643,7 @@ void benchmark_amortized_bootstrapping()
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
     printf("%s%-20s%s : %s%s%s\n", BOLD_WHITE, "Verification", RESET, is_passed ? GREEN : RED, is_passed ? "✔ PASS" : "✘ FAIL", RESET);
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
+    bitid_u("verification", is_passed ? 1 : 0);
 }
 
 
@@ -511,7 +671,52 @@ void amortized_key_distribution()
 
 NoiseStats stats_fresh;
 NoiseStats stats_bootstrap;
-NoiseStats stats_two_key;   // P3-A: noise added by the switch F -> f_s
+std::vector<NoiseStats> stats_bootstrap_key;   // R4-0: output noise of each key set
+CoeffHash failure_hash;                        // R4-0: every bootstrapped ciphertext, in trial order
+size_t fail_key = 0;                           // R4-0: index of the key set being measured
+
+// R4-0: model sanity bands for the output rms / model sigma. They catch gross model errors, not a
+// violated p_fail claim: two bits of p_fail are about 1% of sigma (see the claim gate).
+const double BAND_POOLED_LO = 0.85, BAND_POOLED_HI = 1.05;
+const double BAND_KEY_LO    = 0.80, BAND_KEY_HI    = 1.15;   // one key set (external key switch at q)
+
+// R4-0: a probe is one more measured error of FAILURE_PROBABILITY, pooled and per key set, against
+// a model standard deviation, with a model sanity band for rms / model. The two-key switch is one;
+// later steps register more (external key-switch pipeline, blind rotation).
+struct Probe {
+    std::string name;          // printed as [name]
+    std::string id;            // BITID name
+    std::string model_label;   // what the model sigma is, e.g. "sqrt(V_2k)"
+    double band_lo = 0, band_hi = 0;
+    double model_sigma = 0;
+    NoiseStats pooled;
+    std::vector<NoiseStats> per_key;
+
+    void record(const std::vector<int64_t>& errs) {
+        pooled.record_vector(errs);
+        if( per_key.size()<=fail_key ) per_key.resize(fail_key+1);
+        per_key[fail_key].record_vector(errs);
+    }
+};
+std::vector<Probe> probes;
+
+const Probe* find_probe(const std::string& name)
+{
+    for( const auto& p : probes ) if( p.name==name ) return &p;
+    return nullptr;
+}
+
+Probe& get_probe(const std::string& name, const std::string& id, const std::string& model_label, double band_lo, double band_hi)
+{
+    for( auto& p : probes ) if( p.name==name ) return p;
+    Probe p;
+    p.name = name;  p.id = id;  p.model_label = model_label;  p.band_lo = band_lo;  p.band_hi = band_hi;
+    probes.push_back(p);
+    return probes.back();
+}
+
+// P3-A: noise added by the switch F -> f_s
+Probe& two_key_probe() { return get_probe("two-key switch", "two_key_switch", "sqrt(V_2k)", 0.95, 1.05); }
 
 // P3-A: error of the switch, phase under f_s of the switched ciphertext minus the phase under F
 inline void record_two_key_noise(AmortizedScheme& scheme, Poly& ct)
@@ -528,7 +733,7 @@ inline void record_two_key_noise(AmortizedScheme& scheme, Poly& ct)
         if( e < -qq/2 ) e += qq;
         errs[i] = e;
     }
-    stats_two_key.record_vector(errs);
+    two_key_probe().record(errs);
 }
 
 template <typename Scheme>
@@ -550,6 +755,94 @@ std::vector<int64_t> compute_signed_noise(Scheme& scheme, Poly& c, const Poly& m
     }
     return errs;
 }
+
+// R4-0: measured output noise against this build's model sigma s = sqrt(E_out): S samples,
+// mean / s, r = rms / s with its standard error r / sqrt(2S), and this build's p_fail formula
+// evaluated at the measured rms
+struct NoiseRatio {
+    size_t S = 0;
+    double mean = 0, r = 0, se = 0, log2_p = 0;
+};
+
+NoiseRatio noise_ratio(const NoiseStats& s, const noise::Budget& model)
+{
+    const double sm = std::sqrt(model_E_out(model));
+    NoiseRatio x;
+    x.S      = s.count();
+    x.mean   = s.mean()/sm;
+    x.r      = s.rms()/sm;
+    x.se     = x.S ? x.r/std::sqrt(2.0*static_cast<double>(x.S)) : 0.0;
+    x.log2_p = model_log2_pfail(model, s.rms()*s.rms());
+    return x;
+}
+
+// R4-0: the ratio r (actual sigma / model sigma) at which this build's p_fail formula reaches 2^claim
+double ratio_at_claim(const noise::Budget& model, double claim)
+{
+    const double E = model_E_out(model);
+    auto lp = [&](double r) { return model_log2_pfail(model, r*r*E); };
+    double lo = 0.0, hi = 1.0;
+    if( lp(lo) > claim ) return 0.0;   // the terms that do not scale with E_out alone exceed the claim
+    while( lp(hi) <= claim && hi < 1e6 ) hi *= 2.0;
+    for( int it=0; it<200; it++ ) {
+        const double mid = 0.5*(lo+hi);
+        (lp(mid) <= claim ? lo : hi) = mid;
+    }
+    return lo;
+}
+
+// R4-0: exact equal-tailed 95% interval [lo, hi] of a Poisson(lambda) count:
+// P(X < lo) <= 2.5% and P(X > hi) <= 2.5%
+std::pair<uint64_t, uint64_t> poisson_interval95(double lambda)
+{
+    if( !(lambda>0) ) return {0, 0};
+    const double log_l = std::log(lambda);
+    const uint64_t stop = static_cast<uint64_t>(lambda + 40.0*std::sqrt(lambda) + 100.0);
+    double cdf = 0;
+    uint64_t lo = 0;
+    bool have_lo = false;
+    for( uint64_t x=0; ; x++ ) {
+        cdf += std::exp(static_cast<double>(x)*log_l - lambda - std::lgamma(static_cast<double>(x)+1.0));
+        if( !have_lo && cdf>0.025 ) { lo = x; have_lo = true; }
+        if( cdf>=0.975 || x>=stop ) return {lo, x};
+    }
+}
+
+// R4-0: added after "this key set: ...": the key set against this build's model
+void print_key_ratio(const NoiseStats& key_stats, const noise::Budget* model)
+{
+    stats_bootstrap_key.push_back(key_stats);
+    if( !model ) return;
+    const auto x = noise_ratio(key_stats, *model);
+    printf("  this key set: S=%zu, mean / model sigma %+.4f, r = rms / model sigma %.4f (SE %.4f); p_fail at the measured rms 2^%.1f\n",
+           x.S, x.mean, x.r, x.se, x.log2_p);
+}
+
+#ifdef P_FAIL_CLAIM
+// R4-0: claim gate. r_max is the ratio at which this build's p_fail formula reaches 2^claim; the
+// pooled measurement passes iff r + 2 SE <= r_max; a key set is flagged when r_k - 2 SE_k > r_max.
+void print_claim_gate(const noise::Budget& model, const NoiseRatio& pooled)
+{
+    const double r_max = ratio_at_claim(model, P_FAIL_CLAIM);
+    const double bound = pooled.r + 2.0*pooled.se;
+    const bool pass = bound <= r_max;
+    printf("[claim] P_FAIL_CLAIM: p_fail <= 2^%d; this build's formula reaches it at r = rms / model sigma = %.4f "
+           "(r_max; the model itself, r = 1, gives 2^%.1f)\n", P_FAIL_CLAIM, r_max, model_log2_pfail(model, model_E_out(model)));
+    printf("%s[claim] pooled: r + 2 SE = %.4f + 2 x %.4f = %.4f %s r_max %.4f: %s%s\n", pass ? GREEN : RED,
+           pooled.r, pooled.se, bound, pass ? "<=" : ">", r_max, pass ? "PASS" : "FAIL", RESET);
+    std::string flagged;
+    for( size_t k=0; k<stats_bootstrap_key.size(); k++ ) {
+        const auto x = noise_ratio(stats_bootstrap_key[k], model);
+        if( x.r - 2.0*x.se > r_max ) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%skey set %zu (r %.4f, SE %.4f)", flagged.empty() ? "" : ", ", k+1, x.r, x.se);
+            flagged += buf;
+        }
+    }
+    printf("%s[claim] key sets with r - 2 SE > r_max: %s%s\n", flagged.empty() ? "" : RED,
+           flagged.empty() ? "none" : flagged.c_str(), flagged.empty() ? "" : RESET);
+}
+#endif
 
 void print_failure_summary(double threshold, const noise::Budget* model, size_t keys);
 
@@ -577,6 +870,7 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
         auto out = scheme.nand(ct_a, ct_b);
         if constexpr( std::is_same_v<Scheme, AmortizedScheme> ) record_two_key_noise(scheme, out);
         auto bs  = scheme.bootstrapping(out);
+        failure_hash.add(bs);
         for( size_t j=0; j<n; j++ ) gt[j] = (pt_a[j]+pt_b[j])<2 ? 1 : 0;
 
         auto err_bs = compute_signed_noise(scheme, bs, gt, q, delta_q);
@@ -590,6 +884,7 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
     }
     printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
            key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
+    print_key_ratio(key_stats, model);
     if( !summary ) return;
     print_failure_summary(threshold, model, keys);
 }
@@ -612,12 +907,46 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
                "  (this build: 1-bit CMux; compare with corrected)"
 #endif
                );
+
+        // R4-0: against this build's model, per key set and pooled, and the model sanity band
+        const auto x = noise_ratio(stats_bootstrap, *model);
+        printf("[bootstrap] this build's model: sigma %.1f, p_fail 2^%.1f; pooled S=%zu: mean / model sigma %+.4f, "
+               "r = rms / model sigma %.4f (SE %.4f); p_fail at the measured rms 2^%.1f\n",
+               std::sqrt(model_E_out(*model)), model_log2_pfail(*model, model_E_out(*model)), x.S, x.mean, x.r, x.se, x.log2_p);
+        double kmin = INFINITY, kmax = -INFINITY;
+        for( const auto& s : stats_bootstrap_key ) {
+            const double rk = noise_ratio(s, *model).r;
+            kmin = std::min(kmin, rk);
+            kmax = std::max(kmax, rk);
+        }
+        printf("[bootstrap] per key set: r from %.4f to %.4f over %zu key set%s\n", kmin, kmax,
+               stats_bootstrap_key.size(), stats_bootstrap_key.size()>1 ? "s" : "");
+        const bool pooled_in = x.r>=BAND_POOLED_LO && x.r<=BAND_POOLED_HI;
+        const bool keys_in   = kmin>=BAND_KEY_LO && kmax<=BAND_KEY_HI;
+        printf("%s[bootstrap] model sanity band (checks the model, not a p_fail claim): pooled r in [%.2f, %.2f] %s; "
+               "every key set's r in [%.2f, %.2f] %s%s\n", pooled_in && keys_in ? "" : RED,
+               BAND_POOLED_LO, BAND_POOLED_HI, pooled_in ? "yes" : "NO", BAND_KEY_LO, BAND_KEY_HI, keys_in ? "yes" : "NO",
+               pooled_in && keys_in ? "" : RESET);
+#ifdef P_FAIL_CLAIM
+        print_claim_gate(*model, x);
+#endif
     }
 
-    if( stats_two_key.count() && model ) {
-        printf("[two-key switch] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f; rms / model sqrt(V_2k) = %.3f\n",
-               stats_two_key.count(), stats_two_key.mean(), stats_two_key.sigma(), stats_two_key.rms(),
-               stats_two_key.max_abs(), stats_two_key.rms()/std::sqrt(model->V_2k));
+    // probes (R4-0): the two-key switch keeps its line; per key set and the band are added
+    for( const auto& p : probes ) {
+        if( !p.pooled.count() || !model ) continue;
+        const double r = p.pooled.rms()/p.model_sigma;
+        printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f; rms / model %s = %.3f\n",
+               p.name.c_str(), p.pooled.count(), p.pooled.mean(), p.pooled.sigma(), p.pooled.rms(),
+               p.pooled.max_abs(), p.model_label.c_str(), r);
+        for( size_t k=0; k<p.per_key.size(); k++ ) {
+            const auto& s = p.per_key[k];
+            printf("[%s] key set %zu: count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f; mean / model %+.4f, rms / model %.4f\n",
+                   p.name.c_str(), k+1, s.count(), s.mean(), s.sigma(), s.rms(), s.mean()/p.model_sigma, s.rms()/p.model_sigma);
+        }
+        const bool in = r>=p.band_lo && r<=p.band_hi;
+        printf("%s[%s] model sanity band for rms / model: [%.2f, %.2f] %s%s\n", in ? "" : RED, p.name.c_str(),
+               p.band_lo, p.band_hi, in ? "inside" : "OUTSIDE", in ? "" : RESET);
     }
 
     printf("\n--- Empirical failure rates ---\n");
@@ -651,6 +980,23 @@ std::vector<int64_t> lut_noise(AmortizedScheme& scheme, Poly& c, const Poly& m, 
 
 size_t lut_wrong = 0, lut_outputs = 0, lut_restarts = 0;
 
+// R4-0: wrong LUT outputs against the count expected from the measured rms: lambda = N p, p this
+// build's p_fail formula at the measured rms; k must lie in the exact Poisson 95% interval of
+// lambda, and be 0 when lambda < 2^-10
+void print_lut_poisson(const noise::Budget& model)
+{
+    const double log2_p      = model_log2_pfail(model, stats_bootstrap.rms()*stats_bootstrap.rms());
+    const double log2_lambda = std::log2(static_cast<double>(lut_outputs)) + log2_p;
+    const double lambda      = std::exp2(log2_lambda);
+    const auto [lo, hi] = poisson_interval95(lambda);
+    const bool tiny = log2_lambda < -10.0;
+    const bool pass = tiny ? (lut_wrong==0) : (lut_wrong>=lo && lut_wrong<=hi);
+    printf("%s[LUT] wrong outputs %zu of %zu; expected lambda = N p(measured rms) = %.3g (2^%.1f); "
+           "Poisson 95%% interval [%llu, %llu]: %s%s%s\n", pass ? "" : RED, lut_wrong, lut_outputs, lambda, log2_lambda,
+           static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), pass ? "PASS" : "FAIL",
+           tiny ? " (lambda < 2^-10: no wrong output allowed)" : "", pass ? "" : RESET);
+}
+
 // P3-C: a chain of LUT bootstraps. From the second trial on, the input is the previous output, so
 // every bootstrap but the first reads bootstrapped noise, as in a real circuit. Random
 // permutations keep the messages uniform; every output is decrypted and checked (a wrong output
@@ -675,6 +1021,7 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
         const auto lut = scheme.make_lut(random_lut_table(p, true));
         record_two_key_noise(scheme, ct);
         Poly bs = scheme.bootstrapping_lut(ct, lut);
+        failure_hash.add(bs);
         for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
 
         auto err_bs = lut_noise(scheme, bs, gt, p);
@@ -696,13 +1043,15 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     }
     printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
            key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
+    print_key_ratio(key_stats, model);
     if( !summary ) return;
     print_failure_summary(threshold, model, keys);
     if( model ) {
         // measured output rms, the rounding to Z_2N (model) and, with two keys, the measured switch noise
         noise::Budget b = *model;
-        const bool tk = stats_two_key.count()>0;
-        b.V_2k = tk ? stats_two_key.rms()*stats_two_key.rms() : 0.0;
+        const Probe* tkp = find_probe("two-key switch");
+        const bool tk = tkp && tkp->pooled.count()>0;
+        b.V_2k = tk ? tkp->pooled.rms()*tkp->pooled.rms() : 0.0;
         const double r = stats_bootstrap.rms();
         printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N%s): 2^%.1f alone, 2^%.1f in a sum of two\n",
                tk ? " + measured two-key switch" : "",
@@ -710,8 +1059,47 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     }
     printf("LUT outputs decrypted to the wrong value: %zu/%zu (chain restarted %zu times)\n",
            lut_wrong, lut_outputs, lut_restarts);
+    if( model ) print_lut_poisson(*model);
 }
 #endif
+
+// R4-0: FAILURE_HASH and the statistics, machine-readable (scripts/bitid.sh)
+void print_failure_bitid(const noise::Budget* model)
+{
+    printf("FAILURE_HASH %016llx\n", static_cast<unsigned long long>(failure_hash.h));
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(failure_hash.h));
+    bitid_s("failure_hash", hex);
+    bitid_u("fail.key_sets", stats_bootstrap_key.size());
+    bitid_stats("fail.fresh", stats_fresh);
+    bitid_u("fail.fresh.failures", stats_fresh.failures());
+    bitid_stats("fail.pooled", stats_bootstrap);
+    bitid_u("fail.pooled.failures", stats_bootstrap.failures());
+    bitid_u("fail.pooled.checks", stats_bootstrap.total_fail_checks());
+    for( size_t k=0; k<stats_bootstrap_key.size(); k++ ) bitid_stats("fail.key" + std::to_string(k+1), stats_bootstrap_key[k]);
+    if( model ) {
+        const auto x = noise_ratio(stats_bootstrap, *model);
+        bitid_f("fail.model_sigma", std::sqrt(model_E_out(*model)));
+        bitid_f("fail.pooled.r", x.r);
+        bitid_f("fail.pooled.se", x.se);
+        bitid_f("fail.pooled.log2_pfail_measured", x.log2_p);
+#ifdef P_FAIL_CLAIM
+        const double r_max = ratio_at_claim(*model, P_FAIL_CLAIM);
+        bitid_f("fail.claim.r_max", r_max);
+        bitid_u("fail.claim.pass", x.r + 2.0*x.se <= r_max ? 1 : 0);
+#endif
+    }
+    for( const auto& p : probes ) {
+        if( !p.pooled.count() ) continue;
+        bitid_stats("probe." + p.id + ".pooled", p.pooled);
+        for( size_t k=0; k<p.per_key.size(); k++ ) bitid_stats("probe." + p.id + ".key" + std::to_string(k+1), p.per_key[k]);
+    }
+#if MSG_BITS > 1
+    bitid_u("fail.lut.wrong", lut_wrong);
+    bitid_u("fail.lut.outputs", lut_outputs);
+    bitid_u("fail.lut.restarts", lut_restarts);
+#endif
+}
 
 #ifndef FAIL_KEYS
 #define FAIL_KEYS 1
@@ -724,28 +1112,18 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
     printf("\n\n%s%s%s\n", BOLD_CYAN, "Experiment: Failure Probability (Amortized)", RESET);
 
     const size_t keys = std::max<size_t>(1, std::min<size_t>(FAIL_KEYS, TRIALS));
+    noise::Budget last_model{};
     for( size_t k=0; k<keys; k++ ) {
         AmortizedScheme scheme;
-        uint64_t delta_Q   = (Q+2) / 4;
-        uint64_t delta_evk = (5*q+4) / 8;
-
-        pre_keygen(scheme);
-        scheme.gen_sk_key();
-        scheme.gen_evk_key(delta_evk);
-        scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-        setup_two_key(scheme);
-#ifdef BLIND_ROTATION_P2
-        scheme.gen_bs_key_p2(delta_Q);
-#else
-        scheme.gen_bs_key(delta_Q);
-#endif
-        scheme.gen_ks_key();
-        if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
+        fail_key = k;
+        keygen_amortized(scheme);
 
         if( k==0 ) print_parameter_report(scheme);
         printf("\n  key set %zu / %zu\n", k+1, keys);
 
         auto model = build_model(scheme);
+        if( scheme.two_key() ) two_key_probe().model_sigma = std::sqrt(model.V_2k);
+        last_model = model;
         const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
 #if MSG_BITS > 1
         failure_test_lut(scheme, trials, threshold, &model, k+1==keys, keys);
@@ -753,6 +1131,7 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         failure_test(scheme, trials, threshold, &model, k+1==keys, keys);
 #endif
     }
+    print_failure_bitid(&last_model);
 }
 
 void failure_native_test(size_t TRIALS, double threshold) {
@@ -769,9 +1148,11 @@ void failure_native_test(size_t TRIALS, double threshold) {
     scheme.gen_bs_key(delta_Q);
     scheme.gen_ks_key();
 
+    print_seed_warning();
     printf("  Base scheme: n=%lu, q=%lu\n", n, q);
     printf("  Accumulator scheme: N=%lu, Q=%lu\n", N, Q);
     failure_test(scheme, TRIALS, threshold);
+    print_failure_bitid(nullptr);
 }
 
 
@@ -876,18 +1257,7 @@ void run_size_amortized_measurement() {
 
     {
         AmortizedScheme scheme;
-        pre_keygen(scheme);
-        scheme.gen_sk_key();
-        scheme.gen_evk_key((5*q+4) / 8);
-        scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
-        setup_two_key(scheme);
-#ifdef BLIND_ROTATION_P2
-        scheme.gen_bs_key_p2((Q+2) / 4);
-#else
-        scheme.gen_bs_key((Q+2) / 4);
-#endif
-        scheme.gen_ks_key();
-        if( needs_ksk_aut(scheme) ) scheme.gen_automorphism_ks_key();
+        keygen_amortized(scheme);
         measure_amortized(scheme);
     }
 }
@@ -920,6 +1290,7 @@ int run_experiment() {
 #else
     benchmark_amortized_bootstrapping();
 #endif
+    print_bitid_lines();
     return 0;
 }
 
