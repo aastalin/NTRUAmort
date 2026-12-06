@@ -61,7 +61,8 @@ compare() {   # $1 = golden, $2 = new
             if (st == "FAIL") bad = 1
             printf "%-24s %-20s %-9s %6d %8d %8d %6d\n", w[1], w[2], st, same[cf], changed[cf], missing[cf], added[cf]
         }
-        for (cf in notrun) printf "(in the golden file, not run here: %s)\n", cf
+        nr = 0; for (cf in notrun) nr++
+        if (nr) printf "(%d configuration/function pairs of the golden file were not run here)\n", nr
         for (i = 1; i <= nnote; i++) printf "(note, new record: %s)\n", note[i]
         if (nd) { print ""; print "changed or missing lines:"; for (i = 1; i <= nd; i++) print det[i] }
         if (na) { print ""; print "added lines (not failures):"; for (i = 1; i <= na; i++) print add[i] }
