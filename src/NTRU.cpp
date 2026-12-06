@@ -295,7 +295,7 @@ void NTRUScheme::modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod)
 // flags of every input row (a write, and a data race once several threads gather from the rows)
 // R4-1: everything runs at the key-switch modulus m = q_ks (q, or Q' in raised mode, where the n-ring
 // result is switched Q' -> q at the end: ct F = (q/Q') (ct' F) + r F, |r_i| <= 1/2).
-Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
+Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct, BootContext* ctx)
 {
     PROF_CAT(prof::CAT_EXTKS);
     const uint64_t m = q_ks;
@@ -307,29 +307,98 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
                                      + std::to_string(c.mod()) + ")");
         }
     }
-    std::vector<Poly> decomp = create_poly_vector(l_q, n, m);
-    Poly pi(n, m), res(n, m);
+    helper::gadget_decomposition_check(gadget_q);
+    if( l_q!=gadget_q.L || l_q==0 || l_q>32 ) throw std::runtime_error("keySwitching: the key-switch gadget is not set up (gen_gadget_matrix())");
 
+    // R4-5: owners and their rows are set up here, serially. Owner o sums the products of the indices
+    // i in its range of [0, N) (split_range), lazily reduced as before (P0-B), and reduces once; the
+    // reduced partial sums are added mod q_ks in owner order. Every reduction is exact, so the result
+    // is the canonical sum for any number of owners; one owner is the serial loop, reduction points
+    // included. Without a context (the native scheme) a local workspace serves as the one owner.
+    std::unique_ptr<ThreadWs> local;
+    const int P = ctx ? ctx->owners() : 1;
+    if( ctx ) {
+        if( ctx->ws.empty() ) ctx->ws.resize(1);
+        for( auto& w : ctx->ws ) prepare_ks(w);
+        if( P>1 ) {
+            if( ctx->ks_part.size()<static_cast<size_t>(P) ) ctx->ks_part.resize(P);
+            for( int o=0; o<P; o++ ) if( ctx->ks_part[o].size()<n ) ctx->ks_part[o].resize(n);
+        }
+    } else {
+        local = std::make_unique<ThreadWs>();
+        prepare_ks(*local);
+    }
+    ThreadWs& w0 = ctx ? ctx->ws[0] : *local;
+
+    Poly res(n, m);
     auto engine = engine_ks;
     uint64_t* res_ptr = res.get_ntt_data();
 
-    // P0-B: N*l_q products accumulate unreduced; reduce only if the 64-bit bound is reached
-    std::vector<uint64_t> acc(n, 0);
+    if( P==1 ) {
+        ks_partial(w0, ct, 0, N, res_ptr);
+    } else {
+        // serial owners (one thread); the OpenMP regions deal them to the team
+        for( int oo=0; oo<P; oo++ ) {
+            const int o = ctx->owner_at(oo, P);
+            size_t i_b, i_e;
+            par::split_range(N, P, o, i_b, i_e);
+            ks_partial(w0, ct, i_b, i_e, ctx->ks_part[o].data());
+        }
+        PROF_SEG(prof::SEG_MAC);
+        for( size_t k=0; k<n; k++ ) {
+            uint64_t s = 0;
+            for( int o=0; o<P; o++ ) {
+                s += ctx->ks_part[o][k];
+                s -= m & -static_cast<uint64_t>(s>=m);
+            }
+            res_ptr[k] = s;
+        }
+    }
+    res.inverse_ntt_to_coeff(engine);
+    if( ks_raised() ) {
+        PROF_SEG(prof::SEG_MOVE);
+        Poly out(n, q);
+        modulusSwitching(out, res, q);
+        return out;
+    }
+    return res;
+}
+
+// key-switch rows of one thread: gather row, accumulator, l_q digit rows (n words each, at q_ks)
+void NTRUScheme::prepare_ks(ThreadWs& w) const
+{
+    const size_t need = (l_q + 2)*n;
+    if( w.ks.size()<need ) w.ks.resize(need);
+}
+
+// sum_{i in [i_b, i_e)} sum_j NTT(d_ij) * KSK_{i,j}, d_ij the gadget digits of column N-i of ct
+// (negated for i > 0), into part (reduced). The P0-B loop of the external key switch: the products
+// accumulate unreduced, and the accumulator is reduced only when the 64-bit bound is reached.
+// ct is read through const access only (rule R5).
+void NTRUScheme::ks_partial(ThreadWs& w, const std::vector<Poly>& ct, size_t i_b, size_t i_e, uint64_t* part)
+{
+    const uint64_t m = q_ks;
+    auto engine = engine_ks;
+    uint64_t* pi  = w.ks.data();         // gathered column
+    uint64_t* acc = pi + n;              // unreduced sums
+    uint64_t* dig[32];                   // l_q digit rows, transformed in place
+    for( size_t j=0; j<l_q; j++ ) dig[j] = acc + (j+1)*n;
+    std::memset(acc, 0, n*sizeof(uint64_t));
+
     const uint64_t max_terms = red_ks.max_terms();
     uint64_t terms = 0;
 
-    for( size_t i=0; i<N; i++ ) {
+    for( size_t i=i_b; i<i_e; i++ ) {
 
-        uint64_t* ptr = pi.data();
         {
             PROF_SEG(prof::SEG_MOVE);
             if( i==0 ) {
-                for( size_t k=0; k<n; k++ ) ptr[k] = ct[k].data()[0];
+                for( size_t k=0; k<n; k++ ) pi[k] = ct[k].data()[0];
             } else {
                 for( size_t k=0; k<n; k++ ) {
                     const uint64_t* row = ct[k].data();
                     uint64_t v = row[N-i];
-                    ptr[k] = (v==0) ? 0 : (m-v);
+                    pi[k] = (v==0) ? 0 : (m-v);
                 }
             }
         }
@@ -341,31 +410,27 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
         {
             PROF_SEG(prof::SEG_DECOMP);
             PROF_COUNT_DECOMP(m, 1);
-            helper::gadget_decomposition(decomp, pi, gadget_q);
+            helper::gadget_decomposition_rows(dig, pi, n, m, gadget_q);
         }
         for( size_t j=0; j<l_q; j++ ) {
-            const uint64_t* a_ptr = decomp[j].get_ntt_data(engine);
+            uint64_t* a_ptr = dig[j];
+            {
+                PROF_COUNT_FWD(m, 1);
+                PROF_SEG(prof::SEG_NTT);
+                engine->ComputeForward(a_ptr, a_ptr, 1, 1);
+            }
             const uint32_t* b_ptr = ksk_ntt(i, j);
             PROF_SEG(prof::SEG_MAC);
             if( terms+1>max_terms ) {
                 for( size_t k=0; k<n; k++ ) acc[k] = red_ks.reduce(acc[k]);
                 terms = 1;
             }
-            uint64_t* acc_ptr = acc.data();
-            for( size_t k=0; k<n; k++ ) acc_ptr[k] += helper::mul_u32(a_ptr[k], b_ptr[k]);
+            for( size_t k=0; k<n; k++ ) acc[k] += helper::mul_u32(a_ptr[k], b_ptr[k]);
             terms++;
         }
         PROF_COUNT_MAC(m, l_q);
     }
-    for( size_t k=0; k<n; k++ ) res_ptr[k] = red_ks.reduce(acc[k]);
-    res.inverse_ntt_to_coeff(engine);
-    if( ks_raised() ) {
-        PROF_SEG(prof::SEG_MOVE);
-        Poly out(n, q);
-        modulusSwitching(out, res, q);
-        return out;
-    }
-    return res;
+    for( size_t k=0; k<n; k++ ) part[k] = red_ks.reduce(acc[k]);
 }
 
 
@@ -516,7 +581,50 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
     T_ntt.assign(N, 0);
     engine_Q->ComputeForward(T_ntt.data(), static_cast<const Poly&>(T).data(), 1, 1);
 
-    for( auto* w : { &ws_coeff, &ws_t, &ws_D, &ws_m, &ws_R, &ws_KS } ) w->assign(N, 0);
+    prepare_ws(ctx0);   // thread 0's accumulator-ring rows (the digit rows follow the gadgets when they exist)
+}
+
+
+//---------------------------
+//   R4-5: serial set-up of a bootstrap context
+//---------------------------
+
+// The checks a stage makes once, before any of its rows is computed (rule R6): the kernels inside
+// then meet no configuration they would refuse. Same conditions and messages as the kernels' own.
+void AmortizedScheme::check_acc_config(const helper::Gadget& g) const
+{
+    if( g.L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
+    if( red_Q.mod>=(1ULL<<26) ) throw std::runtime_error("inner_product_lazy: modulus must be below 2^26");
+    helper::gadget_decompose_raw_check(g);
+}
+
+// Every thread's accumulator-ring rows: N words each, and the digit rows 1..L-1 of the longest of
+// gadget_Q and gadget_aut (a scheme before gen_gadget_matrix() has none). Sizes only grow.
+void AmortizedScheme::prepare_ws(BootContext& ctx) const
+{
+    const size_t T = static_cast<size_t>(std::max(1, ctx.threads));
+    if( ctx.ws.size()<T ) ctx.ws.resize(T);
+    if( ctx.err.size()<T ) ctx.err.resize(T);
+    const size_t L = std::max<size_t>({ gadget_Q.L, gadget_aut.L, size_t(1) });
+    for( auto& w : ctx.ws ) {
+        for( auto* v : { &w.coeff, &w.t, &w.D, &w.m, &w.R, &w.KS } ) if( v->size()<N ) v->resize(N);
+        if( w.dig.size()<(L-1)*N ) w.dig.resize((L-1)*N);
+    }
+}
+
+// the n x N accumulator array (and the second one of the 1-bit layers): allocated once per context;
+// every row is written (test vectors, or a full layer) before it is read, so the old contents never matter
+void AmortizedScheme::prepare_arrays(BootContext& ctx, bool need_buf) const
+{
+    if( ctx.acc.size()!=n*N ) ctx.acc.resize(n*N);
+    if( need_buf && ctx.buf.size()!=n*N ) ctx.buf.resize(n*N);
+}
+
+// accumulator k starts from tv_ntt, or from tv_wrap_ntt if it wraps (k >= wrap): rows [k_b, k_e)
+void AmortizedScheme::init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap,
+                                size_t k_b, size_t k_e) const
+{
+    for( size_t k=k_b; k<k_e; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
 }
 
 
@@ -804,18 +912,20 @@ Poly AmortizedScheme::scale_to_exponent(const Poly& ct) const
     return scaled;
 }
 
-Poly AmortizedScheme::bootstrapping(Poly& ct)
+Poly AmortizedScheme::bootstrapping(BootContext& ctx, Poly& ct)
 {
 #if defined(LEGACY_BOOTSTRAP)
-    return bootstrapping_legacy(ct);
+    return bootstrapping_legacy(ctx, ct);
 #elif defined(BLIND_ROTATION_P2)
-    return bootstrapping_p2(ct);
+    return bootstrapping_p2(ctx, ct);
 #else
-    return bootstrapping_ntt(ct);
+    return bootstrapping_ntt(ctx, ct);
 #endif
 }
 
-Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset)
+// R4-5: the original blind rotation stays serial (member temporaries, keys unfolded in place); only
+// its external key switch takes the context
+Poly AmortizedScheme::bootstrapping_legacy(BootContext& ctx, Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
@@ -843,7 +953,7 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly&
             modulusSwitching(res[k], ACC[k], q_ks);
         }
     }
-    return keySwitching(res);
+    return keySwitching(res, &ctx);
 }
 
 //---------------------------
@@ -893,47 +1003,46 @@ void AmortizedScheme::restore_legacy_keys()
 }
 
 // out = <g^{-1}(INTT(d_hat)), key> in the NTT domain, key folded by fold_key().
-// One inverse NTT and L-1 forward NTTs.
-void AmortizedScheme::decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g)
+// One inverse NTT and L-1 forward NTTs, into the rows of the thread's workspace w (prepare_ws()).
+void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g)
 {
     const size_t L = g.L;
-    if( ws_dig.size()<(L-1)*N ) ws_dig.assign((L-1)*N, 0);
     auto engine = engine_Q.get();
 
     {
         PROF_COUNT_INV(Q, 1);
         PROF_SEG(prof::SEG_NTT);
-        engine->ComputeInverse(ws_coeff.data(), d_hat, 1, 1);
+        engine->ComputeInverse(w.coeff.data(), d_hat, 1, 1);
     }
     {
         PROF_COUNT_DECOMP(Q, 1);
         PROF_SEG(prof::SEG_DECOMP);
-        helper::gadget_decompose_raw(ws_dig.data(), ws_coeff.data(), N, Q, g, 1, ws_t.data());
+        helper::gadget_decompose_raw(w.dig.data(), w.coeff.data(), N, Q, g, 1, w.t.data());
     }
     for( size_t j=1; j<L; j++ ) {
-        uint64_t* dj = ws_dig.data() + (j-1)*N;
+        uint64_t* dj = w.dig.data() + (j-1)*N;
         PROF_COUNT_FWD(Q, 1);
         PROF_SEG(prof::SEG_NTT);
         engine->ComputeForward(dj, dj, 1, 1);
     }
 }
 
-void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
+void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                              const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
 {
 #ifdef ENABLE_PROFILE
     ++ep_count;
 #endif
     const size_t L = g.L;
-    decompose_ntt(d_hat, g);
+    decompose_ntt(w, d_hat, g);
     {
         PROF_SEG(prof::SEG_MAC);
-        if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
+        if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
         size_t t = 0;
         a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
-        for( size_t j=1; j<L; j++ ) { a[t] = ws_dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, red_Q);
@@ -942,10 +1051,25 @@ void AmortizedScheme::ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::ve
 
 // ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk): same CMux as sign_rotate(),
 // with the rotations done as products by NTT(X^{+-a}) taken from a table.
-void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
+// R4-5: rows are independent and each is updated in place by its owner only; the owners take
+// contiguous row ranges (one owner: the serial loop).
+void AmortizedScheme::sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
+{
+    check_acc_config(gadget_Q);
+    prepare_ws(ctx);
+    const int P = ctx.owners();
+    for( int oo=0; oo<P; oo++ ) {
+        size_t k_b, k_e;
+        par::split_range(n, P, ctx.owner_at(oo, P), k_b, k_e);
+        sign_rotate_rows(ctx.ws[0], acc, scaled, bsk, k_b, k_e);
+    }
+}
+
+void AmortizedScheme::sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
+                                       size_t k_b, size_t k_e)
 {
     PROF_CAT(prof::CAT_SIGN);
-    for( size_t k=0; k<n; k++ ) {
+    for( size_t k=k_b; k<k_e; k++ ) {
         const uint64_t a = scaled[k];
         if( a==0 ) continue;   // same skip rule as sign_rotate() (val==0)
 
@@ -956,8 +1080,8 @@ void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const s
             const uint64_t mask = 2*N-1;
             const uint64_t* pw = ntt_tab.psi_pow.data();
             const uint64_t* ex = ntt_tab.slot_exp.data();
-            uint64_t* m = ws_m.data();
-            uint64_t* D = ws_D.data();
+            uint64_t* m = w.m.data();
+            uint64_t* D = w.D.data();
             for( size_t i=0; i<N; i++ ) {
                 const uint64_t e  = ex[i]*a;
                 const uint64_t mp = pw[e & mask];
@@ -973,72 +1097,102 @@ void AmortizedScheme::sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const s
 #endif
 
         // ACC^ <- ep(D^) + ACC^ * m, one reduction
-        ep_ntt(acc_k, ws_D.data(), bsk, gadget_Q, nullptr, acc_k, ws_m.data());
+        ep_ntt(w, acc_k, w.D.data(), bsk, gadget_Q, nullptr, acc_k, w.m.data());
     }
 }
 
 // Same layers as mpmul(); wrapped entries use the NTT-domain automorphism and ep_ntt with ksk_aut.
-void AmortizedScheme::mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
+void AmortizedScheme::mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                                 const std::vector<Poly>& ksk, const NttLayerHook& layer_hook)
 {
     for( size_t i=0; i<l_pos; i++ ) {
-        cmux_layer_ntt(acc, buf, 1ULL << i, bsk[i], ksk);
+        cmux_layer_ntt(ctx, acc, buf, 1ULL << i, bsk[i], ksk);
         std::swap(acc, buf);
         if( layer_hook ) layer_hook(i, acc);
     }
 }
 
-// buf_j = CMux(bit; ACC_j, ACC_{j-rot}); entries j < rot take KS(aut(ACC_{n-rot+j})) instead
-void AmortizedScheme::cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
+// buf_j = CMux(bit; ACC_j, ACC_{j-rot}); entries j < rot take KS(aut(ACC_{n-rot+j})) instead.
+// R4-5: out of place (acc is only read), so the rows can be divided among owners in any way.
+void AmortizedScheme::cmux_layer_ntt(BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
 {
+    check_acc_config(gadget_Q);
+    if( rot ) check_acc_config(gadget_aut);
+    prepare_ws(ctx);
+    const int P = ctx.owners();
+    for( int oo=0; oo<P; oo++ ) {
+        size_t j_b, j_e;
+        par::split_range(n, P, ctx.owner_at(oo, P), j_b, j_e);
+        cmux_layer_rows(ctx.ws[0], acc, buf, rot, bsk, ksk, j_b, j_e);
+    }
+}
+
+void AmortizedScheme::cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
+                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e)
+{
     const size_t len = n;
-    for( size_t j=0; j<rot; j++ ) {
+    for( size_t j=j_b; j<std::min(rot, j_e); j++ ) {
         const uint64_t* acc_j = acc + j*N;
         uint64_t* out = buf + j*N;
         {
             PROF_CAT(prof::CAT_AUTKS);
             {
                 PROF_SEG(prof::SEG_MOVE);
-                ntt_tab.automorphism(ws_R.data(), acc + (len-rot+j)*N);
+                ntt_tab.automorphism(w.R.data(), acc + (len-rot+j)*N);
             }
 #ifdef ENABLE_PROFILE
             ++ep_count_aut;
 #endif
-            ep_ntt(ws_KS.data(), ws_R.data(), ksk, gadget_aut);
+            ep_ntt(w, w.KS.data(), w.R.data(), ksk, gadget_aut);
         }
 
         PROF_CAT(prof::CAT_CMUX);
         {
             PROF_SEG(prof::SEG_MOVE);
-            intel::hexl::EltwiseSubMod(ws_D.data(), ws_KS.data(), acc_j, N, Q);
+            intel::hexl::EltwiseSubMod(w.D.data(), w.KS.data(), acc_j, N, Q);
         }
 #ifdef ENABLE_PROFILE
         ++ep_count_mpmul;
 #endif
-        ep_ntt(out, ws_D.data(), bsk, gadget_Q, acc_j);
+        ep_ntt(w, out, w.D.data(), bsk, gadget_Q, acc_j);
     }
-    for( size_t j=rot; j<len; j++ ) {
+    for( size_t j=std::max(rot, j_b); j<j_e; j++ ) {
         PROF_CAT(prof::CAT_CMUX);
         const uint64_t* acc_j = acc + j*N;
         uint64_t* out = buf + j*N;
         {
             PROF_SEG(prof::SEG_MOVE);
-            intel::hexl::EltwiseSubMod(ws_D.data(), acc + (j-rot)*N, acc_j, N, Q);
+            intel::hexl::EltwiseSubMod(w.D.data(), acc + (j-rot)*N, acc_j, N, Q);
         }
 #ifdef ENABLE_PROFILE
         ++ep_count_mpmul;
 #endif
-        ep_ntt(out, ws_D.data(), bsk, gadget_Q, acc_j);
+        ep_ntt(w, out, w.D.data(), bsk, gadget_Q, acc_j);
     }
 }
 
-Poly AmortizedScheme::finalize_ntt(const uint64_t* acc, uint64_t offset)
+// R4-5: the finalize rows live in the context (allocated once, n x N at q_ks) and are written row by
+// row: each row has one owner and every coefficient of it is written.
+Poly AmortizedScheme::finalize_ntt(BootContext& ctx, const uint64_t* acc, uint64_t offset)
 {
     // R4-1: the accumulators are switched Q -> q_ks (q, or Q' in raised mode); keySwitching() ends at q
-    std::vector<Poly> res = create_poly_vector(n, N, q_ks);
-    Poly coeff(N, Q);
-    for( size_t k=0; k<n; k++ ) {
+    prepare_ws(ctx);
+    if( ctx.res.size()!=n || ctx.res[0].size()!=N || ctx.res[0].mod()!=q_ks ) ctx.res = create_poly_vector(n, N, q_ks);
+    const int P = ctx.owners();
+    for( int oo=0; oo<P; oo++ ) {
+        size_t k_b, k_e;
+        par::split_range(n, P, ctx.owner_at(oo, P), k_b, k_e);
+        finalize_rows(ctx.ws[0], ctx.res, acc, offset, k_b, k_e);
+    }
+    return keySwitching(ctx.res, &ctx);
+}
+
+void AmortizedScheme::finalize_rows(ThreadWs& w, std::vector<Poly>& res, const uint64_t* acc, uint64_t offset,
+                                    size_t k_b, size_t k_e)
+{
+    Poly& coeff = w.fin;
+    for( size_t k=k_b; k<k_e; k++ ) {
         {
             PROF_CAT(prof::CAT_CONV);
             PROF_COUNT_INV(Q, 1);
@@ -1050,10 +1204,11 @@ Poly AmortizedScheme::finalize_ntt(const uint64_t* acc, uint64_t offset)
         coeff += offset;
         modulusSwitching(res[k], coeff, q_ks);
     }
-    return keySwitching(res);
 }
 
-Poly AmortizedScheme::bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
+// R4-5: acc and buf are the context's (allocated once); the rows are set from the test vectors here,
+// and buf is written in full by each CMux layer before it is read.
+Poly AmortizedScheme::bootstrapping_ntt(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
 {
     if( bsk_sgn.size()!=hamming || bsk_pos.size()!=hamming ) throw std::runtime_error("1-bit bootstrapping keys missing: call gen_bs_key()");
     if( ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
@@ -1061,17 +1216,17 @@ Poly AmortizedScheme::bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const 
 
     Poly scaled = scale_to_exponent(bs_input(ct));
 
-    intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(n*N);
-    uint64_t* acc = acc_mem.data();
-    uint64_t* buf = buf_mem.data();
+    prepare_arrays(ctx, true);
+    uint64_t* acc = ctx.acc.data();
+    uint64_t* buf = ctx.buf.data();
     const size_t wrap = first_wrapping_acc();
-    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
+    init_rows(acc, tv_ntt, tv_wrap_ntt, wrap, 0, n);
 
     for( size_t k=0; k<hamming; k++ ) {
-        sign_rotate_ntt(acc, scaled, bsk_sgn[k]);
-        mpmul_ntt(acc, buf, bsk_pos[k], ksk_aut);
+        sign_rotate_ntt(ctx, acc, scaled, bsk_sgn[k]);
+        mpmul_ntt(ctx, acc, buf, bsk_pos[k], ksk_aut);
     }
-    return finalize_ntt(acc, offset);
+    return finalize_ntt(ctx, acc, offset);
 }
 
 
@@ -1276,17 +1431,17 @@ size_t AmortizedScheme::first_wrapping_acc() const
     return n - pos[0];
 }
 
-Poly AmortizedScheme::bootstrapping_lut(Poly& ct, const Lut& lut)
+Poly AmortizedScheme::bootstrapping_lut(BootContext& ctx, Poly& ct, const Lut& lut)
 {
     if( lut.p!=msg_p || lut.tv_ntt.size()!=N ) {
         throw std::runtime_error("bootstrapping_lut: the LUT was made for another message modulus");
     }
 #if defined(LEGACY_BOOTSTRAP)
-    return bootstrapping_legacy(ct, lut);
+    return bootstrapping_legacy(ctx, ct, lut);
 #elif defined(BLIND_ROTATION_P2)
-    return bootstrapping_p2(ct, lut);
+    return bootstrapping_p2(ctx, ct, lut);
 #else
-    return bootstrapping_ntt(ct, lut);
+    return bootstrapping_ntt(ctx, ct, lut);
 #endif
 }
 

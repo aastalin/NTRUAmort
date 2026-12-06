@@ -1335,6 +1335,289 @@ inline void test_raised_ks()
 }
 
 //---------------------------
+//   R4-5: [threads] the planner, the pieces and seams of the P2 layers, the row ranges of the
+//   row-parallel stages and the owner partial sums of the external key switch
+//---------------------------
+//
+// Every check compares the refactored functions with the 7010691 bodies (src/P2_ref.cpp), bit for
+// bit (memcmp), on random canonical arrays and random keys from local generators: equality needs no
+// encryption. Only T5 draws from the samplers' streams (the keys of one scheme with a raised key
+// switch); the group runs after the others (only [seed] follows, which checks that two key sets
+// differ), so the earlier groups draw what they always drew. The owners are simulated
+// (BootContext::plan_owners, plan_reverse): one thread runs the P owners one after the other,
+// forward or reversed, which exercises every piece, seam and fix-up of the P-owner plan in any build.
+
+// rows mod Q in the form of the keys: NTT values only (no coefficients)
+inline std::vector<Poly> random_ntt_rows(size_t rows, std::mt19937_64& gen)
+{
+    std::vector<Poly> k = create_poly_vector(rows, N, Q);
+    for( auto& p : k ) {
+        uint64_t* d = p.get_ntt_data();
+        for( size_t i=0; i<N; i++ ) d[i] = gen() % Q;
+        p.mark_ntt_only();
+        p.release_coeff();
+    }
+    return k;
+}
+
+// random keys of one 2-bit layer: K_0 stored or derived (onehot[0] empty), merged keys where they wrap
+inline AmortizedScheme::P2Layer random_p2_layer(size_t layer, size_t L, bool k0_derived, std::mt19937_64& gen)
+{
+    AmortizedScheme::P2Layer key;
+    for( size_t v=(k0_derived ? 1 : 0); v<4; v++ ) key.onehot[v] = random_ntt_rows(L, gen);
+    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = random_ntt_rows(L, gen);
+    return key;
+}
+
+// T1: the planner (pure: no keys)
+inline void test_threads_planner()
+{
+    printf("  [threads] T1: layer planner invariants\n");
+    size_t plans = 0, fails = 0;
+    std::string first_fail;
+    const int T4 = 4*par::max_threads();
+    for( size_t nn : { size_t(1024), size_t(2048), size_t(4096), size_t(8192) } ) {
+        for( size_t K : { size_t(4), size_t(8), size_t(16) } ) {
+            for( size_t S : { size_t(4), size_t(8), size_t(16) } ) {
+                for( size_t w=1; nn/w>=K; w*=2 ) {
+                    const size_t M = nn/w;
+                    const size_t A = par::layer_align(S, K, M);
+                    std::vector<int> Ps;
+                    for( int P=1; P<=64; P++ ) Ps.push_back(P);
+                    Ps.push_back(T4);
+                    Ps.push_back(static_cast<int>(nn/A));
+                    for( int P : Ps ) {
+                        plans++;
+                        const par::LayerPlan p = par::plan_layer(nn, w, P, A);
+                        bool ok = p.first.size()==static_cast<size_t>(P)+1 && p.first[0]==0 && p.first[P]==p.pieces.size();
+                        // the pieces partition [0, n) in class-major order; lengths are multiples of A and >= K-1
+                        size_t x = 0, split = 0;
+                        for( size_t a=0; ok && a<p.pieces.size(); a++ ) {
+                            const par::Piece& pc = p.pieces[a];
+                            const size_t len = pc.i1 - pc.i0;
+                            ok &= p.x_of(pc)==x && pc.i1>pc.i0 && pc.i1<=M && len%A==0 && len>=K-1
+                                  && pc.whole==(pc.i0==0 && pc.i1==M);
+                            x += len;
+                            split += pc.whole ? 0 : 1;
+                        }
+                        ok &= x==nn && split==p.seams && p.seams<=2*static_cast<size_t>(P-1);
+                        if( P==1 ) ok &= p.seams==0 && p.pieces.size()==w;   // one owner: every piece a whole class
+                        // owner ranges: contiguous, sizes differ by at most A
+                        size_t lo = nn, hi = 0;
+                        for( int o=0; ok && o<P; o++ ) {
+                            ok &= p.first[o]<=p.first[o+1];
+                            size_t sz = 0;
+                            for( uint32_t c=p.first[o]; c<p.first[o+1]; c++ ) sz += p.pieces[c].i1 - p.pieces[c].i0;
+                            lo = std::min(lo, sz);
+                            hi = std::max(hi, sz);
+                        }
+                        ok &= hi-lo<=A;
+                        // seam slots distinct; pred ends where the piece starts; one pred cycle per split class
+                        std::vector<char> used(p.seams, 0);
+                        for( size_t a=0; ok && a<p.pieces.size(); a++ ) {
+                            const par::Piece& pc = p.pieces[a];
+                            if( pc.whole ) { ok &= pc.pred==a; continue; }
+                            ok &= pc.seam<p.seams && !used[pc.seam];
+                            if( ok ) used[pc.seam] = 1;
+                            const par::Piece& pr = p.pieces[pc.pred];
+                            ok &= pr.r==pc.r && !pr.whole && pr.i1==(pc.i0==0 ? M : pc.i0);
+                        }
+                        for( size_t a=0; ok && a<p.pieces.size(); ) {
+                            size_t b = a;
+                            while( b<p.pieces.size() && p.pieces[b].r==p.pieces[a].r ) b++;
+                            if( p.pieces[a].whole ) {
+                                ok &= b-a==1;
+                            } else {
+                                size_t steps = 0, c = a;
+                                do { c = p.pieces[c].pred; steps++; } while( c!=a && steps<=b-a );
+                                ok &= c==a && steps==b-a;
+                            }
+                            a = b;
+                        }
+                        if( !ok && !fails++ ) {
+                            first_fail = "n=" + std::to_string(nn) + " w=" + std::to_string(w) + " K=" + std::to_string(K)
+                                       + " A=" + std::to_string(A) + " P=" + std::to_string(P);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    char msg[400];
+    snprintf(msg, sizeof(msg), "%zu plans (n = 1024..8192, every shift with M = n/w >= K, K = 4/8/16, S = 4/8/16 -> A = min(max(S,K),M), "
+             "P = 1..64, 4T, n/A): pieces partition [0,n) in class order, lengths multiples of A and >= K-1, P = 1 gives whole "
+             "classes only, seams <= 2(P-1), owner ranges differ by <= A, pred one cycle per split class%s%s",
+             plans, fails ? "; first failure: " : "", first_fail.c_str());
+    check(fails==0, msg);
+    check(throws_with([]{ par::plan_layer(1024, 512, 4, 4); }, "plan_layer") && throws_with([]{ par::plan_layer(1024, 4, 0, 4); }, "plan_layer")
+          && throws_with([]{ par::plan_layer(1000, 4, 4, 4); }, "plan_layer"),
+          "plan_layer refuses an alignment above M = n/w, P = 0 and an n that is not a power of two");
+}
+
+// T2/T3: the P2 layers (first layer and every m >= 1 layer of the build, plus the layer with the
+// fewest sources per class, M = 4 or 8) on random arrays and keys, K_0 stored and derived
+inline void test_threads_layers(AmortizedScheme& scheme)
+{
+    printf("  [threads] T2/T3: P2 layers run as pieces (simulated owners) == the 7010691 layer bodies\n");
+    std::mt19937_64 gen(43);
+    const size_t L = scheme.gadget_Q.L;
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = gen() % (2*N);
+
+    std::vector<size_t> layers;
+    for( size_t m=0; m<scheme.p2_layers2(); m++ ) layers.push_back(m);
+    size_t small = 1;
+    while( (n >> (2*(small+1)-1)) >= 4 ) small++;
+    if( std::find(layers.begin(), layers.end(), small)==layers.end() ) layers.push_back(small);
+
+    for( size_t layer : layers ) {
+        const size_t w = (layer==0) ? 1 : (size_t(1) << (2*layer-1));
+        const size_t M = n/w;
+        const size_t A = par::layer_align(AmortizedScheme::kBlockS, 4, M);
+        const std::vector<int> Ps = { 1, 3, 7, 64, static_cast<int>(n/A) };
+        for( int derived=0; derived<2; derived++ ) {
+            const auto key = random_p2_layer(layer, L, derived==1, gen);
+            std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+            if( layer==0 ) scheme.p2_layer0_ref(ref.data(), scaled, key);
+            else           scheme.p2_layer2_ref(ref.data(), layer, key);
+            bool ok = true;
+            size_t most = 0;
+            std::string bad;
+            for( int P : Ps ) {
+                for( int rev=0; rev<2; rev++ ) {
+                    BootContext ctx;
+                    ctx.plan_owners = P;
+                    ctx.plan_reverse = (rev==1);
+                    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                    if( layer==0 ) scheme.p2_layer0(ctx, work.data(), scaled, key);
+                    else           scheme.p2_layer2(ctx, work.data(), layer, key);
+                    const bool same = std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    if( !same && bad.empty() ) bad = " (first difference: P=" + std::to_string(P) + (rev ? " reversed)" : ")");
+                    ok &= same;
+                    if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                }
+            }
+            char msg[320];
+            snprintf(msg, sizeof(msg), "%slayer %zu (w=%zu, M=%zu, A=%zu), K_0 %s: P = 1, 3, 7, 64, %zu owners, forward and reversed "
+                     "(up to %zu split pieces): memcmp-equal to p2_layer%s_ref%s", layer<scheme.p2_layers2() ? "" : "T3: ",
+                     layer, w, M, A, derived ? "derived" : "stored", n/A, most, layer==0 ? "0" : "2", bad.c_str());
+            check(ok, msg);
+        }
+    }
+}
+
+// T4: the row-parallel stages: the sign step (in place), the CMux layers of the P0 path and the odd
+// 1-bit layer of P2 (out of place), by contiguous row ranges
+inline void test_threads_rows(AmortizedScheme& scheme)
+{
+    printf("  [threads] T4: sign step, CMux layers and the odd 1-bit layer by row ranges == the 7010691 bodies\n");
+    std::mt19937_64 gen(47);
+    const auto bsk = random_ntt_rows(scheme.gadget_Q.L, gen);
+    const auto ksk = random_ntt_rows(scheme.gadget_aut.L, gen);
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = (s%97==5) ? 0 : gen() % (2*N);   // some zero exponents: the skip rule
+    const std::vector<int> Ps = { 1, 2, 3, 7, 64 };
+    char msg[320];
+
+    std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+    scheme.sign_rotate_ntt_ref(ref.data(), scaled, bsk);
+    bool ok = true;
+    for( int P : Ps ) {
+        for( int rev=0; rev<2; rev++ ) {
+            BootContext ctx;
+            ctx.plan_owners = P;
+            ctx.plan_reverse = (rev==1);
+            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+            scheme.sign_rotate_ntt(ctx, work.data(), scaled, bsk);
+            ok &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+        }
+    }
+    check(ok, "sign step: P = 1, 2, 3, 7, 64 row ranges, forward and reversed (zero exponents skipped): memcmp-equal to sign_rotate_ntt_ref");
+
+    auto cmux_ok = [&](size_t rot) {
+        scheme.cmux_layer_ntt_ref(src.data(), ref.data(), rot, bsk, ksk);
+        bool same = true;
+        for( int P : Ps ) {
+            for( int rev=0; rev<2; rev++ ) {
+                BootContext ctx;
+                ctx.plan_owners = P;
+                ctx.plan_reverse = (rev==1);
+                std::memset(work.data(), 0, n*N*sizeof(uint64_t));
+                scheme.cmux_layer_ntt(ctx, src.data(), work.data(), rot, bsk, ksk);
+                same &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+            }
+        }
+        return same;
+    };
+    ok = true;
+    for( size_t i=0; i+1<l_pos; i++ ) ok &= cmux_ok(size_t(1) << i);
+    snprintf(msg, sizeof(msg), "CMux layers rot = 1 .. 2^%zu (P0 path; rows j < rot through ksk_aut): P = 1, 2, 3, 7, 64 row ranges, "
+             "forward and reversed: memcmp-equal to cmux_layer_ntt_ref", l_pos-2);
+    check(ok, msg);
+    snprintf(msg, sizeof(msg), "CMux layer rot = 2^%zu, the last P0 layer and the odd 1-bit P2 layer: P = 1, 2, 3, 7, 64 row ranges, "
+             "forward and reversed: memcmp-equal to cmux_layer_ntt_ref", l_pos-1);
+    check(cmux_ok(size_t(1) << (l_pos-1)), msg);
+}
+
+// T5: finalize_ntt (rows) + keySwitching (owner partial sums over the index i < N), at q and at a
+// raised Q'
+inline void test_threads_finalize_ks(AmortizedScheme& scheme)
+{
+    printf("  [threads] T5: finalize_ntt and keySwitching with owner partial sums == the 7010691 bodies and the term-by-term key switch\n");
+    const int Ps[] = { 1, 2, 3, 4, 7 };   // 7 divides neither n nor N
+    auto run = [&](AmortizedScheme& s, const char* where) {
+        std::mt19937_64 gen(53);
+        char msg[320];
+        intel::hexl::AlignedVector64<uint64_t> acc(n*N);
+        for( auto& x : acc ) x = gen() % Q;
+        const uint64_t offset = (Q+4)/8;
+        const Poly ref = s.finalize_ntt_ref(acc.data(), offset);
+        bool ok = equal(ref, s.finalize_ntt(acc.data(), offset));
+        for( int P : Ps ) {
+            for( int rev=0; rev<2; rev++ ) {
+                BootContext ctx;
+                ctx.plan_owners = P;
+                ctx.plan_reverse = (rev==1);
+                ok &= equal(ref, s.finalize_ntt(ctx, acc.data(), offset));
+            }
+        }
+        snprintf(msg, sizeof(msg), "finalize_ntt, key switch at %s = %lu: owners 1, 2, 3, 4, 7 (row ranges and index ranges), forward and "
+                 "reversed, and ctx0: equal to finalize_ntt_ref", where, static_cast<unsigned long>(s.ks_modulus()));
+        check(ok, msg);
+
+        std::vector<Poly> ct;
+        for( size_t k=0; k<n; k++ ) ct.push_back(random_poly(N, s.ks_modulus(), gen));
+        const Poly ks_ref = s.keySwitching_ref(ct);
+        ok = equal(ks_ref, reference_key_switch(s, ct)) && equal(ks_ref, s.keySwitching(ct));
+        for( int P : Ps ) {
+            for( int rev=0; rev<2; rev++ ) {
+                BootContext ctx;
+                ctx.plan_owners = P;
+                ctx.plan_reverse = (rev==1);
+                ok &= equal(ks_ref, s.keySwitching(ct, &ctx));
+            }
+        }
+        snprintf(msg, sizeof(msg), "keySwitching at %s = %lu: owners 1, 2, 3, 4, 7, forward and reversed, and without a context: equal to "
+                 "keySwitching_ref and to the term-by-term version", where, static_cast<unsigned long>(s.ks_modulus()));
+        check(ok, msg);
+    };
+    run(scheme, "q");
+    // two keys with the key switch at Q' = the 2^28 table prime and its default gadget (as [ksraise]);
+    // only the keys the key switch needs
+    AmortizedScheme s;
+    s.set_two_key(true);
+    s.set_ks_modulus(ks_mod_for_bits(28));
+    s.gen_sk_key();
+    s.gen_gadget_matrix(ks_default_base(28), ks_default_drop(28), acc_gadget_widths, aut_gadget_widths);
+    s.gen_ks_key();
+    run(s, "Q'");
+}
+
+//---------------------------
 //   R4-0: FIXED_SEED
 //---------------------------
 
@@ -1382,6 +1665,7 @@ inline int run_all()
         { "lut",    [&]{ test_lut_test_vector(); test_lut_binary(scheme); test_lut_end_to_end(4); } },
         { "twokey", [&]{ test_two_key(); test_two_key_lut(); } },
         { "ksraise", [&]{ test_raised_ks(); } },
+        { "threads", [&]{ test_threads_planner(); test_threads_layers(scheme); test_threads_rows(scheme); test_threads_finalize_ks(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
 

@@ -323,32 +323,26 @@ inline std::string gadget_name(const Gadget& g) {
     return s;
 }
 
-inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, const Gadget& g)
-{
+inline void gadget_decomposition_check(const Gadget& g) {
     if( g.kind==Gadget::APPROX_ACC ) {
         throw std::runtime_error("gadget_decomposition: " + gadget_name(g) + ": the accumulator's approximate "
                                  "gadget rounds to mean zero; this decomposition rounds half up (external key switch)");
     }
-    const size_t len = src.size();
-    const uint64_t mod = src.mod();
+    if( g.drop && !g.base ) throw std::runtime_error("approximate gadget must have a uniform base");
+}
 
+// R4-5: the digits of gadget_decomposition() into the rows out[0..g.L-1] (len words each) of the
+// len residues mod `mod` in src_ptr; the external key switch decomposes into workspace rows. The
+// caller checks the gadget first (gadget_decomposition_check), so this throws nothing.
+inline void gadget_decomposition_rows(uint64_t* const* out, const uint64_t* src_ptr, size_t len, uint64_t mod, const Gadget& g)
+{
     const size_t level = g.L;
-    if( vec.size()!=level ) throw std::runtime_error("vec size mismatch");
-
     const uint64_t logb  = g.logb;
     const uint64_t mask  = g.mask;
     const uint64_t thres = g.thres;
     const uint64_t  offmod  = g.offmod;
-    const uint64_t* src_ptr = src.data();
-
-    uint64_t* out[32];
-    for( size_t i=0; i<level; i++ ) {
-        if( vec[i].size()!=len ) throw std::runtime_error("output poly mismatch");
-        out[i] = vec[i].data();
-    }
 
     if( g.drop ) {
-        if( !g.base ) throw std::runtime_error("approximate gadget must have a uniform base");
         const int64_t  smod = static_cast<int64_t>(mod);
         const uint64_t rnd  = uint64_t(1) << (g.drop-1);
 
@@ -399,6 +393,23 @@ inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, const 
     }
 }
 
+inline void gadget_decomposition(std::vector<Poly>& vec, const Poly& src, const Gadget& g)
+{
+    gadget_decomposition_check(g);
+    const size_t len = src.size();
+    const uint64_t mod = src.mod();
+
+    const size_t level = g.L;
+    if( vec.size()!=level ) throw std::runtime_error("vec size mismatch");
+
+    uint64_t* out[32];
+    for( size_t i=0; i<level; i++ ) {
+        if( vec[i].size()!=len ) throw std::runtime_error("output poly mismatch");
+        out[i] = vec[i].data();
+    }
+    gadget_decomposition_rows(out, src.data(), len, mod, g);
+}
+
 // P3-A: non-adjacent form of the centred x in (-mod/2, mod/2): x = sum_l 2^l d_l with
 // d_l in {-1, 0, 1}. vec.size() = bit_width(mod-1) digits always suffice. Unlike the balanced
 // base-2 digits {-1, 0} (mean -1/2), NAF digits have mean 0 (NAF(-x) = -NAF(x)) and
@@ -438,11 +449,8 @@ inline double naf_weight_mean(uint64_t mod)
     return w;
 }
 
-// Digits j0..L-1 of an exact gadget (drop==0) written to out + (j-j0)*len, as values
-// mod `mod`. Produces the same digits as gadget_decomposition(); `tmp` holds len words.
-// Digit j0 is usually 1: the lowest digit is never needed in the NTT domain (P0-A).
-inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
-                                 const Gadget& g, size_t j0, uint64_t* tmp)
+// the gadgets gadget_decompose_raw() refuses (R4-5: also checked once before a stage starts)
+inline void gadget_decompose_raw_check(const Gadget& g)
 {
     if( g.kind==Gadget::APPROX_KS ) {
         throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + " is the external key switch's "
@@ -455,6 +463,15 @@ inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len,
     if( g.kind!=Gadget::EXACT || g.drop ) {
         throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": only exact gadgets are decomposed here");
     }
+}
+
+// Digits j0..L-1 of an exact gadget (drop==0) written to out + (j-j0)*len, as values
+// mod `mod`. Produces the same digits as gadget_decomposition(); `tmp` holds len words.
+// Digit j0 is usually 1: the lowest digit is never needed in the NTT domain (P0-A).
+inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
+                                 const Gadget& g, size_t j0, uint64_t* tmp)
+{
+    gadget_decompose_raw_check(g);
 
     const uint64_t offmod = g.offmod;
     for( size_t k=0; k<len; k++ ) {

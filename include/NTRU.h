@@ -3,10 +3,13 @@
 
 #include <array>
 #include <cassert>
+#include <deque>
+#include <exception>
 #include <functional>
 #include "Param.h"
 #include "helper.h"
 #include "NTTDomain.h"
+#include "Threads.h"
 
 
 // P1: noise of the bootstrapping keys (EncV) and of ksk_aut, distribution chosen in Param.h
@@ -18,6 +21,78 @@ void generate_acc_noise(Poly& poly, const NoiseDist& dist);
 std::vector<size_t> sparse_key_positions(const Poly& key);
 std::vector<size_t> sparse_key_gaps(const std::vector<size_t>& positions);
 bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos);
+
+
+//---------------------------
+//   R4-5: per-thread workspaces and the bootstrap context
+//---------------------------
+//
+// Everything a bootstrap writes lives in a BootContext, one per concurrent bootstrap: the
+// accumulator arrays, the finalize rows, the seam rows of split pieces, the key-switch partial
+// sums, the cached layer plans, and one ThreadWs per thread with the scratch rows of the external
+// products, the P2 layers, the finalize rows and the key switch. Keys and tables are only read
+// (through const access, rule R5). AmortizedScheme owns ctx0, which every signature without a
+// context uses. Each stage sizes what it needs serially, before it starts (before any parallel
+// region), so nothing is allocated while rows are computed.
+struct ThreadWs {
+    // accumulator ring, N words each: INTT of a source (coeff), decomposition scratch (t), sign-step
+    // rows (D, m), automorphism and key-switch rows of a wrapped CMux row (R, KS); dig: digit rows
+    // 1..L-1 of the longest accumulator gadget
+    intel::hexl::AlignedVector64<uint64_t> coeff, t, dig, D, m, R, KS;
+    intel::hexl::AlignedVector64<uint64_t> p2;   // P2 layer rows: (3K + L) N for K one-hot keys
+    intel::hexl::AlignedVector64<uint64_t> ks;   // external key switch: gather row, accumulator, l_q digit rows ((l_q + 2) n, at q_ks)
+    Poly fin;                                    // finalize: one accumulator in the coefficient domain (N at Q)
+
+    ThreadWs() : fin(N, Q) {}
+    size_t bytes() const {
+        size_t w = coeff.size() + t.size() + dig.size() + D.size() + m.size() + R.size() + KS.size() + p2.size() + ks.size();
+        return (w + fin.size())*sizeof(uint64_t);
+    }
+};
+
+struct BootContext {
+    int threads = 1;                                  // threads of one bootstrap (always 1 without OpenMP)
+    par::Sched sched = par::Sched::Dynamic;           // how owners are dealt to threads (OpenMP builds)
+    std::vector<ThreadWs> ws;                         // one per thread
+    intel::hexl::AlignedVector64<uint64_t> acc, buf;  // n x N accumulators; buf only for 1-bit layers (P0 path, odd P2 layer)
+    intel::hexl::AlignedVector64<uint64_t> seams;     // head and tail rows of the split pieces of a layer
+    std::vector<Poly> res;                            // finalize rows: n accumulators of degree N at q_ks
+    std::vector<intel::hexl::AlignedVector64<uint64_t>> ks_part;   // reduced key-switch partial sums, one per owner (n words)
+    std::deque<par::LayerPlan> plans;                 // cached layer plans (deque: references stay valid)
+    std::vector<std::exception_ptr> err;              // one slot per thread (rule R6, for the parallel regions)
+
+    // tests only (simulated pieces in any build): force P owners, and run the owners in reverse order
+    int plan_owners = 0;
+    bool plan_reverse = false;
+
+    // owners of a stage (layer pieces, row ranges, key-switch index ranges): plan_owners when set;
+    // otherwise 1 for one thread, and 4T (dynamic) or T (static) for T threads
+    int owners() const {
+        if( plan_owners>0 ) return plan_owners;
+        if( threads<=1 ) return 1;
+        return sched==par::Sched::Dynamic ? 4*threads : threads;
+    }
+    // the owner that runs as number oo of P (plan_reverse: the last owner first)
+    int owner_at(int oo, int P) const { return plan_reverse ? P-1-oo : oo; }
+    // the plan of a layer with shift w and alignment A over the n sources, for owners() owners
+    const par::LayerPlan& plan(size_t w, size_t A) {
+        const int P = owners();
+        for( const auto& p : plans ) if( p.matches(n, w, P, A) ) return p;
+        if( plans.size()>=64 ) plans.clear();         // tests vary P; a bootstrap needs a handful
+        plans.push_back(par::plan_layer(n, w, P, A));
+        return plans.back();
+    }
+
+    // memory held (for ENABLE_MEMORY_CHECK and the report of threaded builds)
+    size_t workspace_bytes() const { size_t b = 0; for( const auto& w : ws ) b += w.bytes(); return b; }
+    size_t array_bytes() const {
+        size_t b = (acc.size() + buf.size())*sizeof(uint64_t);
+        for( const auto& r : res ) b += r.size()*sizeof(uint64_t);
+        for( const auto& p : ks_part ) b += p.size()*sizeof(uint64_t);
+        return b;
+    }
+    size_t seam_bytes() const { return seams.size()*sizeof(uint64_t); }
+};
 
 
 //---------------------------
@@ -83,7 +158,15 @@ public:
     // External key switch of the n accumulators (degree N, read through const access only). They must
     // be at the key-switch modulus ks_modulus(): q by default; the raised Q' in raised mode (R4-1),
     // where the n-ring result is then switched Q' -> q. The result is always at q.
-    Poly keySwitching(const std::vector<Poly>& ct);
+    // R4-5: with a context, each of its owners() owners sums the products of a range of the index
+    // i < N into a private lazily reduced accumulator and reduces it; the partial sums are added mod
+    // q_ks in owner order. Without one (the native scheme) it runs as one owner, i.e. the serial loop.
+    Poly keySwitching(const std::vector<Poly>& ct, BootContext* ctx = nullptr);
+    // the products of the indices i in [i_b, i_e), reduced, into part (n words), with w's key-switch rows
+    void ks_partial(ThreadWs& w, const std::vector<Poly>& ct, size_t i_b, size_t i_e, uint64_t* part);
+    void prepare_ks(ThreadWs& w) const;   // size w's key-switch rows for the gadget at q_ks
+    // R4-5: the 7010691 body of keySwitching() (src/P2_ref.cpp): the bit-exact oracle of the tests
+    Poly keySwitching_ref(const std::vector<Poly>& ct);
 
     /* R4-1: modulus of the external key switch (q, or the raised Q' of a two-key scheme) */
     uint64_t ks_modulus() const { return q_ks; }
@@ -193,7 +276,6 @@ private:
     /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
     std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
     std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of an odd last 1-bit layer
-    std::vector<uint64_t> p2_ws;
 
     std::vector<std::vector<std::vector<Poly>>> bsk_pos;
     std::vector<std::vector<Poly>> bsk_sgn;
@@ -203,7 +285,29 @@ private:
     NttTables ntt_tab;
     std::vector<uint64_t> T_ntt;    // NTT of the test vector
     bool keys_folded = false;       // keys hold (K_0, K_j - g_j K_0) instead of (K_0, K_j)
-    std::vector<uint64_t> ws_coeff, ws_t, ws_dig, ws_D, ws_m, ws_R, ws_KS;
+
+    /* R4-5: the context of the signatures without one (was: the members ws_*, p2_ws and per-call arrays) */
+    BootContext ctx0;
+
+    /* R4-5: serial set-up of a context, before a stage runs (sizes only grow) */
+    void check_acc_config(const helper::Gadget& g) const;                        // configuration checks before any region (R6)
+    void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
+    void prepare_p2_ws(BootContext& ctx, size_t K) const;                        // P2 layer rows of every thread
+    void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
+    void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
+    uint64_t* seam_row(BootContext& ctx, const par::Piece& pc, size_t R, bool tail, size_t u) const {
+        return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*R + u)*N;
+    }
+    // run the pieces of a layer plan owner by owner, then (only if some piece is split) the seam
+    // fix-ups: R seam rows per split piece. piece(ws, pc) computes one piece.
+    template <class PieceFn>
+    void run_layer(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, PieceFn&& piece);
+
+    /* R4-5: reference oracles (src/P2_ref.cpp): the 7010691 bodies with a workspace of their own */
+    struct RefWs;
+    void decompose_ntt_ref(RefWs& rw, const uint64_t* d_hat, const helper::Gadget& g);
+    void ep_ntt_ref(RefWs& rw, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
+                    const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr);
 
 public:
     using LegacyLayerHook = std::function<void(size_t layer, std::vector<Poly>& ACC)>;
@@ -236,20 +340,57 @@ public:
     const NttTables& get_ntt_tables() const { return ntt_tab; }
     const std::vector<uint64_t>& get_test_vector_ntt() const { return T_ntt; }
 
+    /* R4-5: threads and contexts. Every function below that takes no context uses ctx0 (thread 0's
+       workspace). The ThreadWs overloads are the kernels: they write only the rows given to them and
+       the workspace, throw nothing for a configuration the context-level checks accepted, and run on
+       any thread. */
+    BootContext& context() { return ctx0; }
+    // threads of ctx0's bootstraps; without OpenMP every count is clamped to 1 (a serial build never
+    // runs part of a plan)
+    void set_threads(int T) {
+#ifdef _OPENMP
+        ctx0.threads = (T<1) ? 1 : T;
+#else
+        (void)T; ctx0.threads = 1;
+#endif
+    }
+    int threads() const { return ctx0.threads; }
+    void set_schedule(par::Sched s) { ctx0.sched = s; }
+    void prepare_ws(BootContext& ctx) const;   // accumulator-ring rows of every thread, sized for the gadgets
+
     // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
     // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT)
-    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g);
-    const uint64_t* digit_ntt(size_t j) const { return ws_dig.data() + (j-1)*N; }   // j >= 1
+    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g) { prepare_ws(ctx0); decompose_ntt(ctx0.ws[0], d_hat, g); }
+    void decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g);
+    const uint64_t* digit_ntt(size_t j) const { return ctx0.ws[0].dig.data() + (j-1)*N; }   // j >= 1, after decompose_ntt()
     void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
+                const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr) {
+        check_acc_config(g);
+        prepare_ws(ctx0);
+        ep_ntt(ctx0.ws[0], out, d_hat, key, g, add, mul_a, mul_b);
+    }
+    void ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                 const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr);
-    void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
+    // sign step: ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk), in place, row by row
+    void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk) { sign_rotate_ntt(ctx0, acc, scaled, bsk); }
+    void sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
+    void sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk, size_t k_b, size_t k_e);
     void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
+                   const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {}) { mpmul_ntt(ctx0, acc, buf, bsk, ksk, layer_hook); }
+    void mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                    const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {});
     // INTT, + offset (Q/8 for NAND, Q/(4p) for a LUT) to every coefficient, modulus switch, external key switch
-    Poly finalize_ntt(const uint64_t* acc) { return finalize_ntt(acc, Q_div_8); }
-    Poly finalize_ntt(const uint64_t* acc, uint64_t offset);
+    Poly finalize_ntt(const uint64_t* acc) { return finalize_ntt(ctx0, acc, Q_div_8); }
+    Poly finalize_ntt(const uint64_t* acc, uint64_t offset) { return finalize_ntt(ctx0, acc, offset); }
+    Poly finalize_ntt(BootContext& ctx, const uint64_t* acc, uint64_t offset);
+    void finalize_rows(ThreadWs& w, std::vector<Poly>& res, const uint64_t* acc, uint64_t offset, size_t k_b, size_t k_e);
+    // one CMux layer, out of place: buf_j = CMux(bit; acc_j, acc_{j-rot}), rows j < rot through ksk_aut
     void cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
+                        const std::vector<Poly>& bsk, const std::vector<Poly>& ksk) { cmux_layer_ntt(ctx0, acc, buf, rot, bsk, ksk); }
+    void cmux_layer_ntt(BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                         const std::vector<Poly>& bsk, const std::vector<Poly>& ksk);
+    void cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
+                         const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e);
 
     /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys */
     size_t p2_layers2() const { return (l_pos+1)/2; }    // number of 2-bit layers (first one carries the sign)
@@ -270,13 +411,35 @@ public:
     const std::vector<std::vector<P2Layer>>& get_p2_layers() const { return p2_layers; }
     const std::vector<std::vector<Poly>>& get_p2_last() const { return p2_last; }
     static size_t p2_digit(size_t layer, size_t gap, size_t sign_bit);   // digit of a key coefficient in a 2-bit layer
-    void p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key);
-    void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key);
+    // R4-5: a layer runs as the pieces of its plan (src/P2.cpp), then the seam fix-ups. With one owner
+    // (the serial build) every piece is a whole class and runs the loop of the class unchanged.
+    static constexpr size_t kBlockS = 4;   // sources per kernel block (alignment A = min(max(S, K), M))
+    void p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key) { p2_layer0(ctx0, acc, scaled, key); }
+    void p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key);
+    void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key) { p2_layer2(ctx0, acc, layer, key); }
+    void p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key);
+    // first layer, K one-hot keys (U = K/2 output offsets): sources [pc.i0, pc.i1) of the single class;
+    // a split piece leaves U-1 head and U-1 tail rows in its seam slot
+    template <size_t K>
+    void p2_first_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key, const par::Piece& pc);
+    // middle layer m >= 1 (shift w = 2^(2m-1)), K one-hot keys: sources [pc.i0, pc.i1) of class pc.r;
+    // a split piece leaves K-1 head and K-1 tail rows in its seam slot
+    template <size_t K>
+    void p2_mid_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key, const par::Piece& pc);
+    // after every piece of the plan: rows i0 .. i0+R-1 of split piece pc = reduce(head + tail of its predecessor)
+    void p2_fixup(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, const par::Piece& pc);
     // accumulators j < first_wrapping_acc() start from tv, the others (they wrap) from tv_wrap;
     // the NAND test vector is even, so the binary scheme uses T for both
-    Poly bootstrapping_p2(Poly& ct) { return bootstrapping_p2(ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
-    Poly bootstrapping_p2(Poly& ct, const Lut& lut) { return bootstrapping_p2(ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset); }
-    Poly bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
+    Poly bootstrapping_p2(Poly& ct) { return bootstrapping_p2(ctx0, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_p2(Poly& ct, const Lut& lut) { return bootstrapping_p2(ctx0, ct, lut); }
+    Poly bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset) {
+        return bootstrapping_p2(ctx0, ct, tv_ntt, tv_wrap_ntt, offset);
+    }
+    Poly bootstrapping_p2(BootContext& ctx, Poly& ct) { return bootstrapping_p2(ctx, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_p2(BootContext& ctx, Poly& ct, const Lut& lut) {
+        return bootstrapping_p2(ctx, ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset);
+    }
+    Poly bootstrapping_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
 
     /* P3-C: multi-bit LUT. Messages m in Z_p, p = 2^k, with a padding bit: phase m q/(2p) (+ noise
        below q/(4p)). The bootstrap returns an encryption of L(m) with the same encoding. Only the
@@ -285,7 +448,8 @@ public:
     uint64_t message_modulus() const { return msg_p; }
     static uint64_t msg_delta(uint64_t mod, uint64_t p) { return (mod + p) / (2*p); }   // round(mod/(2p))
     Lut make_lut(const std::vector<uint64_t>& table) const;
-    Poly bootstrapping_lut(Poly& ct, const Lut& lut);   // P0, P2 or LEGACY path, like bootstrapping()
+    Poly bootstrapping_lut(Poly& ct, const Lut& lut) { return bootstrapping_lut(ctx0, ct, lut); }   // P0, P2 or LEGACY path, like bootstrapping()
+    Poly bootstrapping_lut(BootContext& ctx, Poly& ct, const Lut& lut);
     // the accumulator that starts at index j is shifted by s_max (highest position of f) in total,
     // so it wraps (exactly once) iff j >= n - s_max
     size_t first_wrapping_acc() const;
@@ -316,16 +480,40 @@ public:
        then set_two_key(false) is refused). */
     void set_ks_modulus(uint64_t mod);
 
-    /* bootstrapping */
+    /* bootstrapping (R4-5: every entry point also takes a context; without one it uses ctx0) */
     Poly scale_to_exponent(const Poly& ct) const;
-    Poly bootstrapping(Poly& ct);          // P0-A path; the original one with -DLEGACY_BOOTSTRAP
-    Poly bootstrapping_ntt(Poly& ct) { return bootstrapping_ntt(ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
-    Poly bootstrapping_ntt(Poly& ct, const Lut& lut) { return bootstrapping_ntt(ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset); }
-    Poly bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
-    Poly bootstrapping_legacy(Poly& ct) { return bootstrapping_legacy(ct, T, T, Q_div_8); }
-    Poly bootstrapping_legacy(Poly& ct, const Lut& lut) { return bootstrapping_legacy(ct, lut.tv, lut.tv_wrap, lut.offset); }
-    Poly bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset);
+    Poly bootstrapping(Poly& ct) { return bootstrapping(ctx0, ct); }   // P0-A path; the original one with -DLEGACY_BOOTSTRAP
+    Poly bootstrapping(BootContext& ctx, Poly& ct);
+    Poly bootstrapping_ntt(Poly& ct) { return bootstrapping_ntt(ctx0, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_ntt(Poly& ct, const Lut& lut) { return bootstrapping_ntt(ctx0, ct, lut); }
+    Poly bootstrapping_ntt(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset) {
+        return bootstrapping_ntt(ctx0, ct, tv_ntt, tv_wrap_ntt, offset);
+    }
+    Poly bootstrapping_ntt(BootContext& ctx, Poly& ct) { return bootstrapping_ntt(ctx, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
+    Poly bootstrapping_ntt(BootContext& ctx, Poly& ct, const Lut& lut) {
+        return bootstrapping_ntt(ctx, ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data(), lut.offset);
+    }
+    Poly bootstrapping_ntt(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset);
+    // the original blind rotation stays serial (member temporaries, keys unfolded in place); its
+    // external key switch takes the context
+    Poly bootstrapping_legacy(Poly& ct) { return bootstrapping_legacy(ctx0, ct, T, T, Q_div_8); }
+    Poly bootstrapping_legacy(Poly& ct, const Lut& lut) { return bootstrapping_legacy(ctx0, ct, lut); }
+    Poly bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset) {
+        return bootstrapping_legacy(ctx0, ct, tv, tv_wrap, offset);
+    }
+    Poly bootstrapping_legacy(BootContext& ctx, Poly& ct) { return bootstrapping_legacy(ctx, ct, T, T, Q_div_8); }
+    Poly bootstrapping_legacy(BootContext& ctx, Poly& ct, const Lut& lut) { return bootstrapping_legacy(ctx, ct, lut.tv, lut.tv_wrap, lut.offset); }
+    Poly bootstrapping_legacy(BootContext& ctx, Poly& ct, const Poly& tv, const Poly& tv_wrap, uint64_t offset);
     void autKeySwitching(Poly& res, Poly& ct);
+
+    /* R4-5: reference oracles (src/P2_ref.cpp), called by the tests only: the 7010691 bodies of the
+       functions above, each with a workspace of its own. finalize_ntt_ref() ends in keySwitching_ref(). */
+    void p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2Layer& key);
+    void p2_layer2_ref(uint64_t* acc, size_t layer, const P2Layer& key);
+    void sign_rotate_ntt_ref(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
+    void cmux_layer_ntt_ref(const uint64_t* acc, uint64_t* buf, size_t rot,
+                            const std::vector<Poly>& bsk, const std::vector<Poly>& ksk);
+    Poly finalize_ntt_ref(const uint64_t* acc, uint64_t offset);
 
     /* Analysis */
     void degree_upper_bound_test(size_t count);

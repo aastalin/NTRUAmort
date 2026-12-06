@@ -151,57 +151,153 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
     }
 }
 
-// First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
-void AmortizedScheme::p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key)
+
+//---------------------------------------------------------------------------
+//   R4-5: layers as pieces
+//
+//   The n sources of a layer are divided into pieces (include/Threads.h):
+//   contiguous sources [i0, i1) of one residue class r (source i is row
+//   r + i w). A piece that is a whole class runs the class's loop as it
+//   always ran. A piece that is not (it shares its class with other pieces)
+//   reads and writes only its own rows, writes the outputs it completes in
+//   place, and leaves R = K-1 seam rows of each kind (first layer: U-1):
+//     head: its first outputs i0 .. i0+R-1 without the contributions of the
+//           sources before i0;
+//     tail: the contributions of its last sources to the outputs after i1
+//           (one-hot keys), or, for the class's last piece, to outputs
+//           0 .. R-1 of the class (merged keys, automorphism).
+//   After every piece of the layer is done, each split piece writes rows
+//   i0 .. i0+R-1 = reduce(head + its predecessor's tail). A split piece has
+//   at least A >= K-1 sources, so the first contribution to each of its seam
+//   rows comes from its own sources (assigned there, added afterwards).
+//   Every partial sum is an unreduced sum of the same non-negative products
+//   as in the serial loop, below the same bound, so the reduced outputs are
+//   the same residues for any division (design_threads 3.1).
+//---------------------------------------------------------------------------
+
+// P2 rows of every thread: (3K + L) N words. First layer: K products, K-2 wrapped products, two
+// monomial rows, U-1 ring rows, U-1 head rows, L rev rows (3K - 2 + L); middle layers: K-1 head
+// rows, K ring rows, L rev rows, K product rows (3K - 1 + L).
+void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K) const
 {
+    prepare_ws(ctx);
+    const size_t need = (3*K + gadget_Q.L)*N;
+    for( auto& w : ctx.ws ) if( w.p2.size()<need ) w.p2.resize(need);
+}
+
+void AmortizedScheme::prepare_seams(BootContext& ctx, size_t rows) const
+{
+    if( ctx.seams.size()<rows*N ) ctx.seams.resize(rows*N);
+}
+
+// rows i0 .. i0+R-1 of the split piece pc (all its sources were read by its owner before this runs)
+void AmortizedScheme::p2_fixup(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, const par::Piece& pc)
+{
+    PROF_SEG(prof::SEG_MAC);
+    const par::Piece& pred = plan.pieces[pc.pred];
+    for( size_t u=0; u<R; u++ ) {
+        const uint64_t* h = seam_row(ctx, pc, R, false, u);
+        const uint64_t* t = seam_row(ctx, pred, R, true, u);
+        uint64_t* dst = acc + (pc.r + (pc.i0+u)*plan.w)*N;
+        for( size_t k=0; k<N; k++ ) dst[k] = red_Q.reduce(h[k] + t[k]);
+    }
+}
+
+// The pieces of the plan owner by owner, then the seam fix-ups (only if some piece is split).
+// This is the body of one parallel region per layer: the thread with id tid of a team of `team`
+// threads runs owners tid, tid + team, ... (the ACTUAL team, rule R7), and a barrier separates the
+// pieces from the fix-ups. Without OpenMP it is thread 0 of a team of 1: every owner, in order.
+template <class PieceFn>
+void AmortizedScheme::run_layer(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, PieceFn&& piece)
+{
+    const int P = plan.P;
+    const int tid = par::thread_id(), team = par::team_size();
+    ThreadWs& w = ctx.ws[tid];
+    for( int oo=tid; oo<P; oo+=team ) {
+        const int o = ctx.owner_at(oo, P);
+        for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) piece(w, plan.pieces[x]);
+    }
+    if( !plan.seams ) return;
+    // (OpenMP builds: barrier)
+    for( int oo=tid; oo<P; oo+=team ) {
+        const int o = ctx.owner_at(oo, P);
+        for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) {
+            const par::Piece& pc = plan.pieces[x];
+            if( !pc.whole ) p2_fixup(ctx, acc, plan, R, pc);
+        }
+    }
+}
+
+// First layer: sign and the lowest k-1 gap bits; source s feeds outputs s .. s+U-1 (U = K/2 offsets
+// u, one-hot keys 2u (X^{a_s}) and 2u+1 (X^{-a_s})). K = 4: outputs t <- sources t (v0=0) and t-1 (v0=1).
+// Output s is complete after source s and replaces it; the class's head outputs 0 .. U-2 also take
+// the wrapped terms of the last U-1 sources (merged keys on the automorphism) and are complete last.
+template <size_t K>
+void AmortizedScheme::p2_first_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
+                                     const par::Piece& pc)
+{
+    static_assert(K>=4 && (K & (K-1))==0, "the first layer has K = 2^k one-hot keys, k >= 2");
+    static_assert(K<=std::tuple_size<decltype(P2Layer::onehot)>::value, "P2Layer holds fewer one-hot keys than K");
+    constexpr size_t U  = K/2;   // output offsets
+    constexpr size_t U1 = U-1;   // ring, head and seam rows
     PROF_CAT(prof::CAT_SIGN);
     const size_t L = gadget_Q.L;
-    if( p2_ws.size()<(12+L)*N ) p2_ws.assign((12+L)*N, 0);
-    uint64_t* ws = p2_ws.data();
-    uint64_t* P[4]  = { ws, ws+N, ws+2*N, ws+3*N };   // <c_s, K_u>, reduced
-    uint64_t* R[2]  = { ws+4*N, ws+5*N };             // <aut(c_{n-1}), K'_2>, <.., K'_3>
-    uint64_t* mp    = ws+6*N;                         // NTT(X^{a_s})
-    uint64_t* mn    = ws+7*N;                         // NTT(X^{-a_s})
-    uint64_t* carry = ws+8*N;                         // partial sum of output s+1 (unreduced)
-    uint64_t* first = ws+9*N;                         // partial sum of output 0 (unreduced)
-    uint64_t* rev   = ws+10*N;                        // L rows: automorphism of the decomposition
+    const size_t i0 = pc.i0, i1 = pc.i1;
+    uint64_t* ws = w.p2.data();
+    uint64_t* P[K];                                   // <c_s, K_v>, reduced
+    for( size_t v=0; v<K; v++ ) P[v] = ws + v*N;
+    uint64_t* Rw[K-2];                                // <aut(c_s), K'_v>, v = 2 .. K-1, reduced (wrapping sources)
+    for( size_t v=2; v<K; v++ ) Rw[v-2] = ws + (K+v-2)*N;
+    uint64_t* mp = ws + (2*K-2)*N;                    // NTT(X^{a_s})
+    uint64_t* mn = ws + (2*K-1)*N;                    // NTT(X^{-a_s})
+    uint64_t* ring[U1];                               // partial sums of outputs s+1 .. s+U-1 (unreduced); K = 4: the carry
+    uint64_t* head[U1];                               // outputs i0 .. i0+U-2 (unreduced): own rows if whole (K = 4: output 0), else seam rows
+    uint64_t* tail[U1];                               // split piece: what its last sources give outputs i1 .. (or, last piece, 0 ..)
+    for( size_t u=0; u<U1; u++ ) {
+        ring[u] = ws + (2*K+u)*N;
+        head[u] = pc.whole ? ws + (2*K+U1+u)*N : seam_row(ctx, pc, U1, false, u);
+        tail[u] = pc.whole ? nullptr : seam_row(ctx, pc, U1, true, u);
+    }
+    uint64_t* rev = ws + (2*K+2*U1)*N;                // L rows: automorphism of the decomposition
+    const bool k0_derived = key.onehot[0].empty();
 
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* b[helper::kMaxTerms];
 
-    for( size_t s=0; s<n; s++ ) {
+    for( size_t s=i0; s<i1; s++ ) {
         uint64_t* src = acc + s*N;
-        const bool wrap = (s+1==n);
+        const size_t u_wrap = (s+U1>=n) ? n-s : U;    // offsets u >= u_wrap wrap to output s + u - n
 
 #ifdef ENABLE_PROFILE
         ++ep_count; ++ep_count_sign;   // P2: one shared decomposition = one "external product"
 #endif
-        decompose_ntt(src, gadget_Q);
+        decompose_ntt(w, src, gadget_Q);
         a[0] = src;
-        for( size_t j=1; j<L; j++ ) a[j] = digit_ntt(j);
+        for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
 
         {
             PROF_SEG(prof::SEG_MAC);
-            const bool k0_derived = key.onehot[0].empty();
-            PROF_COUNT_MAC(Q, (k0_derived ? 3 : 4)*L);
-            for( size_t u=(k0_derived ? 1 : 0); u<4; u++ ) {
-                for( size_t j=0; j<L; j++ ) b[j] = key.onehot[u][j].get_ntt_data();
-                helper::inner_product_lazy(P[u], a, b, L, nullptr, N, red_Q);
+            PROF_COUNT_MAC(Q, (k0_derived ? K-1 : K)*L);
+            for( size_t v=(k0_derived ? 1 : 0); v<K; v++ ) {
+                for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
+                helper::inner_product_lazy(P[v], a, b, L, nullptr, N, red_Q);
             }
-            if( k0_derived ) derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
+            if constexpr( K==4 ) {
+                if( k0_derived ) derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
+            }
         }
-        if( wrap ) {
+        if( u_wrap<U ) {
             {
                 PROF_SEG(prof::SEG_MOVE);
                 for( size_t j=0; j<L; j++ ) ntt_tab.automorphism(rev + j*N, a[j]);
             }
-            PROF_COUNT_MAC(Q, 2*L);
+            PROF_COUNT_MAC(Q, (K-2*u_wrap)*L);
             PROF_SEG(prof::SEG_MAC);
             const uint64_t* ar[helper::kMaxTerms];
             for( size_t j=0; j<L; j++ ) ar[j] = rev + j*N;
-            for( size_t u=0; u<2; u++ ) {
-                for( size_t j=0; j<L; j++ ) b[j] = key.merged[2+u][j].get_ntt_data();
-                helper::inner_product_lazy(R[u], ar, b, L, nullptr, N, red_Q);
+            for( size_t v=2*u_wrap; v<K; v++ ) {
+                for( size_t j=0; j<L; j++ ) b[j] = key.merged[v][j].get_ntt_data();
+                helper::inner_product_lazy(Rw[v-2], ar, b, L, nullptr, N, red_Q);
             }
         }
         {
@@ -209,112 +305,171 @@ void AmortizedScheme::p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer
             ntt_tab.monomial_pair(mp, mn, scaled[s]);
         }
 
-        PROF_COUNT_MAC(Q, 4);   // monomial products
+        PROF_COUNT_MAC(Q, K);   // monomial products
         PROF_SEG(prof::SEG_MAC);
-        const uint64_t* m2[2]  = { mp, mn };
-        const uint64_t* p01[2] = { P[0], P[1] };
-        const uint64_t* p23[2] = { P[2], P[3] };
-        // output s: X^{a_s} <c_s,K_0> + X^{-a_s} <c_s,K_1>, plus what source s-1 left in carry
-        if( s==0 ) {
-            helper::inner_product_accum(first, m2, p01, 2, N, true);
-        } else {
-            helper::inner_product_accum(carry, m2, p01, 2, N, false);
-            helper::reduce_row(src, carry, N, red_Q);                  // output s is complete
+        const uint64_t* m2[2]   = { mp, mn };
+        const uint64_t* m2sw[2] = { mn, mp };   // aut(X^a c) = X^-a aut(c): the monomials swap
+        // offset 0 first: output s is completed (and its ring row freed) before offset U-1 assigns
+        // output s+U-1 to that row
+        for( size_t u=0; u<U; u++ ) {
+            const size_t t = s + u;   // output
+            if( u<u_wrap ) {
+                const uint64_t* pv[2] = { P[2*u], P[2*u+1] };
+                if( t<i0+U1 ) {
+                    // output i0 .. i0+U-2 of the piece: first contribution from source i0
+                    helper::inner_product_accum(head[t-i0], m2, pv, 2, N, s==i0);
+                } else if( t<i1 ) {
+                    uint64_t* r = ring[t % U1];
+                    helper::inner_product_accum(r, m2, pv, 2, N, u==U1);   // first contribution: offset U-1
+                    if( u==0 ) helper::reduce_row(src, r, N, red_Q);       // output s is complete
+                } else {
+                    helper::inner_product_accum(tail[t-i1], m2, pv, 2, N, u==U1);   // the next piece's head
+                }
+            } else {
+                const uint64_t* rv[2] = { Rw[2*u-2], Rw[2*u-1] };
+                if( pc.whole ) helper::inner_product_accum(head[t-n], m2sw, rv, 2, N, false);
+                else           helper::inner_product_accum(tail[t-n], m2sw, rv, 2, N, u==U1);
+            }
         }
-        if( !wrap ) {
-            // output s+1: X^{a_s} <c_s,K_2> + X^{-a_s} <c_s,K_3>
-            helper::inner_product_accum(carry, m2, p23, 2, N, true);
-        } else {
-            // output 0 takes aut(c_{n-1}): aut(X^a c) = X^-a aut(c), so the monomials swap
-            const uint64_t* m2sw[2] = { mn, mp };
-            const uint64_t* r23[2]  = { R[0], R[1] };
-            helper::inner_product_accum(first, m2sw, r23, 2, N, false);
-            helper::reduce_row(acc, first, N, red_Q);                  // output 0 is complete
+        // whole class: its head outputs 0 .. U-2 took their last (wrapped) terms from source n-1
+        if( pc.whole && s+1==n ) {
+            for( size_t u=0; u<U1; u++ ) helper::reduce_row(acc + u*N, head[u], N, red_Q);   // output u is complete
         }
     }
 }
 
-// 2-bit layer m >= 1: output t selects c_{t - v w}, w = 2^(2m-1), v = 2 gap bits.
-void AmortizedScheme::p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key)
+// Middle layer m >= 1 (K one-hot keys): output t of class r selects c_{t - v w}, w = 2^(2m-1), v the
+// layer's digit; source i of the class feeds outputs i .. i+K-1. Output t >= K-1 is complete after
+// source t and replaces it; the class's head outputs 0 .. K-2 also take the wrapped terms of the last
+// K-1 sources (merged keys on the automorphism) and are complete after the class.
+template <size_t K>
+void AmortizedScheme::p2_mid_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+                                   const par::Piece& pc)
 {
+    static_assert(K>=4 && (K & (K-1))==0, "a middle layer has K = 2^k one-hot keys, k >= 2");
+    static_assert(K<=std::tuple_size<decltype(P2Layer::onehot)>::value, "P2Layer holds fewer one-hot keys than K");
+    constexpr size_t K1 = K-1;   // head, tail and seam rows
     PROF_CAT(prof::CAT_CMUX);
     const size_t L = gadget_Q.L;
-    const size_t w = size_t(1) << (2*layer-1);
-    const size_t M = n / w;   // sources per residue class
-    if( layer==0 || M<4 ) throw std::runtime_error("p2_layer2: invalid layer");
-    if( p2_ws.size()<(12+L)*N ) p2_ws.assign((12+L)*N, 0);
+    const size_t wd = size_t(1) << (2*layer-1);
+    const size_t M = n / wd;   // sources per residue class
+    const size_t r = pc.r, i0 = pc.i0, i1 = pc.i1;
 
-    uint64_t* ws = p2_ws.data();
-    uint64_t* head[3] = { ws, ws+N, ws+2*N };                  // outputs 0,1,2 of the class (wrapped terms come last)
-    uint64_t* ring[4] = { ws+3*N, ws+4*N, ws+5*N, ws+6*N };    // outputs i..i+3 ahead of the current source
-    uint64_t* rev = ws+7*N;                                    // L rows
-    uint64_t* P[4] = { ws+(7+L)*N, ws+(8+L)*N, ws+(9+L)*N, ws+(10+L)*N };   // unreduced <c_s, K_v> (K_0 derived)
+    uint64_t* ws = w.p2.data();
+    uint64_t* head[K1];   // outputs i0 .. i0+K-2 (wrapped terms come last): own rows if whole, else seam rows
+    uint64_t* tail[K1];   // split piece: outputs i1 .. i1+K-2, or (last piece of the class) the wrapped terms of 0 .. K-2
+    for( size_t u=0; u<K1; u++ ) {
+        head[u] = pc.whole ? ws + u*N : seam_row(ctx, pc, K1, false, u);
+        tail[u] = pc.whole ? nullptr : seam_row(ctx, pc, K1, true, u);
+    }
+    uint64_t* ring[K];    // outputs i .. i+K-1 ahead of the current source
+    for( size_t v=0; v<K; v++ ) ring[v] = ws + (K1+v)*N;
+    uint64_t* rev = ws + (2*K-1)*N;                                         // L rows
+    uint64_t* P[K];       // unreduced <c_s, K_v> (K_0 derived)
+    for( size_t v=0; v<K; v++ ) P[v] = ws + (2*K-1+L+v)*N;
     const bool k0_derived = key.onehot[0].empty();
-    if( k0_derived && (Q>=(uint64_t(1) << 26) || L>15) ) throw std::runtime_error("p2_layer2: bound of the unreduced K_0 derivation");
     const uint64_t K3 = 3*static_cast<uint64_t>(L)*Q*Q;   // multiple of Q above P_1 + P_2 + P_3
 
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* ar[helper::kMaxTerms];
     const uint64_t* b[helper::kMaxTerms];
 
-    for( size_t r=0; r<w; r++ ) {
-        for( size_t i=0; i<M; i++ ) {
-            uint64_t* src = acc + (r + i*w)*N;
+    for( size_t i=i0; i<i1; i++ ) {
+        uint64_t* src = acc + (r + i*wd)*N;
 
 #ifdef ENABLE_PROFILE
-            ++ep_count; ++ep_count_mpmul;
+        ++ep_count; ++ep_count_mpmul;
 #endif
-            decompose_ntt(src, gadget_Q);
-            a[0] = src;
-            for( size_t j=1; j<L; j++ ) a[j] = digit_ntt(j);
+        decompose_ntt(w, src, gadget_Q);
+        a[0] = src;
+        for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
 
-            if( i+3>=M ) {
-                PROF_SEG(prof::SEG_MOVE);
-                for( size_t j=0; j<L; j++ ) {
-                    ntt_tab.automorphism(rev + j*N, a[j]);
-                    ar[j] = rev + j*N;
-                }
-            }
-            {
-                PROF_SEG(prof::SEG_MAC);
-                if( k0_derived ) {
-                    // P_1..P_3 of this source are needed for P_0 even when their output wraps;
-                    // nothing is reduced here (the outputs are reduced once, when complete)
-                    PROF_COUNT_MAC(Q, 3*L);
-                    for( size_t v=1; v<4; v++ ) {
-                        for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
-                        helper::inner_product_accum(P[v], a, b, L, N, true);
-                    }
-                    derive_p0_unreduced(P[0], src, P[1], P[2], P[3], N, K3);
-                }
-                for( size_t v=0; v<4; v++ ) {
-                    const size_t t = i + v;   // class index of the output fed by (source i, digit v)
-                    if( t<M ) {
-                        uint64_t* dst = (t<3) ? head[t] : ring[t & 3];
-                        const bool assign = (t<3) ? (i==0) : (v==3);   // first contribution
-                        if( k0_derived ) {
-                            helper::accumulate_row(dst, P[v], N, assign);
-                        } else {
-                            PROF_COUNT_MAC(Q, L);
-                            for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
-                            helper::inner_product_accum(dst, a, b, L, N, assign);
-                        }
-                    } else {
-                        PROF_COUNT_MAC(Q, L);
-                        for( size_t j=0; j<L; j++ ) b[j] = key.merged[v][j].get_ntt_data();
-                        helper::inner_product_accum(head[t-M], ar, b, L, N, false);
-                    }
-                }
-                // output i got its last contribution (from source i itself); it replaces source i
-                if( i>=3 ) helper::reduce_row(src, ring[i & 3], N, red_Q);
+        if( i+K1>=M ) {
+            PROF_SEG(prof::SEG_MOVE);
+            for( size_t j=0; j<L; j++ ) {
+                ntt_tab.automorphism(rev + j*N, a[j]);
+                ar[j] = rev + j*N;
             }
         }
+        {
+            PROF_SEG(prof::SEG_MAC);
+            if( k0_derived ) {
+                // P_1..P_{K-1} of this source are needed for P_0 even when their output wraps;
+                // nothing is reduced here (the outputs are reduced once, when complete)
+                PROF_COUNT_MAC(Q, (K-1)*L);
+                for( size_t v=1; v<K; v++ ) {
+                    for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
+                    helper::inner_product_accum(P[v], a, b, L, N, true);
+                }
+                if constexpr( K==4 ) derive_p0_unreduced(P[0], src, P[1], P[2], P[3], N, K3);
+            }
+            for( size_t v=0; v<K; v++ ) {
+                const size_t t = i + v;   // class index of the output fed by (source i, digit v)
+                if( t<M ) {
+                    uint64_t* dst;
+                    bool assign;   // first contribution
+                    if( t<i0+K1 )   { dst = head[t-i0];  assign = (i==i0); }   // from source i0
+                    else if( t<i1 ) { dst = ring[t % K]; assign = (v==K1); }
+                    else            { dst = tail[t-i1];  assign = (v==K1); }   // the next piece's head
+                    if( k0_derived ) {
+                        helper::accumulate_row(dst, P[v], N, assign);
+                    } else {
+                        PROF_COUNT_MAC(Q, L);
+                        for( size_t j=0; j<L; j++ ) b[j] = key.onehot[v][j].get_ntt_data();
+                        helper::inner_product_accum(dst, a, b, L, N, assign);
+                    }
+                } else {
+                    PROF_COUNT_MAC(Q, L);
+                    for( size_t j=0; j<L; j++ ) b[j] = key.merged[v][j].get_ntt_data();
+                    // whole class: into its own head (after its other terms); split: the last piece's tail
+                    if( pc.whole ) helper::inner_product_accum(head[t-M], ar, b, L, N, false);
+                    else           helper::inner_product_accum(tail[t-M], ar, b, L, N, v==K1);
+                }
+            }
+            // output i got its last contribution (from source i itself); it replaces source i
+            if( i>=i0+K1 ) helper::reduce_row(src, ring[i % K], N, red_Q);
+        }
+    }
+    if( pc.whole ) {
         PROF_SEG(prof::SEG_MAC);
-        for( size_t t=0; t<3; t++ ) helper::reduce_row(acc + (r + t*w)*N, head[t], N, red_Q);
+        for( size_t t=0; t<K1; t++ ) helper::reduce_row(acc + (r + t*wd)*N, head[t], N, red_Q);
     }
 }
 
-Poly AmortizedScheme::bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
+// First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
+void AmortizedScheme::p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key)
+{
+    constexpr size_t K = 4;
+    check_acc_config(gadget_Q);
+    prepare_p2_ws(ctx, K);
+    constexpr size_t R = K/2 - 1;   // seam rows: U-1
+    const par::LayerPlan& plan = ctx.plan(1, par::layer_align(kBlockS, K, n));
+    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    run_layer(ctx, acc, plan, R, [&](ThreadWs& w, const par::Piece& pc) { p2_first_piece<K>(ctx, w, acc, scaled, key, pc); });
+}
+
+// 2-bit layer m >= 1: output t selects c_{t - v w}, w = 2^(2m-1), v = 2 gap bits.
+void AmortizedScheme::p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key)
+{
+    constexpr size_t K = 4;
+    const size_t L = gadget_Q.L;
+    if( layer==0 || 2*layer-1>=static_cast<size_t>(std::bit_width(n)) ) throw std::runtime_error("p2_layer2: invalid layer");
+    const size_t w = size_t(1) << (2*layer-1);
+    const size_t M = n / w;   // sources per residue class
+    if( M<K ) throw std::runtime_error("p2_layer2: invalid layer");
+    const bool k0_derived = key.onehot[0].empty();
+    if( k0_derived && (Q>=(uint64_t(1) << 26) || L>15) ) throw std::runtime_error("p2_layer2: bound of the unreduced K_0 derivation");
+    check_acc_config(gadget_Q);
+    prepare_p2_ws(ctx, K);
+    constexpr size_t R = K-1;   // seam rows
+    const par::LayerPlan& plan = ctx.plan(w, par::layer_align(kBlockS, K, M));
+    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    run_layer(ctx, acc, plan, R, [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<K>(ctx, tw, acc, layer, key, pc); });
+}
+
+// R4-5: acc (and buf, for an odd last layer) are the context's, allocated once; the rows are set from
+// the test vectors here, and buf is written in full by the 1-bit layer before it is read.
+Poly AmortizedScheme::bootstrapping_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
 {
     if( !has_p2_keys() ) throw std::runtime_error("P2 keys missing: call gen_bs_key_p2()");
     // ksk_aut is used only by an odd last 1-bit layer; the merged keys replace it everywhere else
@@ -323,20 +478,20 @@ Poly AmortizedScheme::bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const u
 
     Poly scaled = scale_to_exponent(bs_input(ct));
 
-    intel::hexl::AlignedVector64<uint64_t> acc_mem(n*N), buf_mem(p2_has_last() ? n*N : 0);
-    uint64_t* acc = acc_mem.data();
-    uint64_t* buf = buf_mem.data();
+    prepare_arrays(ctx, p2_has_last());
+    uint64_t* acc = ctx.acc.data();
+    uint64_t* buf = ctx.buf.data();
     const size_t wrap = first_wrapping_acc();
-    for( size_t k=0; k<n; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
+    init_rows(acc, tv_ntt, tv_wrap_ntt, wrap, 0, n);
 
     const size_t a = p2_layers2();
     for( size_t k=0; k<hamming; k++ ) {
-        p2_layer0(acc, scaled, p2_layers[k][0]);
-        for( size_t m=1; m<a; m++ ) p2_layer2(acc, m, p2_layers[k][m]);
+        p2_layer0(ctx, acc, scaled, p2_layers[k][0]);
+        for( size_t m=1; m<a; m++ ) p2_layer2(ctx, acc, m, p2_layers[k][m]);
         if( p2_has_last() ) {
-            cmux_layer_ntt(acc, buf, size_t(1) << (l_pos-1), p2_last[k], ksk_aut);
+            cmux_layer_ntt(ctx, acc, buf, size_t(1) << (l_pos-1), p2_last[k], ksk_aut);
             std::swap(acc, buf);
         }
     }
-    return finalize_ntt(acc, offset);
+    return finalize_ntt(ctx, acc, offset);
 }

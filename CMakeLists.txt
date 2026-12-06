@@ -430,7 +430,7 @@ endif()
 
 
 include_directories(include)
-add_library(ntru_lib src/NTRU.cpp src/P2.cpp)
+add_library(ntru_lib src/NTRU.cpp src/P2.cpp src/P2_ref.cpp)   # P2_ref.cpp: R4-5 reference oracles (tests)
 
 target_compile_options(ntru_lib PRIVATE
     -O3
