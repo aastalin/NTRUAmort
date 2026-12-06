@@ -95,7 +95,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 其他公式（三個雜訊模型、NAND 和 LUT 的 p_fail、V_2k、σ_e 的選法）照舊。沒有 `--ks-qbits` 時（`ks_qbits = 0`）走原本的式子，E_ms 仍是論文的 1 + N fv：`tables`、`eval`、`lut`、`twokey`、`search` 沒有新旗標時的輸出和 a5be0ac 逐字相同。唯一的例外是上一節最後說的：`-D` 的名稱只出現在 Param.h 的註解裡時（例如 `-D ACC_WIDTHS=5,5,5,5,5`，以前不會生效也沒有警告），現在會多印一行警告。
 
 - **Q′ 和預設 gadget 只有一份。** 程式讀 `include/Param.h` 裡 `ks_mod_for_bits`、`ks_default_base`、`ks_default_drop` 三個函式的 `case <b>: return <value>;` 行，路徑相對於 script；`eval`、`lut`、`twokey`、`estimator-inputs`、`selftest` 的 `--param-h` 可以換成別的 Param.h。程式裡沒有第二份表。`Params` 多了 `ks_qbits`（預設 0）和 `v_F`（預設 0.5）；`Params.ks_mod` 是 q，或表裡的 Q′；ℓ_q 和 KSK 大小都在 `ks_mod` 上算。
-- **限制**（和 CMake、`set_ks_modulus()` 相同）：只能用在 two keys（`--two-key` 或 `--two-key-sigma`）；b 必須在表裡（22–30）；q < Q′ ≤ 2^30（例如 n=8192 不能用 b = 22）、Q′ ≡ 1 mod 2n；不能和 `--short-ks`、`-D KS_PARAM_SHORT` 一起用。違反時印一行錯誤、exit 2。Q′ 上的 gadget 超過 4 位時只印警告（CMake 會拒絕這種 gadget）。
+- **限制**（Q′ 的條件和 `set_ks_modulus()` 相同；CMake 在 configure 時就拒絕 one key、表外的 b、Q′ ≤ q 和 `KS_PARAM=SHORT`，Q′ ≤ 2^30 和 Q′ ≡ 1 mod 2n 由表保證）：只能用在 two keys（`--two-key` 或 `--two-key-sigma`）；b 必須在表裡（22–30）；q < Q′ ≤ 2^30（例如 n=8192 不能用 b = 22）、Q′ ≡ 1 mod 2n；不能和 `--short-ks`、`-D KS_PARAM_SHORT` 一起用。違反時印一行錯誤、exit 2。Q′ 上的 gadget 超過 4 位時只印警告（CMake 會拒絕這種 gadget）。
 - **和 CMake 選項的對應**（照著 C++ build 的旗標給，`eval` 就會印出同一份模型）：
 
 | CMake | `eval` |
@@ -108,8 +108,8 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 | `-DENABLE_P2=ON`、`-DMSG_BITS=k` | `--p2`（n=8192 再加 `--p2-odd-ksaut`）、`--msg-bits k` |
 
 - **`eval` 的新列**（只在升高模式）：Q′、(q/Q′)²、E_ms1、E_ms2、E_ms、縮放後的 E_ks gadget 項和捨去位元項。有 two keys 時，升高模式或有 `--p-fail-claim` 時多一列「at sigma_e = 1」（σ_e 取下限 1 時的 p_fail，f_s 的 estimator 關卡就是在這裡跑）。`--json` 在升高模式多了 `params` 的 `ks_qbits`、`v_F`、`ks_mod`，以及每個模型的 `q_ks`、`ks_scale`、`E_ms1`、`E_ms2`、`log2_pfail_sigma_e_1`、`log2_pfail_lut_sigma_e_1`；有 `--p-fail-claim` 時多一個 `claim`。預設模式的 JSON 不變。`--v-F` 改 F 的變異數，只影響 E_ms2。
-- **`lut --ks-qbits b`**：key switch 在 Q′（gadget 是 Param.h 的預設，或 `--Bq`／`--drop`），two keys，σ_e 取下限 1。搜尋的 gadget 是 base 2–1024、drop 0 到 b − 1、ℓ′ ≤ 4。`--targets` 換掉 2^-64、2^-100 這兩個目標；值有逗號時要寫成 `--targets=-122,-120`（argparse 會把 `-122,-120` 當成選項）。
-- **`twokey --ks-qbits b`**：同樣的 key switch。σ_e 印到小數兩位，最後一欄是 σ_e = 1 時的 p_fail。`--Bq`／`--drop`、`--targets` 和 `lut` 相同。
+- **`lut --ks-qbits b`**：key switch 在 Q′（gadget 是 Param.h 的預設，或 `--Bq`／`--drop`），two keys，σ_e 取下限 1。沒給 `--n` 時，不能用這個 b 的 n（例如 n=8192 配 b = 22）印一行原因後略過；每個 n 都不能用時才報錯。搜尋的 gadget 是 base 2–1024、drop 0 到 b − 1、ℓ′ ≤ 4。`--targets` 換掉 2^-64、2^-100 這兩個目標；值有逗號時要寫成 `--targets=-122,-120`（argparse 會把 `-122,-120` 當成選項）。
+- **`twokey --ks-qbits b`**：同樣的 key switch。σ_e 印到小數兩位，最後一欄是 σ_e = 1 時的 p_fail。`--Bq`／`--drop`、`--targets` 和略過 n 的規則和 `lut` 相同。
 - `search` 沒有升高模式，external KS 仍在 q。`ks_front` 本身也適用於 Q′（傳入 bits(Q′) 和 base 2–1024；兩項都乘同一個 (q/Q′)²，所以前緣不變），只是 `search` 沒有這樣用。
 - **`selftest` 新增的檢查：**
   - 表裡每個 Q′ 是質數、≡ 1 mod 2^14、bit_length(Q′−1) = b，而且是 2^b 以下最大的這種質數；用 CMake `param_h_case` 的 regex 讀 case 行，得到相同的值。
@@ -171,10 +171,10 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 印出 DvW estimator（NTRUFatigue `estimator.sage`）和 Lattice Estimator 的呼叫片段，以及文件第 3 項要求的紀錄樣板（維度、模數、輸入變異數、縮放方式、β、DSD 先發生的機率、λ0、δ）。規則是金鑰和雜訊取較窄的一邊：accumulator 輸入雜訊變異數 ς²，base ring 輸入稀疏金鑰變異數 h/n；另外附上兩半平衡縮放的對照呼叫。文件裡的 β（335.3 等）來自 Python 移植版，只列出來供對照，採用前一律用原版重跑。
 
 第 5 節「R4-1 raised KS: S4」（R4-1）：
-- **S4**：使用者金鑰 F 在 Q′（KSK）。DvW 的格子是 Param.h 整張表（3 個 n × b = 22–30，共 27 行），加上 n=2048 的 contingency 10 行（F 和 KSK 雜訊的變異數 2 和 8，`TWO_KEY_DIST` 沒有實作，只在 S4 於 n=2048 不通過時才需要）。這 37 行和設計時的 `estimator_lines.txt` 相同。
+- **S4**：使用者金鑰 F 在 Q′（KSK）。DvW 的格子是 Param.h 整張表（3 個 n × b = 22–30，共 27 行），加上 n=2048 的 contingency 10 行（F 和 KSK 雜訊的變異數 2 和 8，`TWO_KEY_DIST` 沒有實作，只在 S4 於 n=2048 不通過時才需要）。這 37 行和設計時的 `estimator_lines.txt` 相同；其中 n=8192 b=22 的 Q′ 小於 q，程式和 CMake 都不接受這個組合，所以那一行下面多一行註解，說明不用跑。
 - **S4 的 Lattice Estimator**：preset（n=2048 b=26、n=4096／8192 b=27）和 n=2048 b=28，各兩行：m = 2n，以及 m = N·ℓ′_max·n，ℓ′_max = 4（CMake 接受的最長 gadget；之後 3、4-bit LUT 在同一個 Q′ 會用 ℓ′ = 3–4，critique F9）。
 - **f_s 在 σ_e = 1**：每個 n 用論文的 h，K_0 單獨（m = n）和全部 L 個 K_l（m = L·n）。所有 preset 都是 two-key、σ_e ≥ 1，所以每個 n 跑一次就涵蓋全部 preset。DvW 的輸入仍是 h/n，用第 1 節的 base-ring 行。
-- 最後是 S4 和 f_s 的紀錄樣板。`docs/estimator_inputs.md` 是開頭兩行註解加上這個指令的輸出，新的一節加在最後，前 4 節沒有改。
+- 最後是 S4 和 f_s 的紀錄樣板。`docs/estimator_inputs.md` 是開頭兩行註解加上這個指令的輸出，新的一節加在最後，前 4 節沒有改；開頭的註解寫明 R4-1 的結果填進第 5.4 節。
 
 Lattice Estimator 的 secret 照常見做法用 `ND.SparseTernary` 建模，固定 h/2 個 +1、h/2 個 −1。C++ 的取樣器（include/Util.h `generate_sparse_ternary`）不一樣：h 個非零係數各自獨立、均勻地取正負號，所以 +1 的個數服從 Binomial(h, 1/2)，不一定是 h/2。兩者的係數變異數都是 h/n，但 C++ 的金鑰空間 C(n,h)·2^h 比建模的 C(n,h)·C(h,h/2) 大。程式印出的說明會寫明這個差異；紀錄 λ0 時一併註明。
 

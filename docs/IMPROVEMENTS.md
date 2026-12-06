@@ -49,7 +49,7 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `ACC_PARAM` | `PAPER`、`VAR2`、`VAR4`、`VAR8`（PAPER） | P1 的 accumulator 參數組 |
 | `KS_PARAM` | `PAPER`、`SHORT`（PAPER） | P1 的短 external key switch，只建議搭配 VAR8，用在 2^-64 目標 |
 | `KS_BQ`、`KS_DROP` | 2 的冪次（2–1024）、非負整數（無） | 直接指定 external key switch 的 gadget：base 和捨去的低位 bit 數，l_q = ⌈(log2 q − KS_DROP)／log2 KS_BQ⌉。兩個要一起給，不能和 `KS_PARAM=SHORT` 同時用；KS_DROP 超過 log2 q 時執行時報錯。用在 `docs/COMPARISON.md` 的 2-bit 對等設定，例如 n=2048 的 (4,8,4) 是 `-DKS_BQ=4 -DKS_DROP=4`；`noise_model.py eval` 用 `--Bq 4 --drop 4`。R4-1：有 `KS_QBITS` 時，這兩個是 **Q′ 上的** gadget（見下一列） |
-| `KS_QBITS` | 22–30（不設） | R4-1：external key switch 改在升高的模數 Q′（2^b 以下最大、≡ 1 mod 2^14 的質數）上、用 dense 金鑰 F 做（第 3 節 R4-1）。只限 amortized 參數組，而且要 `TWO_KEY=ON`；不能和 `KS_PARAM=SHORT` 同時用。有 `KS_BQ`／`KS_DROP` 時它們是 Q′ 上的 gadget：l′ = ⌈(b − KS_DROP)／log2 KS_BQ⌉ 超過 4、或 KS_DROP ≥ b 時 cmake 報錯；沒給時用 `include/Param.h` 的預設 gadget（兩位）。沒有 `P_FAIL_CLAIM`、也沒有 `TWO_KEY_SIGMA` 時 cmake 會警告 |
+| `KS_QBITS` | 22–30（不設） | R4-1：external key switch 改在升高的模數 Q′（2^b 以下最大、≡ 1 mod 2^14 的質數）上、用 dense 金鑰 F 做（第 3 節 R4-1）。只限 amortized 參數組，而且要 `TWO_KEY=ON`；不能和 `KS_PARAM=SHORT` 同時用。Q′ 必須大於參數組的 q（n=8192 不能用 b = 22），也不能等於 `ACC_Q`，否則 cmake 報錯。有 `KS_BQ`／`KS_DROP` 時它們是 Q′ 上的 gadget：l′ = ⌈(b − KS_DROP)／log2 KS_BQ⌉ 超過 4、或 KS_DROP ≥ b 時 cmake 報錯；沒給時用 `include/Param.h` 的預設 gadget（兩位）。沒有 `P_FAIL_CLAIM`、也沒有 `TWO_KEY_SIGMA` 時 cmake 會警告 |
 | `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位 |
 | `ENABLE_P2` | `ON`／`OFF`（OFF） | P2 的 2-bit 選擇，金鑰格式不同；要搭配 VAR8（或 VAR4） |
 | `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 不儲存，用到時以 c − P_1 − P_2 − P_3 推出（每層雜訊 6 個單位） |
@@ -272,9 +272,9 @@ python3 scripts/noise_model.py twokey
 2. 在 Q′ 用使用者的 dense 金鑰 F 做 external key switch，gadget (B′, l′, drop′) 在 Q′ 上：KSK_{i,j} = (e_ij + g′_j·f_Q[i])·F⁻¹ mod Q′，仍以 32-bit 的 NTT word 儲存（Q′ ≤ 2^30）。
 3. 把 n-ring 的密文從 Q′ 換到 q：ct = round((q/Q′)·ct′)，所以 ct·F = (q/Q′)(ct′·F) + r·F，|r_i| ≤ 1/2。
 
-使用者的加密、NAND 的 evk、F → f_s 的 switch 都留在 q。只有一把金鑰時不能用：那時 KSK 的目標是稀疏金鑰，它會被放到 Q′ 這個沒有估算過的模數上（比原本的 q 高 6–10 bit）。
+使用者的加密、NAND 的 evk、F → f_s 的 switch 都留在 q。只有一把金鑰時不能用：那時 KSK 的目標是稀疏金鑰，它會被放到 Q′ 這個沒有估算過的模數上（依 n 和 b，比原本的 q 高 0.5–10.4 bit；三個 preset 是 6.1、6.1、4.5 bit）。
 
-**Q′ 和預設 gadget。** `include/Param.h` 的 `ks_mod_for_bits(b)`、`ks_default_base(b)`、`ks_default_drop(b)` 是唯一的來源：cmake 只讀它來印 STATUS，`scripts/noise_model.py` 也讀這三個函式的 `case <b>: return <value>;` 行。Q′ 是 2^b 以下最大、≡ 1 mod 2^14 的質數，所以 n ≤ 8192 都有 n 點的 NTT，而且剛好是 b 位。預設 gadget 有兩位：w′ = ⌊(b−1)/3⌋、drop′ = b − 2w′、B′ = 2^w′。
+**Q′ 和預設 gadget。** `include/Param.h` 的 `ks_mod_for_bits(b)`、`ks_default_base(b)`、`ks_default_drop(b)` 是唯一的來源：cmake 只讀它，用來印 STATUS、檢查 Q′ 大於 q（q 也從 Param.h 讀）和 Q′ 不等於 `ACC_Q`；`scripts/noise_model.py` 也讀這三個函式的 `case <b>: return <value>;` 行。Q′ 是 2^b 以下最大、≡ 1 mod 2^14 的質數，所以 n ≤ 8192 都有 n 點的 NTT，而且剛好是 b 位。預設 gadget 有兩位：w′ = ⌊(b−1)/3⌋、drop′ = b − 2w′、B′ = 2^w′。
 
 | b | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -282,13 +282,13 @@ python3 scripts/noise_model.py twokey
 | 預設 (B′, l′, drop′) | (128, 2, 8) | (128, 2, 9) | (128, 2, 10) | (256, 2, 9) | (256, 2, 10) | (256, 2, 11) | (512, 2, 10) | (512, 2, 11) | (512, 2, 12) |
 
 **選項**（和其他選項一樣只在傳入的那次 cmake 有效；cmake 檢查，STATUS 印出）：
-- `KS_QBITS=b`（22–30）：只限 amortized 參數組。沒有 `TWO_KEY=ON`、或同時給了 `KS_PARAM=SHORT` 時，cmake 報錯（FATAL_ERROR，訊息寫出原因）。程式裡是 `KS_QBITS_OVERRIDE=b`。
+- `KS_QBITS=b`（22–30）：只限 amortized 參數組。沒有 `TWO_KEY=ON`、同時給了 `KS_PARAM=SHORT`、Q′ 不大於參數組的 q（只有 n=8192 配 b = 22），或 Q′ 等於 `ACC_Q` 時，cmake 報錯（FATAL_ERROR，訊息寫出原因）；`set_ks_modulus()` 在執行時也會拒絕後兩種。程式裡是 `KS_QBITS_OVERRIDE=b`。
 - 有 `KS_QBITS` 時，`KS_BQ`／`KS_DROP` 是 **Q′ 上的** gadget：cmake 算出 l′ = ⌈(b − KS_DROP)／log2 KS_BQ⌉，l′ > 4 時報錯並寫出 l′（例如 q 用的 `KS_BQ=4 KS_DROP=4` 在 b = 26 會變成 11 位），KS_DROP ≥ b 時也報錯。沒給時 cmake 不傳任何值，用 Param.h 的預設 gadget。STATUS 印出 Q′ 和 gadget 從哪裡來，例如 `External key switch: KS_QBITS=27: at Q' = 133857281 (two keys, include/Param.h), gadget at Q' (B', l', drop') = (256, 2, 11), the default of include/Param.h`。
 - `P_FAIL_CLAIM=c`（R4-0 加的）現在也決定 two-key build 的 σ_e：沒給 `TWO_KEY_SIGMA` 時，取模型 p_fail ≤ 2^(c−2) 的最大 σ_e（固定 2 bit 的餘裕）。有 `TWO_KEY_SIGMA` 時以它為準，報表另外寫出模型是否達到 c − 2 和 c。沒有 `P_FAIL_CLAIM` 時目標仍是 2^-64，預設的每一行（包括 "largest within the p_fail target"）都不變。σ_e 找不到 ≥ 1 的值時，錯誤訊息寫出實際用的目標。
 - 警告：`KS_QBITS` 沒有 `P_FAIL_CLAIM`、也沒有 `TWO_KEY_SIGMA` 時（σ_e 會以 2^-64 為目標，把升高模數換來的空間用掉）；`TWO_KEY` 加 `P_FAIL_CLAIM` 但沒有 `KS_QBITS` 時（在 q 的 key switch，digit 平均 −1/2，每把金鑰有固定偏移，比 2 bit 的餘裕大，claim gate 通常會 FAIL）。
 
 **程式。**
-- `AmortizedScheme::set_ks_modulus(Q′)`：在 `set_two_key(true)` 之後、`gen_gadget_matrix()` 和 `gen_sk_key()` 之前呼叫；`set_ks_modulus(q)` 回到預設。只有一把金鑰、已經產生金鑰或 gadget、Q′ 不是質數、Q′ ≢ 1 mod 2n、不在 q < Q′ ≤ 2^30 之間、或等於 accumulator 的 Q（transform 的計數是依模數分類的）時丟 `std::runtime_error`，訊息寫出原因。`main.cpp` 的 `pre_keygen()` 在 `ks_qbits != 0` 時呼叫它。
+- `AmortizedScheme::set_ks_modulus(Q′)`：在 `set_two_key(true)` 之後、`gen_gadget_matrix()` 和 `gen_sk_key()` 之前呼叫；`set_ks_modulus(q)` 回到預設，在那之前 `set_two_key(false)` 會被拒絕（升高模式只能有 two keys）。只有一把金鑰、已經產生金鑰或 gadget、Q′ 不是質數、Q′ ≢ 1 mod 2n、不在 q < Q′ ≤ 2^30 之間、或等於 accumulator 的 Q（transform 的計數是依模數分類的）時丟 `std::runtime_error`，訊息寫出原因。`main.cpp` 的 `pre_keygen()` 在 `ks_qbits != 0` 時呼叫它。
 - `NTRUScheme` 多了 `q_ks`（預設 q）、Q′ 上 n 點的 HEXL NTT（只在升高模式下自己持有，否則用 q 的）、Q′ 的 `LazyReducer` 和 NTT(F⁻¹ mod Q′)，以及 `ks_modulus()`、`ks_raised()`、`get_engine_ks()`。
 - `gen_sk_key()`：升高模式下 F 在 Q′ 也必須可逆，否則重抽（只有這個模式改變亂數的順序），並保存 NTT(F⁻¹ mod Q′)。
 - `gen_ks_key()`、`keySwitching()`、`gen_gadget_matrix()` 在 q_ks 上運作。KSK 仍是 32-bit word；延後取模用 Q′ 的 reducer（Q′ ≤ 2^30 時每次取模之間至少 4 個乘積）。`keySwitching()` 的輸入在升高模式下是 Q′ 上的 accumulator（會檢查模數與長度），最後做 Q′ → q，輸出一律在 q。
@@ -310,7 +310,7 @@ E_ks = (q/Q′)² [n N l′ γ²(w′) σ² + N (4^drop′/12) fv]    gadget 和
 **報表**（只多出新的行）：
 - Q′、2^b、Q′ 上的 gadget (B′, l′, drop′)、KSK 大小（N l′ n 4 bytes），以及 Q → Q′ → Q′ 上的 key switch → q 的流程。
 - two-key build：σ_e 取最小值 1 時的 p_fail。
-- 有 `P_FAIL_CLAIM` 時：模型對宣稱值 c，以及對 c − 2（2 bit 的餘裕是否達到）。
+- 有 `P_FAIL_CLAIM` 時：模型對宣稱值 c，以及對 c − 2（2 bit 的餘裕是否達到；沒達到時另外印出高出幾 bit，因為只比 c − 2 高一點的值，印到小數一位會和 c − 2 一樣）。
 - 安全度的輸入多一行 S4：DvW 是 n、Q′、變異數 0.5（F 和 KSK 的雜訊一樣）；Lattice Estimator 是 n、q = Q′、secret CBD(1)、error CBD(1)、m 從 2n 到 N l′ n（全部的 KSK 列）。
 - `BITID` 多了 `param.q_ks`（一律印出）、`ks.*`（升高模式）、`claim.log2_margin_target`、`claim.margin_met`、`two_key.target`、`two_key.log2_pfail_sigma1`，以及每個 probe 的 `model_sigma`、`r`。
 
@@ -361,7 +361,7 @@ n=2048 和 4096 的加速來自 accumulator 從 L5 降到 L4（每個 message �
 - 正式宣稱前，請照上面的指令用 `FAIL_KEYS=16` 重跑（合併的標準誤約 0.1–0.2%）。
 
 **雜訊模型的 Python 對照** [Mod]（`scripts/noise_model.py`，用法見 `scripts/README.md` 的「R4-1」一節）：
-- 同一個模型。`Params` 多了 `ks_qbits`、`v_F`，`Params.ks_mod` 從 `include/Param.h` 的 case 行讀 Q′，程式裡沒有第二份表（`--param-h` 可以換檔案）。升高模式下 E_ms、E_ks 換成上面的四項，算術和 `include/NoiseModel.h` 相同，其他公式照舊。沒有新旗標時，`tables`、`eval`、`lut`、`twokey`、`search` 的輸出和 a5be0ac 逐字相同；`selftest` 多了下面的 R4-1 檢查（全部通過），所以它的輸出不再和 a5be0ac 相同（本節最後「驗證」一項說的是 C++ 那個 commit）。
+- 同一個模型。`Params` 多了 `ks_qbits`、`v_F`，`Params.ks_mod` 從 `include/Param.h` 的 case 行讀 Q′，程式裡沒有第二份表（`--param-h` 可以換檔案）。升高模式下 E_ms、E_ks 換成上面的四項，算術和 `include/NoiseModel.h` 相同，其他公式照舊。沒有新旗標時，`tables`、`eval`、`lut`、`twokey`、`search` 的輸出和 a5be0ac 逐字相同；`selftest` 多了下面的 R4-1 檢查（全部通過），所以它的輸出不再和 a5be0ac 相同；原有的檢查行不變。
 - 給和 C++ 一樣的選項，`eval` 就印出報表上的數字。對應關係：`-DKS_QBITS=b` 是 `--ks-qbits b`（或 `-D KS_QBITS_OVERRIDE=b`，沒給 `-D KS_BQ_OVERRIDE` 時和 Param.h 一樣用預設 gadget），`-DTWO_KEY=ON` 是 `--two-key`，`-DP_FAIL_CLAIM=c` 是 `--p-fail-claim c`：
 
 ```bash
@@ -386,7 +386,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 
 **安全度的關卡。** 這些 preset 只有在使用者用原版 DvW estimator（NTRUFatigue 的 `estimator.sage`）和 Lattice Estimator 跑過下面兩組實例、而且都通過之後，才能宣稱 128-bit 安全。這裡沒有估算任何安全度。
 - **S4：使用者金鑰 F 在 Q′（KSK）。** 維度 n、模數 Q′，F 和 KSK 的雜訊都是 P(0) = 1/2 的三元分佈（變異數 0.5）。DvW：`combined_attack_prob(Q′, n, 0.5, ntru="circulant", fixed_tours=8)`，要求 β ≥ 331／328／324（n = 2048／4096／8192）。Lattice Estimator：n、q = Q′、secret CBD(1)、error CBD(1)，m = 2n，以及 m = N·l′_max·n（全部的 KSK 列；l′_max = 4，涵蓋之後 3、4-bit LUT 在同一個 Q′ 會用到的 gadget）。n=2048 是唯一可能接近 DvW 邊界的 n（根據 n=1024 資料外插的推論 [Inf]，不是估算），要先跑；b = 26 不通過時，可以改用較小的 b 並保留 L5（KSK 仍然變小，速度不變）。
-- **f_s：σ_e 取最小值 1。** 稀疏金鑰 f_s，h 不變（46／32／26），error 是 σ_e = 1 的高斯：K_0 單獨（m = n）和全部 L 個 K_l（m = L·n）。error 越小，f_s 越容易受攻擊，所以 σ_e = 1 的結果涵蓋每個 preset 實際用的 σ_e（都 ≥ 1）。DvW 的輸入仍是 h/n。
+- **f_s：σ_e 取最小值 1。** 稀疏金鑰 f_s，h 不變（46／32／26），error 是 σ_e = 1 的高斯：K_0 單獨（m = n）和全部 L 個 K_l（m = L·n）。error 越小，f_s 越容易受攻擊 [Inf]，所以 σ_e = 1 的結果涵蓋每個 preset 實際用的 σ_e（都 ≥ 1）。DvW 的輸入仍是 h/n。
 - 這兩組的確切輸入（Sage 片段與紀錄表）由 `python3 scripts/noise_model.py estimator-inputs` 的「R4-1 raised KS: S4」一節印出（`docs/estimator_inputs.md`）。報表的安全度輸入也會印出每次執行的 S4 那一行。
 - 仍然是假設、沒有任何 estimator 涵蓋的部分：金鑰的循環 F → f_s → f_Q → F（KDM／circular security；two-key 模式本來就有這個循環，這一步只改變 f_Q → F 這一邊的模數）；F 在 q（使用者）和 Q′（KSK）兩個模數上被當成兩個獨立的實例；多個 KSK 列組成的 multi-sample 格。
 
@@ -395,8 +395,8 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - TEST：n=2048 VAR8 P2 共 85 項（原有 73 項加 `[ksraise]` 12 項）全部通過；n=2048 preset 的旗標 86 項（含第 11 項）全部通過，原有測試的金鑰在 q 用論文 gadget；n=2048 論文參數（P0 build）85 項全部通過。`NTRU_TESTS=ksraise`：n=4096、8192 VAR8 P2 各 12 項，n=4096 preset 的旗標 13 項，全部通過。
 - 逐位元（`scripts/bitid.sh check`，R4-0 的 golden，a5be0ac、`FIXED_SEED=7`）：quick 矩陣原有的 8 組全部 PASS，沒有改變或缺少的行（新的 `2048_raised` 是 NO-GOLDEN）；full 矩陣裡這一步碰到的 6 列（三個 n 的對等設定、n=4096／8192 two-key、n=2048 LEGACY）11 組全部 PASS。紀錄裡多出的只有 `BITID` 行：`param.q_ks`、`[ext KS] pipeline` 的統計，two-key build 另有 `two_key.target`、`two_key.log2_pfail_sigma1` 和 probe 的 `model_sigma`、`r`。
 - 整份輸出和 a5be0ac 比（`FIXED_SEED=7`，計時的數字不算）：n=2048 VAR8 P2 的 BOOTSTRAP 和 FAILURE_PROBABILITY（`FAIL_TRIALS=4 FAIL_KEYS=2`），以及論文參數 P0、2-bit LUT、two-key、對等設定、LEGACY，原本的每一行都按順序保留，只多出新的行；`CIPHERTEXT_HASH`、`FAILURE_HASH` 相同。
-- `noise_model.py tables`、`selftest` 和 5 組現有設定的 `eval --param-h include/Param.h` 輸出，和 a5be0ac 逐字相同。
-- CMake：`KS_QBITS` 沒有 `TWO_KEY`、配 `KS_PARAM=SHORT`、21／31／abc、b = 26 配 `KS_BQ=4 KS_DROP=4`（l′ = 11）、`KS_DROP` ≥ b、native 參數組，都會報錯；兩種警告各自出現；選項不會留在 cache。另外 `ENABLE_PROFILE`（Q′ 上的 transform 算在 base ring：每次 bootstrap N·l′ + 1 = 3,073 次，每個 message 1.5 次）、`ENABLE_MEMORY_CHECK`（KSK 24.00 MB）、LEGACY 加升高模數（解密 PASS）和 native 參數組都編譯、執行過。
+- `noise_model.py tables` 和 5 組現有設定的 `eval --param-h include/Param.h` 輸出，和 a5be0ac 逐字相同；`selftest` 原有的檢查行不變，只多了 R4-1 的檢查（見上面的 Python 對照；C++ 那個 commit 時 `selftest` 也還逐字相同）。
+- CMake：`KS_QBITS` 沒有 `TWO_KEY`、配 `KS_PARAM=SHORT`、21／31／abc、b = 26 配 `KS_BQ=4 KS_DROP=4`（l′ = 11）、`KS_DROP` ≥ b、native 參數組、n=8192 配 b = 22（Q′ < q）、`ACC_Q` 等於 Q′，都會報錯；兩種警告各自出現；選項不會留在 cache。另外 `ENABLE_PROFILE`（Q′ 上的 transform 算在 base ring：每次 bootstrap N·l′ + 1 = 3,073 次，每個 message 1.5 次）、`ENABLE_MEMORY_CHECK`（KSK 24.00 MB）、LEGACY 加升高模數（解密 PASS）和 native 參數組都編譯、執行過。
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
@@ -418,7 +418,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 | `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確，RMS ÷ p 版模型在各組設定是 0.93–1.08（一把金鑰、一次 bootstrap；檢查門檻 0.8–1.15）；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
-| `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
+| `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
