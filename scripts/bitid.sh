@@ -17,6 +17,14 @@
 # "record" exits 1 when a build or run failed (the record is still written). Errors in the
 # arguments exit 2. Golden files are machine-specific: keep them outside the repository (the
 # script refuses to write a record or a build directory inside the source tree).
+#
+# Threads (R4-5): every output is bit-identical for any thread count and schedule, so a threaded
+# tree is checked against the serial golden with every line equal, e.g.
+#   bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4'
+#   (then --env 'OMP_NUM_THREADS=1', and --env 'OMP_NUM_THREADS=4 NTRU_THREAD_SCHED=static').
+# The record keeps each run's thread count and schedule (from its "threads:" report line) as a
+# comment, and record/check print how many runs used which; that is not part of the comparison.
+# Runs with other --env values reuse a build directory: cmake and make rebuild nothing then.
 set -u
 set -o pipefail
 
@@ -229,9 +237,28 @@ else
 fi
 mkdir -p "$BUILD" || die "cannot create --build $BUILD"
 
+# R4-5: "<T> <schedule>" of a run, from the first "threads:" line of its report ("1 -" for one
+# thread, "? -" when the report has no such line, e.g. a tree older than R4-5 or a failed run)
+run_threads() {   # $1 = run.log
+    local line t s
+    line=$(grep -a -m1 '^  threads: ' "$1" 2>/dev/null)
+    [ -n "$line" ] || { echo "? -"; return; }
+    t=$(echo "$line" | sed -n 's/^  threads: \([0-9][0-9]*\).*/\1/p')
+    s=$(echo "$line" | sed -n 's/.*, schedule \([a-z][a-z]*\) .*/\1/p')
+    echo "${t:-?} ${s:--}"
+}
+
+# how many runs of a record used which thread count and schedule
+threads_summary() {   # $1 = record
+    awk '/^# threads / { k = $5 ($6 == "-" ? "" : " " $6); n[k]++; if (!(k in seen)) { seen[k] = 1; o[++m] = k } }
+         END { if (!m) { print "threads of the runs: not recorded (a record older than R4-5)"; exit }
+               s = ""; for (i = 1; i <= m; i++) s = s (i > 1 ? ", " : "") (o[i] == "? -" || o[i] == "?" ? "unknown (no threads: line)" : "T=" o[i]) " in " n[o[i]] " run" (n[o[i]] == 1 ? "" : "s")
+               print "threads of the runs (from their threads: report lines): " s }' < "$1"
+}
+
 # run the matrix; record lines "<config> <function> <line>"
 run_matrix() {   # $1 = record file
-    local rec=$1 total=0 i=0 c name opts fn dir fopts rc cache home
+    local rec=$1 total=0 i=0 c name opts fn dir fopts rc cache home thr
     for c in "${CONFIGS[@]}"; do
         case "$c" in *LEGACY_BOOTSTRAP=ON*) total=$((total+1)) ;; *) total=$((total+2)) ;; esac
     done
@@ -270,7 +297,10 @@ run_matrix() {   # $1 = record file
             (cd "$dir" && env $RUN_ENV nice -n 10 ./ntru_bench > run.log 2>&1); rc=$?
             echo "$name $fn EXIT $rc" >> "$rec"
             grep -a -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log" | sed "s/^/$name $fn /" >> "$rec" || true
-            echo "exit $rc, $(grep -a -c -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log") lines" >&2
+            # R4-5: threads and schedule of the run (a comment: never compared)
+            thr=$(run_threads "$dir/run.log")
+            echo "# threads $name $fn $thr" >> "$rec"
+            echo "exit $rc, $(grep -a -c -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log") lines, threads $thr" >&2
         done
     done
 }
@@ -278,6 +308,7 @@ run_matrix() {   # $1 = record file
 if [ "$MODE" = record ]; then
     run_matrix "$FILE"
     echo "bitid.sh: recorded $(grep -vc '^#' "$FILE") lines in $FILE" >&2
+    threads_summary "$FILE" >&2
     failed=$(awk '!/^#/ && (($3 == "BUILD" && $4 != "ok") || ($3 == "EXIT" && $4 != "0"))' < "$FILE")
     if [ -n "$failed" ]; then
         printf 'bitid.sh: these builds or runs failed, so %s is not a usable golden file:\n%s\n' "$FILE" "$failed" >&2
@@ -287,4 +318,5 @@ if [ "$MODE" = record ]; then
 fi
 run_matrix "$NEW"
 echo "bitid.sh: new record in $NEW" >&2
+threads_summary "$NEW"
 compare "$FILE" "$NEW" "$NAMES"

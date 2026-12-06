@@ -193,8 +193,8 @@ scripts/bitid.sh compare GOLDEN NEW [--only 名稱[,名稱]]   # 只比對兩份
 | `--quick`／`--full` | `--quick` | 跑哪一組設定（見下表） |
 | `--src DIR` | 這個 script 所在的 repo | 要編譯的原始碼目錄，例如另一個 commit 的 `git worktree` |
 | `--build DIR` | `$TMPDIR/ntru_bitid`（沒設 `TMPDIR` 時是 `/tmp/ntru_bitid`） | build 目錄，每個設定、每個函式各一個子目錄 `<名稱>/<函式>`；不能在原始碼目錄裡面 |
-| `--cmake '...'` | 無 | 每個設定都加上的 cmake 選項，例如之後步驟的新選項 |
-| `--env '...'` | 無 | 執行 `ntru_bench` 時的環境變數，例如 `'NTRU_FIXED_SEED=7'`（見下面的參照版本） |
+| `--cmake '...'` | 無 | 每個設定都加上的 cmake 選項，例如之後步驟的新選項，或 `'-DTHREADS=4'`（R4-5，見下面「多執行緒的檢查」） |
+| `--env '...'` | 無 | 執行 `ntru_bench` 時的環境變數，例如 `'NTRU_FIXED_SEED=7'`（見下面的參照版本），或 `'OMP_NUM_THREADS=4 NTRU_THREAD_SCHED=static'` |
 | `--only a,b` | 全部 | 只跑、只比對列出的設定（名稱寫錯會報錯，並列出可用的名稱）；`compare` 也可以用 |
 
 每個設定的流程：
@@ -238,9 +238,26 @@ scripts/bitid.sh record /home/user/builds/golden/ref_quick.txt --src /path/ref_s
 scripts/bitid.sh check  /home/user/builds/golden/ref_quick.txt --build /path/b_new
 ```
 
+### 多執行緒的檢查（R4-5）
+
+`-DTHREADS=k` 的 build 用 OpenMP 讓一次 bootstrap 由多個執行緒一起算（`docs/IMPROVEMENTS.md` 第 3 節 R4-5）。輸出不論執行緒數和排程都和序列 build 逐位元相同，也沒有任何 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 行和執行緒有關，所以多執行緒的 build 直接拿**序列 build 的 golden 檔**比對，每一行都必須相同（沒有改變、缺少的行；也不應該有新增的行）：
+
+```sh
+G=/home/user/builds/golden/S1_7010691.txt     # 序列 build 的紀錄
+scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4' --build /path/b_thr
+scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=1' --build /path/b_thr
+scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 NTRU_THREAD_SCHED=static' --build /path/b_thr
+```
+
+- `--cmake '-DTHREADS=4'` 加在每個設定的 cmake 選項後面；`--env` 是執行 `ntru_bench` 時的環境變數：`OMP_NUM_THREADS` 優先於 `THREADS`，`NTRU_THREAD_SCHED` 選排程（`dynamic`，預設；或 `static`）。
+- 三次可以用同一個 `--build`：只有 `--env` 不同時，cmake 產生的檔案和編譯選項都相同，make 不會重新編譯，只重跑程式（n=2048 的 quick 矩陣從 322 秒降到 177 秒 [M]）。新的紀錄一律寫在 `<build>/last_check.txt`，下一次 check 會覆寫它；要留下來就先複製。
+- 每次執行的報表有一行 `threads:`。紀錄裡每個設定、每個函式多一行註解 `# threads <名稱> <函式> <T> <排程>`（一個執行緒時排程是 `-`；沒有這一行的舊版本是 `?`），`record` 和 `check` 最後印出每種執行緒數、排程各有幾次執行，例如 `threads of the runs (from their threads: report lines): T=4 dynamic in 10 runs`，用來確認真的用了多執行緒。這幾行是註解，不參與比對。
+- `LEGACY_BOOTSTRAP` 的設定在 `THREADS` build 裡只有最後的 external key switch 用多執行緒，cmake 會印警告；它的紀錄一樣要每一行相同。
+- `BENCH_THREADS`（一個 process 裡輪流對幾個執行緒數計時）不在矩陣裡：它只印計時和一行 `ciphertexts identical across thread counts`，不產生 `BITID` 行。
+
 ### 程式這邊對應的部分
 
 - `-DFIXED_SEED=s`（cmake，非負整數，預設不設）：程式裡每個取樣器第一次使用時建立自己的亂數產生器；第 k 個建立的用 `seed_seq{s, k}` 初始化（`include/Util.h` 的 `make_seeded_rng()`）。整個執行過程（金鑰、密文、雜訊）因此可以重現。cmake 會出 warning，BOOTSTRAP 和 FAILURE_PROBABILITY 的報表也會印一行紅字：**只能用來做比對，絕不能用來產生真正的金鑰**。沒有設定時，程式和原本完全相同（256 bit 的 `random_device` 種子）。
 - `CIPHERTEXT_HASH <16 位十六進位>`：BOOTSTRAP 在計時迴圈之後，對 bootstrap 輸出的 n 個係數依序做雜湊。`FAILURE_HASH`：同一個雜湊函式依序套用到 FAILURE_PROBABILITY 每一次試驗的輸出（所有金鑰組，依試驗順序）。兩行在每個 build 都會印出。
 - `BITID <名稱> <值>`：執行結束時一起印出，一行一個值，浮點數用 `%.17g`（可以逐位元還原）。包括 `param.*`（R4-1 起含 `param.q_ks`，key switch 的模數）、`gadget.*`、`blind_rotation.*`、`size.*`（位元組）、`model.*`（各 E 項、σ、log2 p_fail）、`two_key.*`、`lut.*`、`claim.*`、`ks.*`（R4-1，只在升高模式：Q′、Q′ 上的 gadget、KSK、E_ms1／E_ms2 和兩個 E_ks 項）、`sec.*`、`ciphertext_hash`、`verification`，以及 FAILURE_PROBABILITY 的 `failure_hash`、`fail.*`（每組金鑰和合併的 count、mean、rms、max，失敗數、r、SE、由實測 RMS 算出的 p_fail）、`probe.*`（每個 probe 的每組金鑰和合併統計）。人看的報表內容不變，只是多了這些行。
-- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
+- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
