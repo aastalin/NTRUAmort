@@ -23,6 +23,8 @@ python3 scripts/noise_model.py eval --preset paper-8192 --acc 8 --p2    # 換 P1
 python3 scripts/noise_model.py eval --n 2048 --Q 11778049 --s2 4 --widths 6,6,6,6 --Bq 8 --drop 5
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_4096 \
         -D ACC_PARAM_VAR8 -D KS_PARAM_SHORT --p2                         # 直接讀 C++ 的 Param.h
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 \
+        -D ACC_PARAM_VAR8 --widths 5,5,5,5,5 --Bq 4 --drop 4 --p2 --msg-bits 2   # docs/COMPARISON.md 的 n=2048 對等設定：2^-146.6
 
 python3 scripts/noise_model.py pacc --n 2048 --h 46 --lpos 7 [--mc 100000]
 python3 scripts/noise_model.py search --n 2048 [--p2] [--security-csv sec.csv] [--max-ksk-mib 120]
@@ -71,12 +73,23 @@ NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out�
 
 q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相加而成：輸出直接當輸入時 κ = 1，兩個輸出相加（例如 p = 4 時用 a + b 做二輸入閘）時 κ = 2。`lut` 對每個 n、accumulator 組（paper、VAR2／4／8）、blind rotation（P0 用修正版模型，P2 用 P2 模型並把奇數層的 E_ksaut 算一次，和 C++ 相同）和 p，列出目前 KS gadget 下的 σ 與 p_fail，以及達到 2^-64、2^-100 所需最短的 KS gadget，和它相對二元版本的每 message 成本。k = 1 那幾列用 NAND 的公式。
 
+`-D` 給的是 Param.h 裡測試的 macro 名稱，不是 CMake 選項名稱：CMake 的 `-DKS_BQ=b -DKS_DROP=d` 對應 `eval` 的 `--Bq b --drop d`（或 `-D KS_BQ_OVERRIDE=b -D KS_DROP_OVERRIDE=d`，兩個都要給），`-DHAMMING=` 對應 `-D HAMMING_OVERRIDE=`，`-DL_POS=` 對應 `-D LPOS_OVERRIDE=`。Param.h 沒用到的 `-D` 名稱會印出警告，不會生效。
+
 ## `experiments/`
 
 第二輪報告引用的兩個研究用小程式，不在 CMake build 裡：
 
 - `lut_stage_split.cpp`：把 LUT bootstrap 的誤差拆成 blind rotation、累積到 modulus switch、external KS 的捨入項與 KSK 雜訊項，各自和 `include/NoiseModel.h` 的對應項比較（編譯指令在檔頭）。
 - `twokey_digits.py`：模擬 two-key 的 switch 誤差，比較 base 2 的平衡 digit {−1, 0} 和 NAF digit 在單一金鑰下的 RMS（需要 numpy）。
+
+`docs/COMPARISON.md`（和 BatchBoot、GP25 的比較）用到的 `batchboot/`：
+
+- `build.sh`、`bb_fair.c`：在自己的機器上編譯並執行 BatchBoot 的 artifact（[Zenodo 10.5281/zenodo.17936945](https://doi.org/10.5281/zenodo.17936945)，`batchBoot.zip`，不在本 repo）。`bb_fair` 是我們寫的 driver。
+  - `bb_fair pub 2`：原樣呼叫 artifact 的 `batch_bootstrap_process(2)`（Boot2）。
+  - `bb_fair fixed 2`：金鑰分佈和 artifact 相同，但每一項的 EMPmul 層數固定（第一個位置和每個 gap 用 d_gap 位，最後一項用 d_end 位；總層數仍隨不同位置的個數小幅變動），`a` 用完整 64 bit，金鑰係數先清零。輸入會重抽到沒有任何 slot 的初始旋轉量 ≡ 0 mod 2N，避開 artifact 在這種情況下沿用上一個 slot test vector 的 bug；印出的錯誤數只是功能檢查，不是雜訊統計。
+  - 用法：`./build.sh <解壓後的目錄> ./bb_fair`，需要 AVX-512 和 VAES。每個 process 只跑一次 bootstrap。
+  - 這兩個檔案在開發機上只做過編譯檢查，沒有執行；原因見 `docs/COMPARISON.md`。
+- `layers.py`：BatchBoot 每個 batch 的 EMPmul 層數模型：artifact 原本的結構、`bb_fair fixed` 的結構，以及金鑰涵蓋整個環時的結構（接受機率和 δ 用精確計數；只用標準函式庫）。
 
 ## `tables` 的比對規則
 
