@@ -203,29 +203,34 @@ void AmortizedScheme::p2_fixup(BootContext& ctx, uint64_t* acc, const par::Layer
     }
 }
 
-// The pieces of the plan owner by owner, then the seam fix-ups (only if some piece is split).
-// This is the body of one parallel region per layer: the thread with id tid of a team of `team`
-// threads runs owners tid, tid + team, ... (the ACTUAL team, rule R7), and a barrier separates the
-// pieces from the fix-ups. Without OpenMP it is thread 0 of a team of 1: every owner, in order.
+// One parallel region per layer (par::region): the owners of the plan are dealt over the ACTUAL team
+// (rule R7), one at a time (dynamic schedule) or round robin (static), and each runs its pieces with
+// the workspace of the thread that runs it; then, only if some piece is split, a barrier and the seam
+// fix-ups (owners dealt statically: a fix-up reads only seam rows, complete after the barrier, and
+// writes rows no piece writes). One thread (and every build without OpenMP) runs every owner in
+// order: with one owner that is the serial loop of every class. The checks and the sizing of the
+// layer happen before, in p2_layer0 / p2_layer2 (serial).
 template <class PieceFn>
 void AmortizedScheme::run_layer(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, PieceFn&& piece)
 {
     const int P = plan.P;
-    const int tid = par::thread_id(), team = par::team_size();
-    ThreadWs& w = ctx.ws[tid];
-    for( int oo=tid; oo<P; oo+=team ) {
-        const int o = ctx.owner_at(oo, P);
-        for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) piece(w, plan.pieces[x]);
-    }
-    if( !plan.seams ) return;
-    // (OpenMP builds: barrier)
-    for( int oo=tid; oo<P; oo+=team ) {
-        const int o = ctx.owner_at(oo, P);
-        for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) {
-            const par::Piece& pc = plan.pieces[x];
-            if( !pc.whole ) p2_fixup(ctx, acc, plan, R, pc);
-        }
-    }
+    par::region(ctx, P, ctx.sched==par::Sched::Dynamic,
+        [&](ThreadWs& w, int oo) {
+            const int o = ctx.owner_at(oo, P);
+            for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) {
+                const par::Piece& pc = plan.pieces[x];
+                if( ctx.piece_hook ) ctx.piece_hook(pc);
+                piece(w, pc);
+            }
+        },
+        plan.seams ? P : 0,
+        [&](ThreadWs&, int oo) {
+            const int o = ctx.owner_at(oo, P);
+            for( uint32_t x=plan.first[o]; x<plan.first[o+1]; x++ ) {
+                const par::Piece& pc = plan.pieces[x];
+                if( !pc.whole ) p2_fixup(ctx, acc, plan, R, pc);
+            }
+        });
 }
 
 // First layer: sign and the lowest k-1 gap bits; source s feeds outputs s .. s+U-1 (U = K/2 offsets
@@ -436,6 +441,46 @@ void AmortizedScheme::p2_mid_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc,
     }
 }
 
+// The plan of the first layer (one class of n sources, K = 4, U-1 = 1 seam row of each kind) and of
+// 2-bit layer m >= 1 (w = 2^(2m-1) classes of M = n/w sources, K - 1 = 3 seam rows of each kind), with
+// the seam rows of their split pieces sized. Serial: called before the layer's region.
+const par::LayerPlan& AmortizedScheme::p2_plan0(BootContext& ctx) const
+{
+    constexpr size_t K = 4, R = K/2 - 1;
+    const par::LayerPlan& plan = ctx.plan(1, par::layer_align(kBlockS, K, n));
+    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    return plan;
+}
+
+const par::LayerPlan& AmortizedScheme::p2_plan2(BootContext& ctx, size_t layer) const
+{
+    constexpr size_t K = 4, R = K-1;
+    const size_t w = size_t(1) << (2*layer-1);
+    const par::LayerPlan& plan = ctx.plan(w, par::layer_align(kBlockS, K, n/w));
+    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    return plan;
+}
+
+std::vector<const par::LayerPlan*> AmortizedScheme::p2_plans(BootContext& ctx)
+{
+    std::vector<std::pair<size_t, size_t>> keys;   // (w, A) of every layer, as p2_plan0 / p2_plan2 make them
+    keys.push_back({ 1, par::layer_align(kBlockS, 4, n) });
+    for( size_t m=1; m<p2_layers2(); m++ ) {
+        const size_t w = size_t(1) << (2*m-1);
+        keys.push_back({ w, par::layer_align(kBlockS, 4, n/w) });
+    }
+    // the plan cache is cleared when it reaches 64 plans: make room first, so that no plan made here
+    // is dropped (deque references stay valid as long as the cache is not cleared)
+    if( ctx.plans.size()+keys.size()>=64 ) ctx.plans.clear();
+    for( size_t m=0; m<keys.size(); m++ ) {
+        if( m==0 ) p2_plan0(ctx);
+        else       p2_plan2(ctx, m);
+    }
+    std::vector<const par::LayerPlan*> out;
+    for( const auto& [w, A] : keys ) out.push_back(&ctx.plan(w, A));   // cached now: nothing is added or cleared
+    return out;
+}
+
 // First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
 void AmortizedScheme::p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key)
 {
@@ -443,8 +488,7 @@ void AmortizedScheme::p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& sca
     check_acc_config(gadget_Q);
     prepare_p2_ws(ctx, K);
     constexpr size_t R = K/2 - 1;   // seam rows: U-1
-    const par::LayerPlan& plan = ctx.plan(1, par::layer_align(kBlockS, K, n));
-    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    const par::LayerPlan& plan = p2_plan0(ctx);
     run_layer(ctx, acc, plan, R, [&](ThreadWs& w, const par::Piece& pc) { p2_first_piece<K>(ctx, w, acc, scaled, key, pc); });
 }
 
@@ -462,8 +506,7 @@ void AmortizedScheme::p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, c
     check_acc_config(gadget_Q);
     prepare_p2_ws(ctx, K);
     constexpr size_t R = K-1;   // seam rows
-    const par::LayerPlan& plan = ctx.plan(w, par::layer_align(kBlockS, K, M));
-    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
+    const par::LayerPlan& plan = p2_plan2(ctx, layer);
     run_layer(ctx, acc, plan, R, [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<K>(ctx, tw, acc, layer, key, pc); });
 }
 
@@ -481,8 +524,7 @@ Poly AmortizedScheme::bootstrapping_p2(BootContext& ctx, Poly& ct, const uint64_
     prepare_arrays(ctx, p2_has_last());
     uint64_t* acc = ctx.acc.data();
     uint64_t* buf = ctx.buf.data();
-    const size_t wrap = first_wrapping_acc();
-    init_rows(acc, tv_ntt, tv_wrap_ntt, wrap, 0, n);
+    init_arrays(ctx, tv_ntt, tv_wrap_ntt);
 
     const size_t a = p2_layers2();
     for( size_t k=0; k<hamming; k++ ) {

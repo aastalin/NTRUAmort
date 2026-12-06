@@ -11,6 +11,7 @@
 #include <optional>
 #include <hexl/hexl.hpp>
 #include "Data.h"
+#include "Threads.h"
 
 
 //---------------------------
@@ -156,6 +157,8 @@ inline bool equal(const Poly& a, const Poly& b) {
 // seeded each mt19937_64 from one 32-bit value, so the keys and noise of a run came from one of
 // 2^32 streams, open to a seed search whatever the lattice parameters (found in the P3-A review).
 // mt19937_64 is still not a cryptographic generator; this is research code.
+// R4-5: the generators are static and not thread-safe, and their call order defines the keys, so
+// every sampler starts with par::assert_serial() (rule R4: no random number inside a parallel region).
 #ifdef NTRU_FIXED_SEED
 // R4-0, cmake -DFIXED_SEED=s (bit-identity checks only, never real keys): the k-th generator
 // created, k = 0, 1, ... in the order the samplers are first used, is seeded with seed_seq{s, k}.
@@ -195,6 +198,7 @@ struct CoeffHash {
 };
 
 inline Poly generate_random_binary(size_t size, uint64_t mod) {
+    par::assert_serial("generate_random_binary");
     Poly poly(size, mod);
 
     static std::mt19937_64 gen = make_seeded_rng();
@@ -207,6 +211,7 @@ inline Poly generate_random_binary(size_t size, uint64_t mod) {
 // P3-C: random messages in Z_p, and random lookup tables Z_p -> Z_p (a permutation keeps the
 // messages of a chain of bootstraps uniform)
 inline Poly generate_random_message(size_t size, uint64_t mod, uint64_t p) {
+    par::assert_serial("generate_random_message");
     Poly poly(size, mod);
     static std::mt19937_64 gen = make_seeded_rng();
     std::uniform_int_distribution<uint64_t> dist(0, p-1);
@@ -215,6 +220,7 @@ inline Poly generate_random_message(size_t size, uint64_t mod, uint64_t p) {
 }
 
 inline std::vector<uint64_t> random_lut_table(uint64_t p, bool permutation) {
+    par::assert_serial("random_lut_table");
     static std::mt19937_64 gen = make_seeded_rng();
     std::vector<uint64_t> t(p);
     if( permutation ) {
@@ -228,6 +234,7 @@ inline std::vector<uint64_t> random_lut_table(uint64_t p, bool permutation) {
 }
 
 inline void generate_random_ternary(Poly& poly) {
+    par::assert_serial("generate_random_ternary");
     const size_t size = poly.size();
     const uint64_t mod = poly.mod();
 
@@ -249,6 +256,7 @@ inline void generate_random_ternary(Poly& poly) {
 }
 
 inline void generate_sparse_ternary(Poly& poly, uint64_t h) {
+    par::assert_serial("generate_sparse_ternary");
     const size_t size = poly.size();
     const uint64_t mod = poly.mod();
     const uint64_t neg_val = mod-1;

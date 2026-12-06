@@ -1,7 +1,10 @@
+#include <chrono>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <sched.h>
 #include "NTRU.h"
 #include "NoiseModel.h"
 #ifdef ENABLE_PROFILE
@@ -87,8 +90,8 @@ void bitid_stats(const std::string& prefix, const NoiseStats& s)
     bitid_f(prefix + ".max", s.max_abs());
 }
 
-// CIPHERTEXT_HASH of a bootstrapped ciphertext (and its BITID line)
-void print_ciphertext_hash(const Poly& bs)
+// CIPHERTEXT_HASH of a bootstrapped ciphertext (and its BITID line); returns the hash
+uint64_t print_ciphertext_hash(const Poly& bs)
 {
     CoeffHash hash;
     hash.add(bs);
@@ -96,6 +99,101 @@ void print_ciphertext_hash(const Poly& bs)
     char hex[17];
     snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash.h));
     bitid_s("ciphertext_hash", hex);
+    return hash.h;
+}
+
+
+//---------------------------
+//   R4-5: threads (report lines and timing only: nothing here enters a BITID, CIPHERTEXT_HASH or
+//   FAILURE_HASH line, which must not depend on the thread count, the schedule or timing)
+//---------------------------
+
+// CPU time of the whole process so far (all threads, including the time OpenMP threads spin while
+// they wait), in microseconds
+double process_cpu_us()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec)*1e6 + static_cast<double>(ts.tv_nsec)*1e-3;
+}
+
+// CPUs this process may run on (sched_getaffinity), 0 if unknown
+int affinity_cpus()
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if( sched_getaffinity(0, sizeof(set), &set)!=0 ) return 0;
+    return CPU_COUNT(&set);
+}
+
+std::string env_or(const char* name, const char* fallback)
+{
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(name) + "=" + v : std::string(name) + " " + fallback;
+}
+
+std::string mib(size_t bytes)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes)/(1024.0*1024.0));
+    return buf;
+}
+
+// The "threads:" lines of the BOOTSTRAP and FAILURE_PROBABILITY reports: the thread count of this
+// run's bootstraps and where it came from, the schedule, how the stages are divided, the OpenMP
+// placement variables and the affinity mask, and the memory of the bootstrap context. The context is
+// sized here (prepare_context), so the bootstraps that follow allocate nothing.
+void print_threads_report(AmortizedScheme& scheme)
+{
+    BootContext& ctx = scheme.context();
+    scheme.prepare_context(ctx);
+    const par::ThreadDefaults d = par::thread_defaults();
+    const int T = ctx.team();
+    const std::string from = (ctx.threads==d.threads) ? d.threads_from : "set by the program";
+
+    std::string layers;
+#if defined(LEGACY_BOOTSTRAP)
+    layers = T>1 ? "the original blind rotation stays serial; the external key switch in " + std::to_string(ctx.ks_owners()) + " index ranges"
+                 : "serial";
+#else
+    if( T<=1 ) {
+  #if defined(BLIND_ROTATION_P2)
+        layers = "one owner: every P2 layer runs whole classes (the serial loop)";
+  #else
+        layers = "one owner: every stage runs its rows in order (the serial loop)";
+  #endif
+    } else {
+        const bool dyn = ctx.sched==par::Sched::Dynamic;
+  #if defined(BLIND_ROTATION_P2)
+        std::string pc, sp;
+        for( const auto* p : scheme.p2_plans(ctx) ) {
+            pc += (pc.empty() ? "" : "/") + std::to_string(p->pieces.size());
+            sp += (sp.empty() ? "" : "/") + std::to_string(p->seams);
+        }
+        layers = "P2 layers in " + std::to_string(ctx.owners()) + " owners (" + (dyn ? "4 per thread, dealt one at a time" : "one per thread")
+               + "): pieces per layer " + pc + ", split " + sp + "; ";
+  #endif
+        layers += std::string("rows ") + (dyn ? "in chunks of " + std::to_string(par::kRowChunk) + " dealt one at a time" : "in one range per thread")
+                + "; external key switch in " + std::to_string(ctx.ks_owners()) + " index ranges";
+    }
+#endif
+    if( T<=1 ) {
+        // the schedule does not matter for one thread (only mentioned when the variable is set)
+        const bool set = std::getenv("NTRU_THREAD_SCHED") && *std::getenv("NTRU_THREAD_SCHED");
+        printf("  threads: 1 (%s%s%s): %s\n", from.c_str(), set ? "; " : "", set ? d.sched_from.c_str() : "", layers.c_str());
+    } else {
+        printf("  threads: %d (%s), schedule %s (%s): %s\n", T, from.c_str(), par::sched_name(ctx.sched), d.sched_from.c_str(), layers.c_str());
+    }
+
+    const int cpus = affinity_cpus();
+    const size_t wn = std::max<size_t>(1, ctx.ws.size());
+    printf("    %s, %s, affinity %d CPU%s; context: workspaces %zu x %s, arrays %s, seams %s\n",
+           env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), cpus, cpus==1 ? "" : "s",
+           ctx.ws.size(), mib(ctx.workspace_bytes()/wn).c_str(), mib(ctx.array_bytes()).c_str(), mib(ctx.seam_bytes()).c_str());
+    if( cpus>0 && T>cpus ) {
+        printf("  %sWARNING: %d threads on %d CPU%s: oversubscribed threads are slow (try OMP_WAIT_POLICY=passive, or fewer threads)%s\n",
+               RED, T, cpus, cpus==1 ? "" : "s", RESET);
+    }
 }
 
 
@@ -414,6 +512,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     if( tk_b>0 ) snprintf(tk_txt, sizeof(tk_txt), "two-key KSK %.2f MiB, ", tk_b/MiB);
     printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, %skeys %.2f MiB\n",
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, tk_txt, (bsk_b+aut_b+ksk_b+tk_b)/MiB);
+    print_threads_report(scheme);   // R4-5
 
     double E_build = 0;
     auto model = build_model(scheme, &E_build);
@@ -581,6 +680,87 @@ void print_parameter_report(AmortizedScheme& scheme)
 }
 
 
+#ifdef BENCH_THREADS_LIST
+// R4-5, cmake -DBENCH_THREADS=t1,t2,...: the bootstrap of this run (same keys, same input) for every
+// listed thread count, interleaved round by round for BENCH_ITERS rounds (each round runs every count
+// once, in the listed order), then one row per count: latency mean / sd / min / max, amortized,
+// throughput, core-time per message (T x latency / n), speed-up and efficiency against T = 1 (or the
+// first entry). The counts are explicit: OMP_NUM_THREADS does not change them. Every output is compared
+// with this run's CIPHERTEXT_HASH. Timing only: nothing here enters a BITID line.
+template <class Boot>
+void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
+{
+    const std::vector<int> Ts = { BENCH_THREADS_LIST };
+    const int T_run = scheme.threads();
+    std::string list;
+    for( int T : Ts ) list += (list.empty() ? "" : ",") + std::to_string(T);
+    const par::ThreadDefaults d = par::thread_defaults();
+    printf("\n%sThread sweep (BENCH_THREADS=%s): schedule %s (%s), %d round%s, thread counts interleaved, same keys and input%s\n",
+           BOLD_WHITE, list.c_str(), par::sched_name(scheme.schedule()), d.sched_from.c_str(), iter, iter==1 ? "" : "s", RESET);
+    printf("  %s, %s, affinity %d CPUs\n", env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), affinity_cpus());
+
+    // every count's context is sized before anything is timed (a count's first bootstrap then allocates nothing)
+    for( int T : Ts ) {
+        scheme.set_threads(T);
+        scheme.prepare_context(scheme.context());
+    }
+    const size_t C = Ts.size();
+    std::vector<std::vector<double>> lat(C);
+    std::vector<int> team(C, 0);
+    std::vector<std::string> differ;
+    for( int r=0; r<iter; r++ ) {
+        for( size_t c=0; c<C; c++ ) {
+            scheme.set_threads(Ts[c]);
+            const auto t0 = std::chrono::steady_clock::now();
+            const Poly out = boot();
+            const auto t1 = std::chrono::steady_clock::now();
+            lat[c].push_back(std::chrono::duration<double, std::micro>(t1-t0).count());
+            team[c] = std::max(team[c], scheme.context().last_team);
+            CoeffHash h;
+            h.add(out);
+            if( h.h!=ref_hash ) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "T=%d round %d: %016llx", Ts[c], r+1, static_cast<unsigned long long>(h.h));
+                differ.push_back(buf);
+            }
+        }
+    }
+    scheme.set_threads(T_run);
+
+    size_t ref = 0;   // the T = 1 entry, else the first
+    for( size_t c=0; c<C; c++ ) if( Ts[c]==1 ) { ref = c; break; }
+    auto mean_of = [](const std::vector<double>& v) { double s = 0; for( double x : v ) s += x; return s/static_cast<double>(v.size()); };
+    const double ref_mean = mean_of(lat[ref]);
+    printf("  %-8s | %10s %9s %10s %10s | %12s | %12s | %12s | %8s | %10s\n", "T (team)", "latency ms", "sd", "min", "max",
+           "amortized ms", "messages/s", "core-time ms", "speed-up", "efficiency");
+    for( size_t c=0; c<C; c++ ) {
+        const double m = mean_of(lat[c]);
+        double v = 0, lo = lat[c][0], hi = lat[c][0];
+        for( double x : lat[c] ) { v += (x-m)*(x-m); lo = std::min(lo, x); hi = std::max(hi, x); }
+        const double sd = std::sqrt(v/static_cast<double>(lat[c].size()));
+        const double sp = ref_mean/m;
+        char tt[32];
+        if( team[c]!=Ts[c] ) snprintf(tt, sizeof(tt), "%d (%d)", Ts[c], team[c]);
+        else                 snprintf(tt, sizeof(tt), "%d", Ts[c]);
+        printf("  %-8s | %10.1f %9.1f %10.1f %10.1f | %12.4f | %12.1f | %12.4f | %8.2f | %10.2f\n", tt, m/1000.0, sd/1000.0,
+               lo/1000.0, hi/1000.0, m/n/1000.0, static_cast<double>(n)/(m*1e-6), Ts[c]*m/n/1000.0, sp,
+               sp*static_cast<double>(Ts[ref])/static_cast<double>(Ts[c]));
+    }
+    printf("  (latency per bootstrap of n = %lu messages; amortized = latency / n; core-time = T x latency / n; speed-up and "
+           "efficiency against T = %d%s; team = the actual OpenMP team when it differs from T)\n",
+           n, Ts[ref], Ts[ref]==1 ? "" : ", the first entry (no T = 1 in the list)");
+    if( differ.empty() ) {
+        printf("%sciphertexts identical across thread counts: yes (hash %016llx = CIPHERTEXT_HASH, %zu bootstraps)%s\n", GREEN,
+               static_cast<unsigned long long>(ref_hash), C*static_cast<size_t>(iter), RESET);
+    } else {
+        printf("%sciphertexts identical across thread counts: NO (CIPHERTEXT_HASH %016llx;", RED, static_cast<unsigned long long>(ref_hash));
+        for( const auto& s : differ ) printf(" %s;", s.c_str());
+        printf(")%s\n", RESET);
+    }
+}
+#endif
+
+
 //---------------------------
 //   Bootstrapping (amorted)
 //---------------------------
@@ -652,19 +832,26 @@ void benchmark_amortized_bootstrapping()
     prof::reset();
 #endif
 
+    // the bootstrap this run times (the R4-5 thread sweep repeats it with the same keys and input)
+    auto boot = [&]() {
+#if MSG_BITS > 1
+        return scheme.bootstrapping_lut(out, lut);
+#else
+        return scheme.bootstrapping(out);
+#endif
+    };
+
     std::vector<double> t_iter;
+    const double cpu0 = process_cpu_us();
     auto t5 = timer.GetElapsedMicroseconds();
     for( size_t i=0; i<iter; i++ ) {
         auto s = timer.GetElapsedMicroseconds();
-#if MSG_BITS > 1
-        bs = scheme.bootstrapping_lut(out, lut);
-#else
-        bs = scheme.bootstrapping(out);
-#endif
+        bs = boot();
         t_iter.push_back(static_cast<double>(timer.GetElapsedMicroseconds()-s));
     }
     auto t6 = timer.GetElapsedMicroseconds();
-    print_ciphertext_hash(bs);
+    const double t_cpu = process_cpu_us() - cpu0;
+    const uint64_t bs_hash = print_ciphertext_hash(bs);
 
 #if MSG_BITS > 1
     auto res = scheme.decrypt_msg(bs, MSG_P);
@@ -706,6 +893,17 @@ void benchmark_amortized_bootstrapping()
         printf("  %-18s | %12.2f | %12.4f   (std %.4f ms, min %.4f, max %.4f over %d runs)\n", "Amortized (stats)",
                m1/n, m1/n/1000.0, sd/n/1000.0, lo/n/1000.0, hi/n/1000.0, iter);
     }
+    {
+        // R4-5: messages per second, core-time per message (threads x latency / n: the number to set
+        // against single-thread results) and the process CPU time per message (all threads, waiting included)
+        const int T = scheme.context().team();
+        const double core = static_cast<double>(T)*t_bs/(static_cast<double>(n)*iter);
+        const double cpu  = t_cpu/(static_cast<double>(n)*iter);
+        printf("  %-18s | %12.1f messages/s (n x %d runs / wall time)\n", "Throughput", static_cast<double>(n)*iter/(t_bs*1e-6), iter);
+        printf("  %-18s | %12.2f | %12.4f   (T x latency / n, T = %d thread%s)\n", "Core-time / msg", core, core/1000.0, T, T==1 ? "" : "s");
+        printf("  %-18s | %12.2f | %12.4f   (process CPU time / (n x %d runs), waiting threads included)\n", "CPU time / msg",
+               cpu, cpu/1000.0, iter);
+    }
 
 #ifdef ENABLE_PROFILE
     uint64_t ep_total = scheme.get_ep_count()       / iter;
@@ -728,6 +926,12 @@ void benchmark_amortized_bootstrapping()
     printf("%s%-20s%s : %s%s%s\n", BOLD_WHITE, "Verification", RESET, is_passed ? GREEN : RED, is_passed ? "✔ PASS" : "✘ FAIL", RESET);
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);
     bitid_u("verification", is_passed ? 1 : 0);
+
+#ifdef BENCH_THREADS_LIST
+    thread_sweep(scheme, boot, bs_hash);
+#else
+    (void)bs_hash;
+#endif
 }
 
 
@@ -1385,6 +1589,18 @@ void measure_amortized(AmortizedScheme& scheme) {
            bsk_total, bsk_total / 1024.0 / 1024.0);
     printf("  All keys       : %10zu bytes = %8.2f MB\n",
            total, total / 1024.0 / 1024.0);
+
+    // R4-5: the bootstrap context (not keys): per-thread workspaces, the accumulator arrays with the
+    // finalize rows and key-switch partial sums, and the seam rows of the split pieces
+    BootContext& ctx = scheme.context();
+    scheme.prepare_context(ctx);
+    const size_t ws_b = ctx.workspace_bytes(), arr_b = ctx.array_bytes(), seam_b = ctx.seam_bytes();
+    printf("  Context (%d thread%s, schedule %s):\n", ctx.team(), ctx.team()==1 ? "" : "s", par::sched_name(ctx.sched));
+    printf("    workspaces   : %10zu bytes = %8.2f MB (%zu x %.3f MB)\n", ws_b, ws_b / 1024.0 / 1024.0, ctx.ws.size(),
+           ctx.ws.empty() ? 0.0 : static_cast<double>(ws_b)/static_cast<double>(ctx.ws.size()) / 1024.0 / 1024.0);
+    printf("    arrays       : %10zu bytes = %8.2f MB (accumulators, finalize rows, key-switch partial sums)\n", arr_b, arr_b / 1024.0 / 1024.0);
+    printf("    seams        : %10zu bytes = %8.2f MB\n", seam_b, seam_b / 1024.0 / 1024.0);
+    printf("    total        : %10zu bytes = %8.2f MB\n", ws_b+arr_b+seam_b, (ws_b+arr_b+seam_b) / 1024.0 / 1024.0);
 }
 
 void run_size_amortized_measurement() {

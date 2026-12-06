@@ -1346,6 +1346,65 @@ inline void test_raised_ks()
 // differ), so the earlier groups draw what they always drew. The owners are simulated
 // (BootContext::plan_owners, plan_reverse): one thread runs the P owners one after the other,
 // forward or reversed, which exercises every piece, seam and fix-up of the P-owner plan in any build.
+// OpenMP builds (THREADS >= 2, not ENABLE_PROFILE) add real teams: T = 2, 3, 4 threads under both
+// schedules, with the default owners (4T dynamic, T static) and with forced owners, and the tests
+// T6 (end to end), T8 (a layer inside an active outer region) and T9 (an exception inside a region).
+// T6 draws keys and inputs from the samplers too (after every earlier group, as T5).
+
+// one way of running a stage: T threads (1: none), the schedule, forced owners P (0: the context's
+// own) and reversed owner order
+struct ThreadCase {
+    int T = 1;
+    par::Sched sched = par::Sched::Dynamic;
+    int P = 0;
+    bool rev = false;
+};
+
+inline void apply_case(BootContext& ctx, const ThreadCase& c)
+{
+    ctx.set_threads(c.T);
+    ctx.sched = c.sched;
+    ctx.plan_owners = c.P;
+    ctx.plan_reverse = c.rev;
+}
+
+inline std::string case_name(const ThreadCase& c)
+{
+    std::string s = "T=" + std::to_string(c.T);
+    if( c.T>1 ) s += std::string(" ") + par::sched_name(c.sched);
+    if( c.P ) s += " P=" + std::to_string(c.P);
+    if( c.rev ) s += " reversed";
+    return s;
+}
+
+// simulated owners P in Ps (forward and reversed, one thread); in OpenMP builds also real teams
+// T = 2, 3, 4 under both schedules with the default owners and with P = `forced` owners, and T = 4
+// dynamic with P = `many` owners reversed
+inline std::vector<ThreadCase> thread_cases(const std::vector<int>& Ps, int forced, int many)
+{
+    std::vector<ThreadCase> cs;
+    for( int P : Ps ) for( int rev=0; rev<2; rev++ ) cs.push_back({ 1, par::Sched::Dynamic, P, rev==1 });
+    if( par::threads_enabled() ) {
+        for( int T : { 2, 3, 4 } ) {
+            for( par::Sched s : { par::Sched::Dynamic, par::Sched::Static } ) {
+                cs.push_back({ T, s, 0, false });
+                cs.push_back({ T, s, forced, false });
+            }
+        }
+        cs.push_back({ 4, par::Sched::Dynamic, many, true });
+    }
+    return cs;
+}
+
+// text for the check lines: which real teams ran (OpenMP builds), and the largest actual team seen
+inline std::string real_teams_note(int largest)
+{
+    if( !par::threads_enabled() ) {
+        return par::openmp_build() ? "; real teams: none (ENABLE_PROFILE build: one thread)" : "; real teams: none (serial build)";
+    }
+    return "; real teams T = 2, 3, 4 x dynamic/static (default owners and forced owners), T = 4 with many owners reversed: largest actual team "
+           + std::to_string(largest);
+}
 
 // rows mod Q in the form of the keys: NTT values only (no coefficients)
 inline std::vector<Poly> random_ntt_rows(size_t rows, std::mt19937_64& gen)
@@ -1458,7 +1517,7 @@ inline void test_threads_planner()
 // fewest sources per class, M = 4 or 8) on random arrays and keys, K_0 stored and derived
 inline void test_threads_layers(AmortizedScheme& scheme)
 {
-    printf("  [threads] T2/T3: P2 layers run as pieces (simulated owners) == the 7010691 layer bodies\n");
+    printf("  [threads] T2/T3: P2 layers run as pieces (simulated owners; real teams in OpenMP builds) == the 7010691 layer bodies\n");
     std::mt19937_64 gen(43);
     const size_t L = scheme.gadget_Q.L;
     intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
@@ -1477,6 +1536,7 @@ inline void test_threads_layers(AmortizedScheme& scheme)
         const size_t M = n/w;
         const size_t A = par::layer_align(AmortizedScheme::kBlockS, 4, M);
         const std::vector<int> Ps = { 1, 3, 7, 64, static_cast<int>(n/A) };
+        const auto cases = thread_cases(Ps, 7, static_cast<int>(n/A));
         for( int derived=0; derived<2; derived++ ) {
             const auto key = random_p2_layer(layer, L, derived==1, gen);
             std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
@@ -1484,25 +1544,25 @@ inline void test_threads_layers(AmortizedScheme& scheme)
             else           scheme.p2_layer2_ref(ref.data(), layer, key);
             bool ok = true;
             size_t most = 0;
+            int largest = 0;
             std::string bad;
-            for( int P : Ps ) {
-                for( int rev=0; rev<2; rev++ ) {
-                    BootContext ctx;
-                    ctx.plan_owners = P;
-                    ctx.plan_reverse = (rev==1);
-                    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
-                    if( layer==0 ) scheme.p2_layer0(ctx, work.data(), scaled, key);
-                    else           scheme.p2_layer2(ctx, work.data(), layer, key);
-                    const bool same = std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
-                    if( !same && bad.empty() ) bad = " (first difference: P=" + std::to_string(P) + (rev ? " reversed)" : ")");
-                    ok &= same;
-                    if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
-                }
+            for( const auto& c : cases ) {
+                BootContext ctx;
+                apply_case(ctx, c);
+                std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                if( layer==0 ) scheme.p2_layer0(ctx, work.data(), scaled, key);
+                else           scheme.p2_layer2(ctx, work.data(), layer, key);
+                const bool same = std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                if( !same && bad.empty() ) bad = " (first difference: " + case_name(c) + ")";
+                ok &= same;
+                if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                largest = std::max(largest, ctx.last_team);
             }
-            char msg[320];
+            char msg[640];
             snprintf(msg, sizeof(msg), "%slayer %zu (w=%zu, M=%zu, A=%zu), K_0 %s: P = 1, 3, 7, 64, %zu owners, forward and reversed "
-                     "(up to %zu split pieces): memcmp-equal to p2_layer%s_ref%s", layer<scheme.p2_layers2() ? "" : "T3: ",
-                     layer, w, M, A, derived ? "derived" : "stored", n/A, most, layer==0 ? "0" : "2", bad.c_str());
+                     "(up to %zu split pieces)%s: memcmp-equal to p2_layer%s_ref%s", layer<scheme.p2_layers2() ? "" : "T3: ",
+                     layer, w, M, A, derived ? "derived" : "stored", n/A, most, real_teams_note(largest).c_str(),
+                     layer==0 ? "0" : "2", bad.c_str());
             check(ok, msg);
         }
     }
@@ -1512,7 +1572,7 @@ inline void test_threads_layers(AmortizedScheme& scheme)
 // 1-bit layer of P2 (out of place), by contiguous row ranges
 inline void test_threads_rows(AmortizedScheme& scheme)
 {
-    printf("  [threads] T4: sign step, CMux layers and the odd 1-bit layer by row ranges == the 7010691 bodies\n");
+    printf("  [threads] T4: sign step, CMux layers and the odd 1-bit layer by row ranges (simulated; real teams in OpenMP builds) == the 7010691 bodies\n");
     std::mt19937_64 gen(47);
     const auto bsk = random_ntt_rows(scheme.gadget_Q.L, gen);
     const auto ksk = random_ntt_rows(scheme.gadget_aut.L, gen);
@@ -1521,88 +1581,91 @@ inline void test_threads_rows(AmortizedScheme& scheme)
     Poly scaled(n, q);
     for( size_t s=0; s<n; s++ ) scaled[s] = (s%97==5) ? 0 : gen() % (2*N);   // some zero exponents: the skip rule
     const std::vector<int> Ps = { 1, 2, 3, 7, 64 };
-    char msg[320];
+    const auto cases = thread_cases(Ps, 7, 64);
+    char msg[640];
+    int largest = 0;
 
     std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
     scheme.sign_rotate_ntt_ref(ref.data(), scaled, bsk);
     bool ok = true;
-    for( int P : Ps ) {
-        for( int rev=0; rev<2; rev++ ) {
-            BootContext ctx;
-            ctx.plan_owners = P;
-            ctx.plan_reverse = (rev==1);
-            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
-            scheme.sign_rotate_ntt(ctx, work.data(), scaled, bsk);
-            ok &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
-        }
+    for( const auto& c : cases ) {
+        BootContext ctx;
+        apply_case(ctx, c);
+        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+        scheme.sign_rotate_ntt(ctx, work.data(), scaled, bsk);
+        ok &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+        largest = std::max(largest, ctx.last_team);
     }
-    check(ok, "sign step: P = 1, 2, 3, 7, 64 row ranges, forward and reversed (zero exponents skipped): memcmp-equal to sign_rotate_ntt_ref");
+    snprintf(msg, sizeof(msg), "sign step: P = 1, 2, 3, 7, 64 row ranges, forward and reversed (zero exponents skipped)%s: memcmp-equal "
+             "to sign_rotate_ntt_ref", real_teams_note(largest).c_str());
+    check(ok, msg);
 
     auto cmux_ok = [&](size_t rot) {
         scheme.cmux_layer_ntt_ref(src.data(), ref.data(), rot, bsk, ksk);
         bool same = true;
-        for( int P : Ps ) {
-            for( int rev=0; rev<2; rev++ ) {
-                BootContext ctx;
-                ctx.plan_owners = P;
-                ctx.plan_reverse = (rev==1);
-                std::memset(work.data(), 0, n*N*sizeof(uint64_t));
-                scheme.cmux_layer_ntt(ctx, src.data(), work.data(), rot, bsk, ksk);
-                same &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
-            }
+        largest = 0;
+        for( const auto& c : cases ) {
+            BootContext ctx;
+            apply_case(ctx, c);
+            std::memset(work.data(), 0, n*N*sizeof(uint64_t));
+            scheme.cmux_layer_ntt(ctx, src.data(), work.data(), rot, bsk, ksk);
+            same &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+            largest = std::max(largest, ctx.last_team);
         }
         return same;
     };
     ok = true;
     for( size_t i=0; i+1<l_pos; i++ ) ok &= cmux_ok(size_t(1) << i);
     snprintf(msg, sizeof(msg), "CMux layers rot = 1 .. 2^%zu (P0 path; rows j < rot through ksk_aut): P = 1, 2, 3, 7, 64 row ranges, "
-             "forward and reversed: memcmp-equal to cmux_layer_ntt_ref", l_pos-2);
+             "forward and reversed%s: memcmp-equal to cmux_layer_ntt_ref", l_pos-2, real_teams_note(largest).c_str());
     check(ok, msg);
+    ok = cmux_ok(size_t(1) << (l_pos-1));
     snprintf(msg, sizeof(msg), "CMux layer rot = 2^%zu, the last P0 layer and the odd 1-bit P2 layer: P = 1, 2, 3, 7, 64 row ranges, "
-             "forward and reversed: memcmp-equal to cmux_layer_ntt_ref", l_pos-1);
-    check(cmux_ok(size_t(1) << (l_pos-1)), msg);
+             "forward and reversed%s: memcmp-equal to cmux_layer_ntt_ref", l_pos-1, real_teams_note(largest).c_str());
+    check(ok, msg);
 }
 
 // T5: finalize_ntt (rows) + keySwitching (owner partial sums over the index i < N), at q and at a
 // raised Q'
 inline void test_threads_finalize_ks(AmortizedScheme& scheme)
 {
-    printf("  [threads] T5: finalize_ntt and keySwitching with owner partial sums == the 7010691 bodies and the term-by-term key switch\n");
-    const int Ps[] = { 1, 2, 3, 4, 7 };   // 7 divides neither n nor N
+    printf("  [threads] T5: finalize_ntt and keySwitching with owner partial sums (simulated; real teams in OpenMP builds) == the 7010691 bodies and the term-by-term key switch\n");
+    const std::vector<int> Ps = { 1, 2, 3, 4, 7 };   // 7 divides neither n nor N
+    const auto cases = thread_cases(Ps, 7, 64);
     auto run = [&](AmortizedScheme& s, const char* where) {
         std::mt19937_64 gen(53);
-        char msg[320];
+        char msg[640];
         intel::hexl::AlignedVector64<uint64_t> acc(n*N);
         for( auto& x : acc ) x = gen() % Q;
         const uint64_t offset = (Q+4)/8;
         const Poly ref = s.finalize_ntt_ref(acc.data(), offset);
         bool ok = equal(ref, s.finalize_ntt(acc.data(), offset));
-        for( int P : Ps ) {
-            for( int rev=0; rev<2; rev++ ) {
-                BootContext ctx;
-                ctx.plan_owners = P;
-                ctx.plan_reverse = (rev==1);
-                ok &= equal(ref, s.finalize_ntt(ctx, acc.data(), offset));
-            }
+        int largest = 0;
+        for( const auto& c : cases ) {
+            BootContext ctx;
+            apply_case(ctx, c);
+            ok &= equal(ref, s.finalize_ntt(ctx, acc.data(), offset));
+            largest = std::max(largest, ctx.last_team);
         }
         snprintf(msg, sizeof(msg), "finalize_ntt, key switch at %s = %lu: owners 1, 2, 3, 4, 7 (row ranges and index ranges), forward and "
-                 "reversed, and ctx0: equal to finalize_ntt_ref", where, static_cast<unsigned long>(s.ks_modulus()));
+                 "reversed, and ctx0 (%d thread%s)%s: equal to finalize_ntt_ref", where, static_cast<unsigned long>(s.ks_modulus()),
+                 s.threads(), s.threads()==1 ? "" : "s", real_teams_note(largest).c_str());
         check(ok, msg);
 
         std::vector<Poly> ct;
         for( size_t k=0; k<n; k++ ) ct.push_back(random_poly(N, s.ks_modulus(), gen));
         const Poly ks_ref = s.keySwitching_ref(ct);
         ok = equal(ks_ref, reference_key_switch(s, ct)) && equal(ks_ref, s.keySwitching(ct));
-        for( int P : Ps ) {
-            for( int rev=0; rev<2; rev++ ) {
-                BootContext ctx;
-                ctx.plan_owners = P;
-                ctx.plan_reverse = (rev==1);
-                ok &= equal(ks_ref, s.keySwitching(ct, &ctx));
-            }
+        largest = 0;
+        for( const auto& c : cases ) {
+            BootContext ctx;
+            apply_case(ctx, c);
+            ok &= equal(ks_ref, s.keySwitching(ct, &ctx));
+            largest = std::max(largest, ctx.last_team);
         }
-        snprintf(msg, sizeof(msg), "keySwitching at %s = %lu: owners 1, 2, 3, 4, 7, forward and reversed, and without a context: equal to "
-                 "keySwitching_ref and to the term-by-term version", where, static_cast<unsigned long>(s.ks_modulus()));
+        snprintf(msg, sizeof(msg), "keySwitching at %s = %lu: owners 1, 2, 3, 4, 7, forward and reversed, and without a context%s: equal to "
+                 "keySwitching_ref and to the term-by-term version", where, static_cast<unsigned long>(s.ks_modulus()),
+                 real_teams_note(largest).c_str());
         check(ok, msg);
     };
     run(scheme, "q");
@@ -1615,6 +1678,206 @@ inline void test_threads_finalize_ks(AmortizedScheme& scheme)
     s.gen_gadget_matrix(ks_default_base(28), ks_default_drop(28), acc_gadget_widths, aut_gadget_widths);
     s.gen_ks_key();
     run(s, "Q'");
+}
+
+// T6 (OpenMP builds): whole bootstraps through the public entry points with a context of 1 thread, of
+// 4 threads (dynamic) and of 4 threads (static) give the same ciphertext (hash), and the 1-thread
+// output decrypts correctly: NAND on the P0 and on the P2 path (the main test scheme), and a p = 4
+// table with two keys and the key switch at the raised Q' (the 2^28 table prime, its default gadget,
+// sigma_e = 8, as [ksraise]) on both paths.
+inline void test_threads_end_to_end(AmortizedScheme& scheme)
+{
+    if( !par::threads_enabled() ) {
+        printf("  [threads] T6: [skip] end to end with real teams: %s\n",
+               par::openmp_build() ? "ENABLE_PROFILE build (one thread)" : "serial build (no OpenMP)");
+        return;
+    }
+    printf("  [threads] T6: whole bootstraps at T = 1 and T = 4 (dynamic, static): identical ciphertexts\n");
+    const ThreadCase cs[3] = { { 1, par::Sched::Dynamic, 0, false }, { 4, par::Sched::Dynamic, 0, false }, { 4, par::Sched::Static, 0, false } };
+    char msg[400];
+    // boot(ctx) -> ciphertext; correct(out) -> the 1-thread output decrypts as expected
+    auto compare = [&](const char* what, auto&& boot, auto&& correct) {
+        uint64_t h[3] = { 0, 0, 0 };
+        int team = 0;
+        bool dec = false;
+        for( int c=0; c<3; c++ ) {
+            BootContext ctx;
+            apply_case(ctx, cs[c]);
+            Poly out = boot(ctx);
+            h[c] = hash_words(static_cast<const Poly&>(out).data(), out.size());
+            if( c==0 ) dec = correct(out);
+            else       team = std::max(team, ctx.last_team);
+        }
+        snprintf(msg, sizeof(msg), "%s: T = 1, T = 4 dynamic, T = 4 static (largest actual team %d): ciphertext hashes %016llx %s %016llx %s "
+                 "%016llx; T = 1 output %s", what, team, static_cast<unsigned long long>(h[0]), h[1]==h[0] ? "==" : "!=",
+                 static_cast<unsigned long long>(h[1]), h[2]==h[0] ? "==" : "!=", static_cast<unsigned long long>(h[2]),
+                 dec ? "decrypts correctly" : "DOES NOT DECRYPT");
+        check(h[0]==h[1] && h[0]==h[2] && dec, msg);
+    };
+
+    // NAND on the main test scheme (1-bit keys from keygen, P2 keys from [p2] or made here)
+    {
+        const uint64_t delta_q = (q+2)/4;
+        Poly pt_a = generate_random_binary(n, q);
+        Poly pt_b = generate_random_binary(n, q);
+        auto ct_a = scheme.encrypt(pt_a, delta_q);
+        auto ct_b = scheme.encrypt(pt_b, delta_q);
+        auto ct   = scheme.nand(ct_a, ct_b);
+        auto nand_ok = [&](Poly& out) {
+            Poly f = scheme.get_sk();
+            auto ph = poly_mul(out, f, n, q);
+            bool ok = true;
+            for( size_t i=0; i<n; i++ ) ok &= (((4*static_cast<const Poly&>(ph)[i] + q/2) / q) % 2)==static_cast<uint64_t>((pt_a[i]+pt_b[i])<2 ? 1 : 0);
+            return ok;
+        };
+        compare("P0 path, NAND", [&](BootContext& ctx) { return scheme.bootstrapping_ntt(ctx, ct); }, nand_ok);
+        if( !scheme.has_p2_keys() ) scheme.gen_bs_key_p2((Q+2)/4);
+        compare("P2 path, NAND", [&](BootContext& ctx) { return scheme.bootstrapping_p2(ctx, ct); }, nand_ok);
+    }
+
+    // p = 4 table, two keys, key switch at Q'
+    {
+        const uint64_t p = 4;
+        AmortizedScheme s;
+        keygen_raised(s, p, ks_mod_for_bits(28), ks_default_base(28), ks_default_drop(28), 8.0);
+        s.gen_bs_key_p2((Q+2)/4);
+        const auto lut = s.make_lut({1, 3, 0, 2});
+        Poly m = generate_random_message(n, q, p);
+        auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+        Poly expect(n, q);
+        for( size_t i=0; i<n; i++ ) expect[i] = lut.table[m[i]];
+        auto lut_ok = [&](Poly& out) { return lut_output_check(s, out, expect, p).second==0; };
+        compare("P0 path, p = 4 table, two keys, key switch at Q' = 2^28 prime",
+                [&](BootContext& ctx) { return s.bootstrapping_ntt(ctx, ct, lut); }, lut_ok);
+        compare("P2 path, p = 4 table, two keys, key switch at Q' = 2^28 prime",
+                [&](BootContext& ctx) { return s.bootstrapping_p2(ctx, ct, lut); }, lut_ok);
+    }
+}
+
+// T8: the thread count. set_threads(4) gives 4 threads only where threads are enabled: a serial build
+// (and an ENABLE_PROFILE build) clamps every count to 1, so it never runs part of a plan; elsewhere
+// counts are clamped to 1..kMaxThreads. OpenMP builds: a layer and a row stage called from inside an
+// active outer region (the nested region gets a team of 1 although 4 threads are requested, rule R7)
+// are still exact.
+inline void test_threads_robustness(AmortizedScheme& scheme)
+{
+    printf("  [threads] T8: thread counts are clamped; a stage inside an active outer region is exact\n");
+    char msg[400];
+    const int saved = scheme.threads();
+    scheme.set_threads(4);    const int t4 = scheme.threads();
+    scheme.set_threads(0);    const int t0 = scheme.threads();
+    scheme.set_threads(5000); const int tb = scheme.threads();
+    scheme.set_threads(saved);
+    BootContext ctx;
+    ctx.set_threads(4);
+    const bool en = par::threads_enabled();
+    const bool ok = en ? (t4==4 && t0==1 && tb==par::kMaxThreads && ctx.team()==4) : (t4==1 && t0==1 && tb==1 && ctx.team()==1);
+    snprintf(msg, sizeof(msg), "set_threads(4), (0), (5000) give %d, %d, %d threads (%s), and a context's set_threads(4) a team of %d",
+             t4, t0, tb, en ? "OpenMP build: 4, 1, 1024 expected" : (par::openmp_build() ? "ENABLE_PROFILE build: 1, 1, 1 expected"
+                                                                              : "serial build: 1, 1, 1 expected"), ctx.team());
+    check(ok, msg);
+
+#ifdef _OPENMP
+    if( !en ) return;
+    std::mt19937_64 gen(59);
+    const size_t layer = 1;
+    const auto key = random_p2_layer(layer, scheme.gadget_Q.L, false, gen);
+    const auto bsk = random_ntt_rows(scheme.gadget_Q.L, gen);
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), ref2(n*N), work(n*N), work2(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = gen() % (2*N);
+    std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+    scheme.p2_layer2_ref(ref.data(), layer, key);
+    std::memcpy(ref2.data(), src.data(), n*N*sizeof(uint64_t));
+    scheme.sign_rotate_ntt_ref(ref2.data(), scaled, bsk);
+    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+    std::memcpy(work2.data(), src.data(), n*N*sizeof(uint64_t));
+
+    BootContext c4;
+    c4.set_threads(4);
+    const int levels = omp_get_max_active_levels();
+    omp_set_max_active_levels(1);   // no nested parallelism: the inner regions get a team of 1
+    int outer = 0, inner = 0, inner2 = 0;
+    bool threw = false;
+    PAR_OMP(parallel num_threads(2))
+    {
+        PAR_OMP(single)
+        {
+            outer = omp_get_num_threads();
+            try {
+                scheme.p2_layer2(c4, work.data(), layer, key);
+                inner = c4.last_team;
+                scheme.sign_rotate_ntt(c4, work2.data(), scaled, bsk);
+                inner2 = c4.last_team;
+            } catch( ... ) { threw = true; }
+        }
+    }
+    omp_set_max_active_levels(levels);
+    const bool same = !threw && std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0
+                      && std::memcmp(work2.data(), ref2.data(), n*N*sizeof(uint64_t))==0;
+    snprintf(msg, sizeof(msg), "inside an active region of %d threads, a context of 4 threads (%d owners) runs the 2-bit layer 1 and the sign "
+             "step with actual teams of %d and %d: memcmp-equal to p2_layer2_ref and sign_rotate_ntt_ref%s", outer, c4.owners(), inner,
+             inner2, threw ? " (an exception was thrown)" : "");
+    check(same && (outer<2 || (inner==1 && inner2==1)), msg);
+#endif
+}
+
+// T9: an exception inside a region (a test hook that throws in every piece of a P2 layer) is caught by
+// the thread that throws it and rethrown after the region (no std::terminate): the lowest thread id's
+// (thread 0's under the static schedule, which always gives thread 0 an owner); the context then
+// runs the layer again exactly. Serial builds: simulated owners (thread 0 only).
+inline void test_threads_exceptions(AmortizedScheme& scheme)
+{
+    printf("  [threads] T9: an exception thrown inside a region is rethrown after it\n");
+    std::mt19937_64 gen(61);
+    const size_t layer = 1;
+    const auto key = random_p2_layer(layer, scheme.gadget_Q.L, false, gen);
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+    scheme.p2_layer2_ref(ref.data(), layer, key);
+
+    std::vector<ThreadCase> cases = { { 1, par::Sched::Dynamic, 7, false } };
+    if( par::threads_enabled() ) {
+        cases.push_back({ 4, par::Sched::Dynamic, 0, false });
+        cases.push_back({ 4, par::Sched::Static, 0, false });
+        cases.push_back({ 3, par::Sched::Static, 7, true });
+    }
+    bool ok = true;
+    std::string seen;
+    for( const auto& c : cases ) {
+        BootContext ctx;
+        apply_case(ctx, c);
+        std::vector<char> threw(static_cast<size_t>(std::max(1, ctx.team())), 0);   // written by each thread in its own slot
+        ctx.piece_hook = [&threw](const par::Piece& pc) {
+            const int t = par::thread_id();
+            threw[static_cast<size_t>(t)] = 1;
+            throw std::runtime_error("T9 hook: thread " + std::to_string(t) + " piece r=" + std::to_string(pc.r) + " i0=" + std::to_string(pc.i0));
+        };
+        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+        std::string what;
+        try {
+            scheme.p2_layer2(ctx, work.data(), layer, key);
+        } catch( const std::runtime_error& e ) {
+            what = e.what();
+        }
+        int lowest = -1;
+        for( size_t t=0; t<threw.size(); t++ ) if( threw[t] ) { lowest = static_cast<int>(t); break; }
+        const std::string want = "T9 hook: thread " + std::to_string(lowest) + " ";
+        bool good = lowest>=0 && what.rfind(want, 0)==0;
+        if( c.sched==par::Sched::Static || c.T==1 ) good &= (lowest==0);
+        // the context still works: the same layer without the hook is exact
+        ctx.piece_hook = nullptr;
+        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+        scheme.p2_layer2(ctx, work.data(), layer, key);
+        good &= std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+        ok &= good;
+        seen += (seen.empty() ? "" : "; ") + case_name(c) + ": '" + (what.empty() ? std::string("nothing thrown") : what) + "'";
+    }
+    std::string msg = "a hook throwing in every piece of layer 1: rethrown after the region with the lowest thrower's message "
+                      "(thread 0 under the static schedule), then the layer runs exactly without the hook (" + seen + ")";
+    check(ok, msg.c_str());
 }
 
 //---------------------------
@@ -1665,7 +1928,8 @@ inline int run_all()
         { "lut",    [&]{ test_lut_test_vector(); test_lut_binary(scheme); test_lut_end_to_end(4); } },
         { "twokey", [&]{ test_two_key(); test_two_key_lut(); } },
         { "ksraise", [&]{ test_raised_ks(); } },
-        { "threads", [&]{ test_threads_planner(); test_threads_layers(scheme); test_threads_rows(scheme); test_threads_finalize_ks(scheme); } },
+        { "threads", [&]{ test_threads_planner(); test_threads_layers(scheme); test_threads_rows(scheme); test_threads_finalize_ks(scheme);
+                          test_threads_robustness(scheme); test_threads_exceptions(scheme); test_threads_end_to_end(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
 

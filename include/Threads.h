@@ -18,11 +18,25 @@
 //   serial code: every piece is a whole class, layer 0 included.
 //
 //   Without OpenMP every helper reports one thread (thread 0 of a team of 1).
+//
+//   OpenMP runtime (THREADS >= 2 builds): one parallel region per stage
+//   (BootContext, include/NTRU.h). Inside a region the rules of
+//   design_threads 3.2 hold: one writer per row per stage, whole rows only,
+//   no floating-point or atomic reduction across threads, no random number
+//   (assert_serial), shared Polys through const access only, no exception
+//   leaves a region (guarded, rethrow_first), work dealt over the ACTUAL
+//   team (deal), and no thread-dependent code path.
 //---------------------------------------------------------------------------
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,10 +44,49 @@
 #include <omp.h>
 #endif
 
+// OpenMP directives that vanish without OpenMP (no unknown-pragma warnings in serial builds):
+// PAR_OMP(parallel num_threads(T) if(T>1)) is #pragma omp parallel num_threads(T) if(T>1)
+#ifdef _OPENMP
+#define PAR_PRAGMA_(x) _Pragma(#x)
+#define PAR_OMP(...) PAR_PRAGMA_(omp __VA_ARGS__)
+#else
+#define PAR_OMP(...)
+#endif
+
 namespace par {
 
 // how owners are dealt to threads (OpenMP builds; the output is the same either way)
 enum class Sched : uint8_t { Dynamic, Static };
+
+inline const char* sched_name(Sched s) { return s==Sched::Dynamic ? "dynamic" : "static"; }
+
+// Most threads of one bootstrap: CMake refuses a larger THREADS; OMP_NUM_THREADS and set_threads()
+// are capped here.
+constexpr int kMaxThreads = 1024;
+
+// Rows per unit of the row-parallel stages under the dynamic schedule (P0 sign step and CMux layers,
+// the odd 1-bit P2 layer, the finalize rows): the wrapped CMux rows cost about twice as much, and
+// chunks of 16 rows dealt one at a time absorb that and the machine's noise (design_threads 5.4).
+constexpr size_t kRowChunk = 16;
+
+// true in builds with OpenMP (THREADS >= 2)
+constexpr bool openmp_build() {
+#ifdef _OPENMP
+    return true;
+#else
+    return false;
+#endif
+}
+
+// true where a bootstrap may run on several threads: OpenMP builds without ENABLE_PROFILE (the
+// profile counters are global and not thread-safe, so profiled bootstraps run on one thread)
+constexpr bool threads_enabled() {
+#if defined(_OPENMP) && !defined(ENABLE_PROFILE)
+    return true;
+#else
+    return false;
+#endif
+}
 
 inline int thread_id() {
 #ifdef _OPENMP
@@ -68,6 +121,175 @@ inline bool in_parallel() {
     return false;
 #endif
 }
+
+// Rule R4: no random number is drawn inside a parallel region. The samplers keep static generators
+// (include/Util.h), which are not thread-safe, and the order in which they are called defines the
+// keys of a FIXED_SEED build. Every sampler calls this first; in an OpenMP build a call from inside
+// an active region stops the program (a programming error, never a run-time condition).
+inline void assert_serial(const char* what) {
+#ifdef _OPENMP
+    if( omp_in_parallel() ) {
+        std::fprintf(stderr, "%s: called inside a parallel region (rule R4: random numbers are drawn serially)\n", what);
+        std::abort();
+    }
+#else
+    (void)what;
+#endif
+}
+
+// Rule R6: no exception leaves a parallel region (OpenMP would call std::terminate). A throw inside
+// a region is caught by the thread that throws and kept in its slot (the first one per thread); the
+// slots are sized and cleared before the region, and after it the lowest thread id's exception is
+// rethrown (all slots cleared). The kernels inside a region throw nothing for a configuration the
+// checks before the region accepted: this is the safety net.
+inline void clear_errors(std::vector<std::exception_ptr>& err, size_t T) {
+    if( err.size()<T ) err.resize(T);
+    std::fill(err.begin(), err.end(), nullptr);
+}
+
+template <class F>
+inline void guarded(std::exception_ptr& slot, F&& f) {
+    try { f(); } catch( ... ) { if( !slot ) slot = std::current_exception(); }
+}
+
+inline void rethrow_first(std::vector<std::exception_ptr>& err) {
+    std::exception_ptr first;
+    for( auto& e : err ) {
+        if( e && !first ) first = e;
+        e = nullptr;
+    }
+    if( first ) std::rethrow_exception(first);
+}
+
+// Inside a region (or outside any, as thread 0 of a team of 1): unit(u) for every u in [0, units),
+// dealt over the ACTUAL team (rule R7), dynamically one unit at a time (omp for schedule(dynamic,1)),
+// or statically u = tid, tid + team, ... Each call is guarded (rule R6); after an exception the thread
+// carries on with its other units, so that every thread reaches the barriers that follow. `dynamic`
+// must be the same on every thread of the team.
+template <class F>
+inline void deal(int units, bool dynamic, std::vector<std::exception_ptr>& err, F&& unit)
+{
+    const int tid = thread_id(), team = team_size();
+    std::exception_ptr& slot = err[static_cast<size_t>(tid)];
+    if( dynamic && team>1 ) {
+        PAR_OMP(for schedule(dynamic, 1) nowait)
+        for( int u=0; u<units; u++ ) guarded(slot, [&]{ unit(u); });
+    } else {
+        for( int u=tid; u<units; u+=team ) guarded(slot, [&]{ unit(u); });
+    }
+}
+
+// The thread count and schedule a bootstrap context starts with (AmortizedScheme's ctx0), and where
+// they came from (report wording).
+struct ThreadDefaults {
+    int threads = 1;
+    Sched sched = Sched::Dynamic;
+    int threads_cmake = 1;          // THREADS of the build (NTRU_THREADS; 1 = serial build)
+    std::string threads_from;       // e.g. "THREADS=4; OMP_NUM_THREADS unset"
+    std::string sched_from;         // e.g. "NTRU_THREAD_SCHED unset"
+};
+
+// a positive decimal integer (leading/trailing blanks allowed) at the start of s, up to a comma; 0 if none
+inline long parse_count(const char* s) {
+    if( !s ) return 0;
+    while( *s==' ' || *s=='\t' ) s++;
+    if( !std::isdigit(static_cast<unsigned char>(*s)) ) return 0;
+    long v = 0;
+    while( std::isdigit(static_cast<unsigned char>(*s)) ) {
+        v = v*10 + (*s - '0');
+        if( v>1000000 ) v = 1000000;
+        s++;
+    }
+    while( *s==' ' || *s=='\t' ) s++;
+    return (*s=='\0' || *s==',') ? v : 0;
+}
+
+// R4-5 run-time defaults (design_threads 4.3, 9.2):
+//  - OpenMP builds: OMP_NUM_THREADS (a positive integer, or a list whose first entry counts, as in
+//    OpenMP) overrides THREADS; any other value is ignored (and noted), as libgomp ignores it. The
+//    count is capped at kMaxThreads. ENABLE_PROFILE builds run one thread.
+//  - serial builds: one thread; OMP_NUM_THREADS is ignored (and noted).
+//  - NTRU_THREAD_SCHED = dynamic (default) or static, case-insensitive; any other value is an error.
+inline ThreadDefaults thread_defaults()
+{
+    ThreadDefaults d;
+#ifdef NTRU_THREADS
+    d.threads_cmake = NTRU_THREADS;
+#endif
+    const char* env = std::getenv("OMP_NUM_THREADS");
+    const bool env_set = env && *env;
+    const long env_n = env_set ? parse_count(env) : 0;
+    const std::string env_txt = !env_set ? "OMP_NUM_THREADS unset"
+                              : (env_n>0 ? "OMP_NUM_THREADS=" + std::string(env)
+                                         : "OMP_NUM_THREADS='" + std::string(env) + "' ignored (not a positive integer)");
+    if( !openmp_build() ) {
+        d.threads = 1;
+        d.threads_from = "serial build: THREADS=1, no OpenMP" + std::string(env_set ? "; " + env_txt + (env_n>0 ? " ignored" : "") : "");
+    } else if( !threads_enabled() ) {
+        d.threads = 1;
+        d.threads_from = "ENABLE_PROFILE: profiled bootstraps run on one thread; THREADS=" + std::to_string(d.threads_cmake)
+                       + (env_set ? "; " + env_txt + (env_n>0 ? " ignored" : "") : "");
+    } else if( env_n>0 ) {
+        d.threads = static_cast<int>(std::min<long>(env_n, kMaxThreads));
+        d.threads_from = env_txt + " (overrides THREADS=" + std::to_string(d.threads_cmake) + ")"
+                       + (env_n>kMaxThreads ? ", capped at " + std::to_string(kMaxThreads) : "");
+    } else {
+        d.threads = std::max(1, std::min(d.threads_cmake, kMaxThreads));
+        d.threads_from = "THREADS=" + std::to_string(d.threads_cmake) + "; " + env_txt;
+    }
+
+    // the schedule only matters where threads are enabled; elsewhere the variable is ignored (and noted)
+    const char* s = std::getenv("NTRU_THREAD_SCHED");
+    if( !s || !*s ) {
+        d.sched_from = "NTRU_THREAD_SCHED unset";
+    } else if( !threads_enabled() ) {
+        d.sched_from = "NTRU_THREAD_SCHED=" + std::string(s) + " ignored (" + (openmp_build() ? "ENABLE_PROFILE build" : "serial build") + ")";
+    } else {
+        std::string v(s);
+        for( auto& c : v ) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if( v=="dynamic" )     d.sched = Sched::Dynamic;
+        else if( v=="static" ) d.sched = Sched::Static;
+        else throw std::invalid_argument("NTRU_THREAD_SCHED must be dynamic or static (got '" + std::string(s) + "')");
+        d.sched_from = "NTRU_THREAD_SCHED=" + std::string(s);
+    }
+    return d;
+}
+
+// A 64-byte aligned array of words that is NOT initialised when it is allocated, so that its pages
+// are first touched by the threads that write them (the accumulator arrays: every row is written in
+// full before it is read). Copies are deep. allocate() keeps the array when the size is unchanged.
+class RawArray {
+    uint64_t* p_ = nullptr;
+    size_t n_ = 0;
+    static uint64_t* alloc(size_t words) {
+        if( !words ) return nullptr;
+        const size_t bytes = ((words*sizeof(uint64_t) + 63)/64)*64;
+        void* p = std::aligned_alloc(64, bytes);
+        if( !p ) throw std::bad_alloc();
+        return static_cast<uint64_t*>(p);
+    }
+public:
+    RawArray() = default;
+    ~RawArray() { std::free(p_); }
+    RawArray(const RawArray& o) : p_(alloc(o.n_)), n_(o.n_) { if( n_ ) std::memcpy(p_, o.p_, n_*sizeof(uint64_t)); }
+    RawArray& operator=(const RawArray& o) {
+        if( this!=&o ) { RawArray t(o); std::swap(p_, t.p_); std::swap(n_, t.n_); }
+        return *this;
+    }
+    RawArray(RawArray&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    RawArray& operator=(RawArray&& o) noexcept { std::swap(p_, o.p_); std::swap(n_, o.n_); return *this; }
+
+    void allocate(size_t words) {
+        if( words==n_ ) return;
+        std::free(p_);
+        p_ = nullptr; n_ = 0;
+        p_ = alloc(words);
+        n_ = words;
+    }
+    uint64_t* data() { return p_; }
+    const uint64_t* data() const { return p_; }
+    size_t size() const { return n_; }
+};
 
 // A piece: sources [i0, i1) of residue class r of a layer with w classes of M = n/w sources each
 // (source i of class r is row r + i w).

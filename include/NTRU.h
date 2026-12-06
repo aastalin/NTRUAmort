@@ -34,7 +34,9 @@ bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos);
 // (through const access, rule R5). AmortizedScheme owns ctx0, which every signature without a
 // context uses. Each stage sizes what it needs serially, before it starts (before any parallel
 // region), so nothing is allocated while rows are computed.
-struct ThreadWs {
+// One ThreadWs per thread, 64-byte aligned (its rows are separate aligned allocations; the only
+// field a region writes in place is fin's flags, by the owning thread).
+struct alignas(64) ThreadWs {
     // accumulator ring, N words each: INTT of a source (coeff), decomposition scratch (t), sign-step
     // rows (D, m), automorphism and key-switch rows of a wrapped CMux row (R, KS); dig: digit rows
     // 1..L-1 of the longest accumulator gadget
@@ -51,27 +53,45 @@ struct ThreadWs {
 };
 
 struct BootContext {
-    int threads = 1;                                  // threads of one bootstrap (always 1 without OpenMP)
+    int threads = 1;                                  // threads of one bootstrap (set_threads(): 1 without OpenMP)
     par::Sched sched = par::Sched::Dynamic;           // how owners are dealt to threads (OpenMP builds)
     std::vector<ThreadWs> ws;                         // one per thread
-    intel::hexl::AlignedVector64<uint64_t> acc, buf;  // n x N accumulators; buf only for 1-bit layers (P0 path, odd P2 layer)
+    par::RawArray acc, buf;                           // n x N accumulators; buf only for 1-bit layers (P0 path, odd P2 layer);
+                                                      // not initialised: first touched by the threads that set the rows
     intel::hexl::AlignedVector64<uint64_t> seams;     // head and tail rows of the split pieces of a layer
     std::vector<Poly> res;                            // finalize rows: n accumulators of degree N at q_ks
     std::vector<intel::hexl::AlignedVector64<uint64_t>> ks_part;   // reduced key-switch partial sums, one per owner (n words)
     std::deque<par::LayerPlan> plans;                 // cached layer plans (deque: references stay valid)
     std::vector<std::exception_ptr> err;              // one slot per thread (rule R6, for the parallel regions)
+    int last_team = 0;                                // actual team size of the last region (set by its thread 0)
 
     // tests only (simulated pieces in any build): force P owners, and run the owners in reverse order
     int plan_owners = 0;
     bool plan_reverse = false;
+    // tests only (T9): called before every piece of a P2 layer, on the thread that runs it
+    std::function<void(const par::Piece&)> piece_hook;
 
-    // owners of a stage (layer pieces, row ranges, key-switch index ranges): plan_owners when set;
-    // otherwise 1 for one thread, and 4T (dynamic) or T (static) for T threads
+    // threads of this context's bootstraps: T in 1..kMaxThreads; always 1 without OpenMP and in
+    // ENABLE_PROFILE builds (the profile counters are not thread-safe), so that a serial build never
+    // runs part of a plan
+    void set_threads(int T) {
+        threads = par::threads_enabled() ? std::max(1, std::min(T, par::kMaxThreads)) : 1;
+    }
+    // the team a parallel region of this context asks for (the actual team may be smaller: work is
+    // always dealt over the actual one, rule R7)
+    int team() const { return par::threads_enabled() ? std::max(1, std::min(threads, par::kMaxThreads)) : 1; }
+
+    // owners of a P2 layer: plan_owners when set; otherwise 1 for one thread, and 4T (dynamic) or
+    // T (static) for T threads
     int owners() const {
         if( plan_owners>0 ) return plan_owners;
-        if( threads<=1 ) return 1;
-        return sched==par::Sched::Dynamic ? 4*threads : threads;
+        const int T = team();
+        if( T<=1 ) return 1;
+        return sched==par::Sched::Dynamic ? 4*T : T;
     }
+    // owners of the external key switch (index ranges of i < N, one reduced partial sum each, added in
+    // owner order): plan_owners when set, otherwise one per thread
+    int ks_owners() const { return plan_owners>0 ? plan_owners : team(); }
     // the owner that runs as number oo of P (plan_reverse: the last owner first)
     int owner_at(int oo, int P) const { return plan_reverse ? P-1-oo : oo; }
     // the plan of a layer with shift w and alignment A over the n sources, for owners() owners
@@ -93,6 +113,70 @@ struct BootContext {
     }
     size_t seam_bytes() const { return seams.size()*sizeof(uint64_t); }
 };
+
+namespace par {
+
+// One parallel region of ctx's team (a team of one without OpenMP, in ENABLE_PROFILE builds or for
+// one thread: then the units simply run in order on thread 0). Phase 1: unit1(w, u) for u in
+// [0, units1), dealt dynamically (dynamic = true: omp for schedule(dynamic,1)) or statically over the
+// ACTUAL team (rule R7). Then, only if units2 > 0, a barrier and phase 2: unit2(w, u) for u in
+// [0, units2), dealt statically. w is the ThreadWs of the executing thread. Exceptions are caught by
+// the thread that throws them and the lowest thread id's is rethrown after the region (rule R6).
+// The workspaces (ctx.ws, at least ctx.team() of them) and everything the units write must be sized
+// before the call: nothing is allocated inside a region.
+template <class U1, class U2>
+inline void region(BootContext& ctx, int units1, bool dynamic, U1&& unit1, int units2, U2&& unit2)
+{
+    const int T = ctx.team();
+    if( ctx.ws.size()<static_cast<size_t>(T) ) throw std::logic_error("par::region: the workspaces are not sized for the team");
+    clear_errors(ctx.err, static_cast<size_t>(T));
+    PAR_OMP(parallel num_threads(T) if(T>1))
+    {
+        const int tid = thread_id();
+        ThreadWs& w = ctx.ws[static_cast<size_t>(tid)];
+        if( tid==0 ) ctx.last_team = team_size();
+        deal(units1, dynamic, ctx.err, [&](int u) { unit1(w, u); });
+        if( units2>0 ) {
+            PAR_OMP(barrier)
+            deal(units2, false, ctx.err, [&](int u) { unit2(w, u); });
+        }
+    }
+    rethrow_first(ctx.err);
+}
+
+template <class U1>
+inline void region(BootContext& ctx, int units, bool dynamic, U1&& unit)
+{
+    region(ctx, units, dynamic, std::forward<U1>(unit), 0, [](ThreadWs&, int) {});
+}
+
+// A row-parallel stage over rows [0, total) in one region: rows(w, b, e) for disjoint ranges that
+// cover [0, total). The ranges: ctx.plan_owners contiguous ranges when set (tests; in ctx's dealing
+// order, owner_at), else one range for one thread; with T threads, chunks of kRowChunk rows dealt
+// dynamically (dynamic schedule), or T contiguous ranges dealt statically (static schedule, and always
+// with first_touch: the accumulator arrays are first written by the thread of each range).
+// Every row is computed by the same code whatever the division (rule R2), so the result is too.
+template <class RowFn>
+inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& rows)
+{
+    const int T = ctx.team();
+    const bool dynamic = ctx.sched==Sched::Dynamic && !first_touch;
+    int P = 1;
+    size_t chunk = 0;
+    if( ctx.plan_owners>0 )  P = ctx.plan_owners;
+    else if( T<=1 )          P = 1;
+    else if( dynamic )       { chunk = kRowChunk; P = static_cast<int>((total + chunk - 1)/chunk); }
+    else                     P = T;
+    region(ctx, P, dynamic, [&](ThreadWs& w, int oo) {
+        const int o = ctx.owner_at(oo, P);
+        size_t b, e;
+        if( chunk ) { b = static_cast<size_t>(o)*chunk; e = std::min(total, b + chunk); }
+        else        split_range(total, P, o, b, e);
+        if( b<e ) rows(w, b, e);
+    });
+}
+
+}  // namespace par
 
 
 //---------------------------
@@ -165,6 +249,9 @@ public:
     // the products of the indices i in [i_b, i_e), reduced, into part (n words), with w's key-switch rows
     void ks_partial(ThreadWs& w, const std::vector<Poly>& ct, size_t i_b, size_t i_e, uint64_t* part);
     void prepare_ks(ThreadWs& w) const;   // size w's key-switch rows for the gadget at q_ks
+    // R4-5: ctx's workspaces (one per thread of ctx.team()), their key-switch rows and the partial sums
+    // of ctx.ks_owners() owners, sized serially before the key switch's region
+    void prepare_ks_context(BootContext& ctx) const;
     // R4-5: the 7010691 body of keySwitching() (src/P2_ref.cpp): the bit-exact oracle of the tests
     Poly keySwitching_ref(const std::vector<Poly>& ct);
 
@@ -295,6 +382,11 @@ private:
     void prepare_p2_ws(BootContext& ctx, size_t K) const;                        // P2 layer rows of every thread
     void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
+    // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
+    void init_arrays(BootContext& ctx, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt);
+    // the plan of the first P2 layer / of 2-bit layer m >= 1, with its seam rows sized (serial)
+    const par::LayerPlan& p2_plan0(BootContext& ctx) const;
+    const par::LayerPlan& p2_plan2(BootContext& ctx, size_t layer) const;
     uint64_t* seam_row(BootContext& ctx, const par::Piece& pc, size_t R, bool tail, size_t u) const {
         return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*R + u)*N;
     }
@@ -345,18 +437,23 @@ public:
        the workspace, throw nothing for a configuration the context-level checks accepted, and run on
        any thread. */
     BootContext& context() { return ctx0; }
-    // threads of ctx0's bootstraps; without OpenMP every count is clamped to 1 (a serial build never
-    // runs part of a plan)
-    void set_threads(int T) {
-#ifdef _OPENMP
-        ctx0.threads = (T<1) ? 1 : T;
-#else
-        (void)T; ctx0.threads = 1;
-#endif
-    }
+    // threads of ctx0's bootstraps. ctx0 starts from par::thread_defaults(): THREADS, or OMP_NUM_THREADS
+    // when set (OpenMP builds), and NTRU_THREAD_SCHED. An explicit count is not overridden. Without
+    // OpenMP and in ENABLE_PROFILE builds every count is clamped to 1 (a serial build never runs part
+    // of a plan; the profile counters are not thread-safe).
+    void set_threads(int T) { ctx0.set_threads(T); }
     int threads() const { return ctx0.threads; }
     void set_schedule(par::Sched s) { ctx0.sched = s; }
+    par::Sched schedule() const { return ctx0.sched; }
     void prepare_ws(BootContext& ctx) const;   // accumulator-ring rows of every thread, sized for the gadgets
+    // R4-5: size everything a bootstrap of this build needs in ctx, for ctx's thread count and schedule:
+    // every thread's workspace (accumulator-ring, P2 and key-switch rows), the accumulator arrays, the
+    // finalize rows, the key-switch partial sums, the plans of the P2 layers and their seam rows.
+    // Serial; a bootstrap that follows allocates nothing. The report calls it for its byte counts, the
+    // thread sweep before it times a thread count.
+    void prepare_context(BootContext& ctx);
+    // R4-5: the plans of this build's P2 layers (first layer, then every 2-bit layer) for ctx's owners
+    std::vector<const par::LayerPlan*> p2_plans(BootContext& ctx);
 
     // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
     // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT)

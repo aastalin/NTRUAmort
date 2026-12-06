@@ -428,9 +428,86 @@ if(ENABLE_MEMORY_CHECK)
     add_definitions(-DENABLE_MEMORY_CHECK)
 endif()
 
+# R4-5: threads of one bootstrap. THREADS=1 (default) is the serial build, without OpenMP. THREADS=k
+# (2..1024) builds with OpenMP and runs each bootstrap on k threads; at run time OMP_NUM_THREADS
+# overrides k and NTRU_THREAD_SCHED=dynamic|static picks the schedule (default dynamic). Every output
+# is bit-identical to the serial build for any thread count and schedule (docs/IMPROVEMENTS.md, R4-5).
+# BENCH_THREADS=t1,t2,... (BOOTSTRAP, OpenMP builds): after the usual run, the same bootstrap (same
+# keys, same input) is timed for every listed thread count, interleaved round by round for
+# BENCH_ITERS rounds, and the outputs are compared. Throughput (several bootstraps at once) is
+# measured with separate processes; there is no option for it.
+run_option(THREADS "1")
+if(NOT THREADS MATCHES "^[1-9][0-9]*$" OR THREADS GREATER 1024)
+    message(FATAL_ERROR "THREADS must be an integer in 1..1024 (got '${THREADS}'); 1 is the serial build without OpenMP")
+endif()
+run_option(BENCH_THREADS "")
+if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING" OR SELECTED_FUNC STREQUAL "FAILURE_PROBABILITY" OR SELECTED_FUNC STREQUAL "TEST")
+    set(_func_bootstrap FALSE)
+else()
+    set(_func_bootstrap TRUE)   # BOOTSTRAP, also what an unset or invalid SELECTED_FUNC runs
+endif()
+if(NOT BENCH_THREADS STREQUAL "")
+    if(NOT BENCH_THREADS MATCHES "^[1-9][0-9]*(,[1-9][0-9]*)*$")
+        message(FATAL_ERROR "BENCH_THREADS must be a comma-separated list of positive integers, e.g. 1,2,3,4 (got '${BENCH_THREADS}')")
+    endif()
+    string(REPLACE "," ";" _bench_threads_list "${BENCH_THREADS}")
+    foreach(_t IN LISTS _bench_threads_list)
+        if(_t GREATER 1024)
+            message(FATAL_ERROR "BENCH_THREADS=${BENCH_THREADS}: every entry must be in 1..1024 (got ${_t})")
+        endif()
+    endforeach()
+    if(THREADS LESS 2)
+        message(FATAL_ERROR "BENCH_THREADS=${BENCH_THREADS} needs an OpenMP build: give THREADS=<k>, k >= 2, as well "
+                            "(e.g. -DTHREADS=4 -DBENCH_THREADS=1,2,3,4)")
+    endif()
+    if(ENABLE_PROFILE)
+        message(FATAL_ERROR "BENCH_THREADS with ENABLE_PROFILE: profiled bootstraps run on one thread (the profile counters are "
+                            "not thread-safe), so every entry would time one thread; ENABLE_PROFILE is cached: pass "
+                            "-DENABLE_PROFILE=OFF")
+    endif()
+    if(NOT _func_bootstrap)
+        message(WARNING "BENCH_THREADS only affects SELECTED_FUNC=BOOTSTRAP (this build: ${SELECTED_FUNC}): no thread sweep runs")
+    elseif(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(WARNING "BENCH_THREADS has no effect with ${PARAM}: the native scheme stays serial and has no thread sweep")
+    endif()
+    add_definitions(-DBENCH_THREADS_LIST=${BENCH_THREADS})
+endif()
+if(THREADS GREATER 1)
+    find_package(OpenMP COMPONENTS CXX)
+    if(NOT OpenMP_CXX_FOUND)
+        message(FATAL_ERROR "THREADS=${THREADS} needs OpenMP for C++ (GCC: libgomp; Clang: libomp), which CMake did not find: "
+                            "install it, or build the serial code (THREADS=1, the default)")
+    endif()
+    cmake_host_system_information(RESULT _ncpu QUERY NUMBER_OF_LOGICAL_CORES)
+    if(THREADS GREATER _ncpu)
+        message(WARNING "THREADS=${THREADS} exceeds the ${_ncpu} logical CPUs of this host: oversubscribed threads are slow "
+                        "(OpenMP threads spin while they wait); OMP_NUM_THREADS sets the count at run time")
+    endif()
+    if(LEGACY_BOOTSTRAP)
+        message(WARNING "THREADS with LEGACY_BOOTSTRAP: the original blind rotation stays serial; only its external key switch "
+                        "runs on the threads")
+    endif()
+    if(PARAM IN_LIST CONFIGS_NATIVE)
+        message(WARNING "THREADS with ${PARAM}: the native scheme stays serial")
+    endif()
+    if(ENABLE_PROFILE)
+        message(WARNING "THREADS with ENABLE_PROFILE: the profile counters are not thread-safe, so the profiled bootstraps run "
+                        "on one thread (set_threads() clamps to 1)")
+    endif()
+    add_definitions(-DNTRU_THREADS=${THREADS})
+    message(STATUS "Threads: THREADS=${THREADS} (OpenMP ${OpenMP_CXX_VERSION}; OMP_NUM_THREADS overrides it at run time, "
+                   "NTRU_THREAD_SCHED=dynamic|static) BENCH_THREADS=${BENCH_THREADS}")
+else()
+    message(STATUS "Threads: THREADS=1 (serial build, no OpenMP) BENCH_THREADS=${BENCH_THREADS}")
+endif()
+
 
 include_directories(include)
 add_library(ntru_lib src/NTRU.cpp src/P2.cpp src/P2_ref.cpp)   # P2_ref.cpp: R4-5 reference oracles (tests)
+if(THREADS GREATER 1)
+    # PUBLIC: main.cpp (tests, reports) is compiled with OpenMP too, so _OPENMP is the same in every unit
+    target_link_libraries(ntru_lib PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 target_compile_options(ntru_lib PRIVATE
     -O3

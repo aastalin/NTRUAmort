@@ -8,6 +8,7 @@
 
 void generate_acc_noise(Poly& poly, const NoiseDist& dist)
 {
+    par::assert_serial("generate_acc_noise");   // R4-5, rule R4: no sampler inside a parallel region
     if( dist.kind==NoiseDist::TERNARY ) {
         generate_random_ternary(poly);
         return;
@@ -314,16 +315,14 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct, BootContext* ctx)
     // i in its range of [0, N) (split_range), lazily reduced as before (P0-B), and reduces once; the
     // reduced partial sums are added mod q_ks in owner order. Every reduction is exact, so the result
     // is the canonical sum for any number of owners; one owner is the serial loop, reduction points
-    // included. Without a context (the native scheme) a local workspace serves as the one owner.
+    // included. With T threads there is one owner per thread (ctx->ks_owners()), dealt over the actual
+    // team in one region; each thread sums into its own lazy accumulator (ThreadWs::ks), which
+    // ks_partial() clears for every owner. Without a context (the native scheme) a local workspace
+    // serves as the one owner.
     std::unique_ptr<ThreadWs> local;
-    const int P = ctx ? ctx->owners() : 1;
+    const int P = ctx ? ctx->ks_owners() : 1;
     if( ctx ) {
-        if( ctx->ws.empty() ) ctx->ws.resize(1);
-        for( auto& w : ctx->ws ) prepare_ks(w);
-        if( P>1 ) {
-            if( ctx->ks_part.size()<static_cast<size_t>(P) ) ctx->ks_part.resize(P);
-            for( int o=0; o<P; o++ ) if( ctx->ks_part[o].size()<n ) ctx->ks_part[o].resize(n);
-        }
+        prepare_ks_context(*ctx);
     } else {
         local = std::make_unique<ThreadWs>();
         prepare_ks(*local);
@@ -337,13 +336,12 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct, BootContext* ctx)
     if( P==1 ) {
         ks_partial(w0, ct, 0, N, res_ptr);
     } else {
-        // serial owners (one thread); the OpenMP regions deal them to the team
-        for( int oo=0; oo<P; oo++ ) {
+        par::region(*ctx, P, ctx->sched==par::Sched::Dynamic, [&](ThreadWs& w, int oo) {
             const int o = ctx->owner_at(oo, P);
             size_t i_b, i_e;
             par::split_range(N, P, o, i_b, i_e);
-            ks_partial(w0, ct, i_b, i_e, ctx->ks_part[o].data());
-        }
+            ks_partial(w, ct, i_b, i_e, ctx->ks_part[o].data());
+        });
         PROF_SEG(prof::SEG_MAC);
         for( size_t k=0; k<n; k++ ) {
             uint64_t s = 0;
@@ -369,6 +367,19 @@ void NTRUScheme::prepare_ks(ThreadWs& w) const
 {
     const size_t need = (l_q + 2)*n;
     if( w.ks.size()<need ) w.ks.resize(need);
+}
+
+void NTRUScheme::prepare_ks_context(BootContext& ctx) const
+{
+    const size_t T = static_cast<size_t>(ctx.team());
+    if( ctx.ws.size()<T ) ctx.ws.resize(T);
+    if( ctx.err.size()<T ) ctx.err.resize(T);
+    for( auto& w : ctx.ws ) prepare_ks(w);
+    const int P = ctx.ks_owners();
+    if( P>1 ) {
+        if( ctx.ks_part.size()<static_cast<size_t>(P) ) ctx.ks_part.resize(P);
+        for( int o=0; o<P; o++ ) if( ctx.ks_part[o].size()<n ) ctx.ks_part[o].resize(n);
+    }
 }
 
 // sum_{i in [i_b, i_e)} sum_j NTT(d_ij) * KSK_{i,j}, d_ij the gadget digits of column N-i of ct
@@ -581,7 +592,12 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
     T_ntt.assign(N, 0);
     engine_Q->ComputeForward(T_ntt.data(), static_cast<const Poly&>(T).data(), 1, 1);
 
-    prepare_ws(ctx0);   // thread 0's accumulator-ring rows (the digit rows follow the gadgets when they exist)
+    // R4-5: ctx0 starts with THREADS (or OMP_NUM_THREADS) and NTRU_THREAD_SCHED (one thread without
+    // OpenMP and in ENABLE_PROFILE builds)
+    const par::ThreadDefaults d = par::thread_defaults();
+    ctx0.set_threads(d.threads);
+    ctx0.sched = d.sched;
+    prepare_ws(ctx0);   // every thread's accumulator-ring rows (the digit rows follow the gadgets when they exist)
 }
 
 
@@ -602,7 +618,7 @@ void AmortizedScheme::check_acc_config(const helper::Gadget& g) const
 // gadget_Q and gadget_aut (a scheme before gen_gadget_matrix() has none). Sizes only grow.
 void AmortizedScheme::prepare_ws(BootContext& ctx) const
 {
-    const size_t T = static_cast<size_t>(std::max(1, ctx.threads));
+    const size_t T = static_cast<size_t>(ctx.team());
     if( ctx.ws.size()<T ) ctx.ws.resize(T);
     if( ctx.err.size()<T ) ctx.err.resize(T);
     const size_t L = std::max<size_t>({ gadget_Q.L, gadget_aut.L, size_t(1) });
@@ -612,12 +628,13 @@ void AmortizedScheme::prepare_ws(BootContext& ctx) const
     }
 }
 
-// the n x N accumulator array (and the second one of the 1-bit layers): allocated once per context;
-// every row is written (test vectors, or a full layer) before it is read, so the old contents never matter
+// the n x N accumulator array (and the second one of the 1-bit layers): allocated once per context and
+// not initialised (par::RawArray); every row is written in full (test vectors, or a whole layer) before
+// it is read, so the old contents never matter, and the threads that write a row first touch its pages
 void AmortizedScheme::prepare_arrays(BootContext& ctx, bool need_buf) const
 {
-    if( ctx.acc.size()!=n*N ) ctx.acc.resize(n*N);
-    if( need_buf && ctx.buf.size()!=n*N ) ctx.buf.resize(n*N);
+    ctx.acc.allocate(n*N);
+    if( need_buf ) ctx.buf.allocate(n*N);
 }
 
 // accumulator k starts from tv_ntt, or from tv_wrap_ntt if it wraps (k >= wrap): rows [k_b, k_e)
@@ -625,6 +642,36 @@ void AmortizedScheme::init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uin
                                 size_t k_b, size_t k_e) const
 {
     for( size_t k=k_b; k<k_e; k++ ) std::memcpy(acc + k*N, k<wrap ? tv_ntt : tv_wrap_ntt, N*sizeof(uint64_t));
+}
+
+// R4-5: the test-vector rows of ctx.acc in one region, contiguous row ranges per thread (the parallel
+// first touch of the array; buf is first written by its 1-bit layer, also in parallel)
+void AmortizedScheme::init_arrays(BootContext& ctx, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt)
+{
+    const size_t wrap = first_wrapping_acc();
+    prepare_ws(ctx);
+    uint64_t* acc = ctx.acc.data();
+    par::run_rows(ctx, n, true, [&](ThreadWs&, size_t k_b, size_t k_e) { init_rows(acc, tv_ntt, tv_wrap_ntt, wrap, k_b, k_e); });
+}
+
+// R4-5: everything a bootstrap of this build needs in ctx (see NTRU.h); the same sizing calls as the
+// stages make, so the sizes are the ones a bootstrap reaches, and nothing is allocated afterwards
+void AmortizedScheme::prepare_context(BootContext& ctx)
+{
+    prepare_ws(ctx);
+#if defined(BLIND_ROTATION_P2)
+    if( has_p2_keys() ) {
+        prepare_p2_ws(ctx, 4);
+        p2_plans(ctx);   // sizes the seam rows of every layer
+        prepare_arrays(ctx, p2_has_last());
+    }
+#elif !defined(LEGACY_BOOTSTRAP)
+    prepare_arrays(ctx, true);
+#endif
+#if !defined(LEGACY_BOOTSTRAP)
+    if( ctx.res.size()!=n || ctx.res[0].size()!=N || ctx.res[0].mod()!=q_ks ) ctx.res = create_poly_vector(n, N, q_ks);
+#endif
+    if( gadget_q.L ) prepare_ks_context(ctx);
 }
 
 
@@ -1051,18 +1098,13 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
 
 // ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk): same CMux as sign_rotate(),
 // with the rotations done as products by NTT(X^{+-a}) taken from a table.
-// R4-5: rows are independent and each is updated in place by its owner only; the owners take
-// contiguous row ranges (one owner: the serial loop).
+// R4-5: rows are independent and each is updated in place by its owner only, in one region (row
+// ranges of par::run_rows; one range for one thread: the serial loop).
 void AmortizedScheme::sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
 {
     check_acc_config(gadget_Q);
     prepare_ws(ctx);
-    const int P = ctx.owners();
-    for( int oo=0; oo<P; oo++ ) {
-        size_t k_b, k_e;
-        par::split_range(n, P, ctx.owner_at(oo, P), k_b, k_e);
-        sign_rotate_rows(ctx.ws[0], acc, scaled, bsk, k_b, k_e);
-    }
+    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_rows(w, acc, scaled, bsk, k_b, k_e); });
 }
 
 void AmortizedScheme::sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
@@ -1113,19 +1155,15 @@ void AmortizedScheme::mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf
 }
 
 // buf_j = CMux(bit; ACC_j, ACC_{j-rot}); entries j < rot take KS(aut(ACC_{n-rot+j})) instead.
-// R4-5: out of place (acc is only read), so the rows can be divided among owners in any way.
+// R4-5: out of place (acc is only read), so the rows can be divided among owners in any way; one
+// region per layer (row ranges of par::run_rows).
 void AmortizedScheme::cmux_layer_ntt(BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
 {
     check_acc_config(gadget_Q);
     if( rot ) check_acc_config(gadget_aut);
     prepare_ws(ctx);
-    const int P = ctx.owners();
-    for( int oo=0; oo<P; oo++ ) {
-        size_t j_b, j_e;
-        par::split_range(n, P, ctx.owner_at(oo, P), j_b, j_e);
-        cmux_layer_rows(ctx.ws[0], acc, buf, rot, bsk, ksk, j_b, j_e);
-    }
+    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t j_b, size_t j_e) { cmux_layer_rows(w, acc, buf, rot, bsk, ksk, j_b, j_e); });
 }
 
 void AmortizedScheme::cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
@@ -1179,12 +1217,8 @@ Poly AmortizedScheme::finalize_ntt(BootContext& ctx, const uint64_t* acc, uint64
     // R4-1: the accumulators are switched Q -> q_ks (q, or Q' in raised mode); keySwitching() ends at q
     prepare_ws(ctx);
     if( ctx.res.size()!=n || ctx.res[0].size()!=N || ctx.res[0].mod()!=q_ks ) ctx.res = create_poly_vector(n, N, q_ks);
-    const int P = ctx.owners();
-    for( int oo=0; oo<P; oo++ ) {
-        size_t k_b, k_e;
-        par::split_range(n, P, ctx.owner_at(oo, P), k_b, k_e);
-        finalize_rows(ctx.ws[0], ctx.res, acc, offset, k_b, k_e);
-    }
+    std::vector<Poly>& res = ctx.res;
+    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { finalize_rows(w, res, acc, offset, k_b, k_e); });
     return keySwitching(ctx.res, &ctx);
 }
 
@@ -1219,8 +1253,7 @@ Poly AmortizedScheme::bootstrapping_ntt(BootContext& ctx, Poly& ct, const uint64
     prepare_arrays(ctx, true);
     uint64_t* acc = ctx.acc.data();
     uint64_t* buf = ctx.buf.data();
-    const size_t wrap = first_wrapping_acc();
-    init_rows(acc, tv_ntt, tv_wrap_ntt, wrap, 0, n);
+    init_arrays(ctx, tv_ntt, tv_wrap_ntt);
 
     for( size_t k=0; k<hamming; k++ ) {
         sign_rotate_ntt(ctx, acc, scaled, bsk_sgn[k]);
@@ -1380,6 +1413,7 @@ void AmortizedScheme::gen_two_key_ksk(double sigma_e)
     gadget_2k = helper::init_gadget(2, q, 0);
     sigma_2k = sigma_e;
 
+    par::assert_serial("gen_two_key_ksk");   // R4-5, rule R4
     static std::mt19937_64 gen = make_seeded_rng();
     std::normal_distribution<double> gauss(0.0, sigma_e);
     const int64_t qq = static_cast<int64_t>(q);
