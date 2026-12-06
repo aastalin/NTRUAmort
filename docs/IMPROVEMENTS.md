@@ -255,7 +255,7 @@ python3 scripts/noise_model.py twokey
 - **固定的產生金鑰順序**：`main.cpp` 的 `keygen_amortized()`（BOOTSTRAP、FAILURE_PROBABILITY、MEMORY_CHECK）和測試都走 `include/NTRU.h` 的 `gen_amortized_keys()`，抽亂數的順序和原本相同。
 - **FAILURE_PROBABILITY 的回報**（只多出新的行）：
   - 每組金鑰和合併：樣本數 S、平均 ÷ 模型 σ、r = RMS ÷ 模型 σ、SE = r／√(2S)，以及用這個 build 的 p_fail 公式、代入實測 RMS 算出的 p_fail。
-  - 沒有 `P_FAIL_CLAIM` 時，印「model sanity band」：合併的 r 在 [0.85, 1.05]、每組金鑰的 r 在 [0.80, 1.15]。這只檢查模型有沒有大錯，不能證明 p_fail 達到宣稱值：2 bit 的 p_fail 只對應約 1% 的 σ。
+  - 「model sanity band」（一律印出；沒有 `P_FAIL_CLAIM` 時只有這一項判斷）：合併的 r 在 [0.85, 1.05]、每組金鑰的 r 在 [0.80, 1.15]。這只檢查模型有沒有大錯，不能證明 p_fail 達到宣稱值：2 bit 的 p_fail 只對應約 1% 的 σ。
   - 有 `P_FAIL_CLAIM=c` 時，多印 claim gate：r_max 是這個 build 的 p_fail 公式剛好等於 2^c 時的 r；合併的 r + 2·SE ≤ r_max 才算 PASS；r_k − 2·SE_k > r_max 的金鑰組會被列出。
   - LUT（`MSG_BITS` > 1）：「wrong outputs k of N」，λ = N·p（實測 RMS），以及 Poisson 分佈精確的 95% 區間；λ < 2^-10 時 k 必須是 0。
   - Probe：每個 probe 有名稱、每組金鑰和合併的統計、模型 σ 和 sanity band，由 `print_failure_summary` 印出。原本的 `[two-key switch]` 那一行不變，變成第一個 probe，另外印出每組金鑰的平均和 σ（可以看出每把金鑰的偏移），band 是 [0.95, 1.05]。
