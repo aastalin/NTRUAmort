@@ -129,7 +129,7 @@ public:
     void cmux(std::vector<Poly>& out, Poly& temp, uint64_t ci, const std::vector<Poly>& _bsk0, const std::vector<Poly>& _bsk1);
 
     /* bootstrapping */
-    Poly bootstrapping(Poly& ct);
+    Poly bootstrapping(const Poly& ct);   // reads ct through const access only
 };
 
 
@@ -204,7 +204,7 @@ public:
                            const std::vector<uint32_t>& widths_Q, const std::vector<uint32_t>& widths_aut);
 
     /* accumulator (original implementation, kept as the bit-exact reference) */
-    void sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk);
+    void sign_rotate(std::vector<Poly>& ACC, const Poly& ci, std::vector<Poly>& bsk);
     void mpmul(std::vector<Poly>& ACC, std::vector<std::vector<Poly>>& bsk, std::vector<Poly>& vec, std::vector<Poly>& buf,
                const LegacyLayerHook& layer_hook = {});
 

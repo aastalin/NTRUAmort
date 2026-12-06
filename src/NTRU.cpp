@@ -440,7 +440,7 @@ void NativeScheme::cmux(std::vector<Poly>& out, Poly& temp, uint64_t ci,
 //   Bootstrapping
 //---------------------------
 
-Poly NativeScheme::bootstrapping(Poly& ct)
+Poly NativeScheme::bootstrapping(const Poly& ct)
 {
     Poly scaled(n, q);
     for( size_t i=0; i<n; i++ ) scaled[i] = (ct[i] * 2 * N + q/2) / q;
@@ -650,7 +650,7 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
 //   Accumulator
 //---------------------------
 
-void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, Poly& ci, std::vector<Poly>& bsk)
+void AmortizedScheme::sign_rotate(std::vector<Poly>& ACC, const Poly& ci, std::vector<Poly>& bsk)
 {
     PROF_CAT(prof::CAT_SIGN);
     auto len = ACC.size();
