@@ -1140,6 +1140,9 @@ inline int run_all()
         return t;
     };
     std::vector<std::string> wanted;
+    auto selected = [&](const Group& g) {
+        return wanted.empty() || std::find(wanted.begin(), wanted.end(), lower(g.tag))!=wanted.end();
+    };
     const char* filter = std::getenv("NTRU_TESTS");
     if( filter && *filter ) {
         std::string list = filter;
@@ -1161,13 +1164,20 @@ inline int run_all()
                 return 2;
             }
         }
+        // every selected group is skipped in this build (e.g. [seed] without FIXED_SEED): no check
+        // would run, so say why instead of reporting "0 checks, 0 failed" as a success
+        if( std::none_of(groups.begin(), groups.end(), [&](const Group& g) { return selected(g) && !g.skip; }) ) {
+            printf("NTRU_TESTS=%s: every selected group is skipped in this build:", filter);
+            for( const auto& g : groups ) if( selected(g) ) printf(" [%s] (%s)", g.tag, g.skip);
+            printf("\n");
+            return 2;
+        }
     }
     keygen_amortized(scheme);
 
     std::string skipped;
     for( const auto& g : groups ) {
-        const bool selected = wanted.empty() || std::find(wanted.begin(), wanted.end(), lower(g.tag))!=wanted.end();
-        if( !selected || g.skip ) {
+        if( !selected(g) || g.skip ) {
             skipped += std::string(skipped.empty() ? "" : ", ") + "[" + g.tag + "]" + (g.skip ? std::string(" (") + g.skip + ")" : "");
             continue;
         }
@@ -1179,6 +1189,10 @@ inline int run_all()
     }
 
     printf("\n%d checks, %d failed\n", checks, failures);
+    if( checks==0 ) {   // the groups that ran made no check: not a success
+        printf("no check ran\n");
+        return 2;
+    }
     return failures ? 1 : 0;
 }
 
