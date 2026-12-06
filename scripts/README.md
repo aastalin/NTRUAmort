@@ -136,6 +136,7 @@ Lattice Estimator 的 secret 照常見做法用 `ND.SparseTernary` 建模，固�
 ```sh
 scripts/bitid.sh record OUT    [--quick|--full] [--src DIR] [--build DIR] [--cmake '<-D 選項>'] [--env '<VAR=v ...>'] [--only 名稱[,名稱]]
 scripts/bitid.sh check GOLDEN  [同樣的選項]
+scripts/bitid.sh compare GOLDEN NEW      # 只比對兩份已有的紀錄，不編譯也不執行
 ```
 
 | 選項 | 預設 | 作用 |
@@ -165,6 +166,8 @@ scripts/bitid.sh check GOLDEN  [同樣的選項]
 - 每個設定、每個函式印一行 `PASS`／`FAIL`，以及相同、改變、缺少、新增的行數；golden 檔裡沒有這個設定時印 `NO-GOLDEN`（不算失敗）。
 - 改變或缺少的行會逐行列出，有任何一行就 exit 1。只在新版本出現的行列為「added」，不算失敗。
 - 參數錯誤 exit 2。
+- 新的紀錄裡 build 失敗或 exit code 不是 0 的設定，表格後面會另外列出（兩邊都失敗時比對本身會通過，所以要看這幾行）。
+- `compare` 用同樣的規則比對兩份已有的紀錄，例如參照版本和新版本各自 `record` 的結果，不必再跑一次。
 
 Golden 檔和機器有關（浮點數用 `%.17g` 印出，換 CPU 或編譯器時最後幾位可能不同），所以放在 repo 外面，例如 `/home/user/builds/golden/`；script 不會把紀錄寫進原始碼目錄。
 

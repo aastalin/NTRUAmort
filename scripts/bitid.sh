@@ -4,6 +4,7 @@
 #
 #   bitid.sh record OUT    [--quick|--full] [--src DIR] [--build DIR] [--cmake '<-D options>'] [--env '<VAR=v ...>'] [--only NAME[,NAME]]
 #   bitid.sh check GOLDEN  [same options]
+#   bitid.sh compare GOLDEN NEW   (two existing records, nothing is built or run)
 #
 # Every configuration is configured out of tree with -DFIXED_SEED=7 plus its own options (and the
 # --cmake extras), built (ntru_bench) and run twice: BOOTSTRAP with -DBENCH_ITERS=1, and
@@ -18,14 +19,68 @@ set -o pipefail
 
 SEED=7
 usage() {
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 die() { echo "bitid.sh: error: $*" >&2; exit 2; }
 
+# compare a golden record with a new one: key = every word but the last, value = the last word;
+# a key that repeats gets #2, #3, ... Only the configurations of the new record are compared.
+compare() {   # $1 = golden, $2 = new
+    awk '
+    function kv(line,   n, a, i) {
+        n = split(line, a, " "); KEY = a[1]
+        for (i = 2; i < n; i++) KEY = KEY " " a[i]
+        VAL = a[n]
+    }
+    /^#/ || NF < 3 { next }
+    FNR == NR { kv($0); c = ++gc[KEY]; if (c > 1) KEY = KEY "#" c
+                gv[KEY] = VAL; gk[++gn] = KEY; gcf[$1 " " $2] = 1; next }
+    { kv($0); c = ++nc[KEY]; if (c > 1) KEY = KEY "#" c
+      nv[KEY] = VAL; nk[++nn] = KEY; cf = $1 " " $2
+      if (!(cf in ran)) { ran[cf] = 1; order[++ncf] = cf }
+      if (($3 == "BUILD" && VAL != "ok") || ($3 == "EXIT" && VAL != "0")) note[++nnote] = $0 }
+    END {
+        for (i = 1; i <= gn; i++) {
+            k = gk[i]; split(k, w, " "); cf = w[1] " " w[2]
+            if (!(cf in ran)) { notrun[cf] = 1; continue }
+            if (k in nv) {
+                if (nv[k] == gv[k]) same[cf]++
+                else { changed[cf]++; det[++nd] = sprintf("  changed  %s: %s -> %s", k, gv[k], nv[k]) }
+            } else { missing[cf]++; det[++nd] = sprintf("  missing  %s (golden %s)", k, gv[k]) }
+        }
+        for (i = 1; i <= nn; i++) {
+            k = nk[i]; split(k, w, " "); cf = w[1] " " w[2]
+            if (!(k in gv)) { added[cf]++; add[++na] = sprintf("  added    %s %s", k, nv[k]) }
+        }
+        printf "%-24s %-20s %-9s %6s %8s %8s %6s\n", "CONFIGURATION", "FUNCTION", "STATUS", "same", "changed", "missing", "added"
+        bad = 0
+        for (i = 1; i <= ncf; i++) {
+            cf = order[i]; split(cf, w, " ")
+            st = (cf in gcf) ? ((changed[cf] + missing[cf]) ? "FAIL" : "PASS") : "NO-GOLDEN"
+            if (st == "FAIL") bad = 1
+            printf "%-24s %-20s %-9s %6d %8d %8d %6d\n", w[1], w[2], st, same[cf], changed[cf], missing[cf], added[cf]
+        }
+        for (cf in notrun) printf "(in the golden file, not run here: %s)\n", cf
+        for (i = 1; i <= nnote; i++) printf "(note, new record: %s)\n", note[i]
+        if (nd) { print ""; print "changed or missing lines:"; for (i = 1; i <= nd; i++) print det[i] }
+        if (na) { print ""; print "added lines (not failures):"; for (i = 1; i <= na; i++) print add[i] }
+        print ""
+        print (bad ? "bitid check: FAIL" : "bitid check: PASS")
+        exit bad
+    }' "$1" "$2"
+}
+
 [ $# -ge 2 ] || usage
 MODE=$1; FILE=$2; shift 2
-case "$MODE" in record|check) ;; *) usage ;; esac
+case "$MODE" in record|check|compare) ;; *) usage ;; esac
+if [ "$MODE" = compare ]; then
+    [ $# -eq 1 ] || usage
+    [ -f "$FILE" ] || die "golden file $FILE not found"
+    [ -f "$1" ] || die "record $1 not found"
+    compare "$FILE" "$1"
+    exit
+fi
 
 MATRIX=quick
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -145,51 +200,6 @@ run_matrix() {   # $1 = record file
             echo "exit $rc, $(grep -a -c -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log") lines" >&2
         done
     done
-}
-
-# compare a golden record with a new one: key = every word but the last, value = the last word;
-# a key that repeats gets #2, #3, ... Only the configurations of the new record are compared.
-compare() {   # $1 = golden, $2 = new
-    awk '
-    function kv(line,   n, a, i) {
-        n = split(line, a, " "); KEY = a[1]
-        for (i = 2; i < n; i++) KEY = KEY " " a[i]
-        VAL = a[n]
-    }
-    /^#/ || NF < 3 { next }
-    FNR == NR { kv($0); c = ++gc[KEY]; if (c > 1) KEY = KEY "#" c
-                gv[KEY] = VAL; gk[++gn] = KEY; gcf[$1 " " $2] = 1; next }
-    { kv($0); c = ++nc[KEY]; if (c > 1) KEY = KEY "#" c
-      nv[KEY] = VAL; nk[++nn] = KEY; cf = $1 " " $2
-      if (!(cf in ran)) { ran[cf] = 1; order[++ncf] = cf } }
-    END {
-        for (i = 1; i <= gn; i++) {
-            k = gk[i]; split(k, w, " "); cf = w[1] " " w[2]
-            if (!(cf in ran)) { notrun[cf] = 1; continue }
-            if (k in nv) {
-                if (nv[k] == gv[k]) same[cf]++
-                else { changed[cf]++; det[++nd] = sprintf("  changed  %s: %s -> %s", k, gv[k], nv[k]) }
-            } else { missing[cf]++; det[++nd] = sprintf("  missing  %s (golden %s)", k, gv[k]) }
-        }
-        for (i = 1; i <= nn; i++) {
-            k = nk[i]; split(k, w, " "); cf = w[1] " " w[2]
-            if (!(k in gv)) { added[cf]++; add[++na] = sprintf("  added    %s %s", k, nv[k]) }
-        }
-        printf "%-24s %-20s %-9s %6s %8s %8s %6s\n", "CONFIGURATION", "FUNCTION", "STATUS", "same", "changed", "missing", "added"
-        bad = 0
-        for (i = 1; i <= ncf; i++) {
-            cf = order[i]; split(cf, w, " ")
-            st = (cf in gcf) ? ((changed[cf] + missing[cf]) ? "FAIL" : "PASS") : "NO-GOLDEN"
-            if (st == "FAIL") bad = 1
-            printf "%-24s %-20s %-9s %6d %8d %8d %6d\n", w[1], w[2], st, same[cf], changed[cf], missing[cf], added[cf]
-        }
-        for (cf in notrun) printf "(in the golden file, not run here: %s)\n", cf
-        if (nd) { print ""; print "changed or missing lines:"; for (i = 1; i <= nd; i++) print det[i] }
-        if (na) { print ""; print "added lines (not failures):"; for (i = 1; i <= na; i++) print add[i] }
-        print ""
-        print (bad ? "bitid check: FAIL" : "bitid check: PASS")
-        exit bad
-    }' "$1" "$2"
 }
 
 if [ "$MODE" = record ]; then
