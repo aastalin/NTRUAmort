@@ -360,7 +360,29 @@ n=2048 和 4096 的加速來自 accumulator 從 L5 降到 L4（每個 message �
 - 這幾次只檢查變異數和模型，看不到 2^-120 的尾端：claim gate 的 PASS 表示實測 RMS 加兩個標準誤沒有超過宣稱值對應的 r_max，不代表 p_fail 已經驗證到 2^-120。
 - 正式宣稱前，請照上面的指令用 `FAIL_KEYS=16` 重跑（合併的標準誤約 0.1–0.2%）。
 
-**雜訊模型的 Python 對照** [Mod]：（待 `scripts/noise_model.py` 的 R4-1 部分完成後補上。）
+**雜訊模型的 Python 對照** [Mod]（`scripts/noise_model.py`，用法見 `scripts/README.md` 的「R4-1」一節）：
+- 同一個模型。`Params` 多了 `ks_qbits`、`v_F`，`Params.ks_mod` 從 `include/Param.h` 的 case 行讀 Q′，程式裡沒有第二份表（`--param-h` 可以換檔案）。升高模式下 E_ms、E_ks 換成上面的四項，算術和 `include/NoiseModel.h` 相同，其他公式照舊。沒有新旗標時，`tables`、`eval`、`lut`、`twokey`、`search` 的輸出和 a5be0ac 逐字相同；`selftest` 多了下面的 R4-1 檢查（全部通過），所以它的輸出不再和 a5be0ac 相同（本節最後「驗證」一項說的是 C++ 那個 commit）。
+- 給和 C++ 一樣的選項，`eval` 就印出報表上的數字。對應關係：`-DKS_QBITS=b` 是 `--ks-qbits b`（或 `-D KS_QBITS_OVERRIDE=b`，沒給 `-D KS_BQ_OVERRIDE` 時和 Param.h 一樣用預設 gadget），`-DTWO_KEY=ON` 是 `--two-key`，`-DP_FAIL_CLAIM=c` 是 `--p-fail-claim c`：
+
+```bash
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
+        --ks-qbits 26 --Bq 64 --drop 8 --p2 --msg-bits 2 --two-key --p-fail-claim -120
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_4096 -D ACC_PARAM_VAR8 \
+        -D KS_QBITS_OVERRIDE=27 --p2 --msg-bits 2 --two-key --p-fail-claim -120
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_8192 -D ACC_PARAM_VAR8 \
+        -D KS_QBITS_OVERRIDE=27 --p2 --p2-odd-ksaut --msg-bits 2 --two-key --p-fail-claim -120
+```
+
+| n | Q′ 上的 gadget | σ（P2 模型） | σ_e 上限：2^-122／2^-120／2^-102 | p_fail：σ_e = 1／沒有 switch | E_ms1 + E_ms2 | E_ks：KSK 雜訊 + 捨去位元（佔 E_out） | KSK |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2048 | (64, 3, 8) | 4496.4 | 4.97／7.15／18.34 | 2^-123.9／2^-123.9 | 0.54 + 85.3 | 213,966 + 35,644（1.2%） | 24 MiB |
+| 4096 | (256, 2, 11)，預設 | 8736.2 | 15.40／16.96／28.83 | 2^-132.4／2^-132.5 | 0.55 + 170.7 | 4,578,172 + 2,289,016（9.0%） | 32 MiB |
+| 8192 | (256, 2, 11)，預設 | 25644.8 | 43.82／46.25／67.12 | 2^-143.0／2^-143.0 | 5.07 + 341.3 | 85,043,906 + 21,260,328（16.2%） | 64 MiB |
+
+- 和三份 preset 的 C++ 報表比（這一步重新編譯 b06065f，BOOTSTRAP、`BENCH_ITERS=1`）：每份報表 37 個和模型有關的 `BITID` 值（各 E 項、σ、各個 log2 p_fail、σ_e = 1 時的 p_fail、Q′ 和 gadget、KSK 位元組數），Python 算出的和 `%.17g` 印出的完全相同；只有 σ_e 是二分搜尋，相對差 ≤ 2·10^-16。報表上人看的數字（σ、σ_e、p_fail、KSK MiB）用 `eval`、`twokey`、`lut` 各自重現，到印出的位數都相同。`selftest` 把 σ、σ_e、σ_e = 1 時的 p_fail、E_ms1、E_ms2、兩個 E_ks 項（相對誤差 < 10^-9）、設計的兩位小數（2^-120 時的 σ_e 7.15／16.96／46.25）和 KSK 位元組數列為檢查項。
+- 同一個模型也重現設計（design_ks 5.1、5.4）的其他列 [Mod]（n=2048、VAR8 P2 L4、2-bit LUT、σ_e = 1）：b = 27 預設兩位 2^-118.9（達不到 2^-122，所以 n=2048 用 b = 26 三位）、b = 28 兩位 2^-121.9、b = 29 兩位 2^-124.3、b = 30 兩位 2^-124.9、b = 25 三位 (64, 3, 7) 2^-120.3。`lut --ks-qbits b` 和 `twokey --ks-qbits b` 列出每組參數在 Q′ 上需要的 gadget 和 σ_e 上限。
+- E_ms1 + E_ms2 不到 E_out 的 10^-5。KS 的兩項在 n=4096、8192 佔 9% 和 16%，這兩個 n 用兩位的預設 gadget 就夠。n=2048 的 L4 即使 KS 沒有雜訊也只到 2^-125.3（σ_e = 1），離 2^-122 只有 3.3 bit，所以要用三位。
+- 下面兩組實例（S4 和 σ_e = 1 的 f_s）的確切輸入，是 `python3 scripts/noise_model.py estimator-inputs` 的第 5 節（`docs/estimator_inputs.md`）。
 
 **安全度的關卡。** 這些 preset 只有在使用者用原版 DvW estimator（NTRUFatigue 的 `estimator.sage`）和 Lattice Estimator 跑過下面兩組實例、而且都通過之後，才能宣稱 128-bit 安全。這裡沒有估算任何安全度。
 - **S4：使用者金鑰 F 在 Q′（KSK）。** 維度 n、模數 Q′，F 和 KSK 的雜訊都是 P(0) = 1/2 的三元分佈（變異數 0.5）。DvW：`combined_attack_prob(Q′, n, 0.5, ntru="circulant", fixed_tours=8)`，要求 β ≥ 331／328／324（n = 2048／4096／8192）。Lattice Estimator：n、q = Q′、secret CBD(1)、error CBD(1)，m = 2n，以及 m = N·l′_max·n（全部的 KSK 列；l′_max = 4，涵蓋之後 3、4-bit LUT 在同一個 Q′ 會用到的 gadget）。n=2048 是唯一可能接近 DvW 邊界的 n（根據 n=1024 資料外插的推論 [Inf]，不是估算），要先跑；b = 26 不通過時，可以改用較小的 b 並保留 L5（KSK 仍然變小，速度不變）。
