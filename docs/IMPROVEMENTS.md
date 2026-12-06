@@ -424,6 +424,76 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - extKS 段也包含 n 個 accumulator 從 Q 換到 q 或 Q′ 的 modulus switch。每個 message 省 19／20／27 µs，是一個 message 的 0.5–1.2%；n=2048、4096 的加速幾乎都來自主迴圈。
 - KSK 和全部金鑰和設計（design_ks 5.2）的數字相同（64 → 24、80 → 32、192 → 64 MiB；112.5 → 63.1、122.5 → 66.7、220.5 → 93.9 MiB）。`ENABLE_MEMORY_CHECK` 量到的 KSK 是公式加 24 bytes，全部金鑰 112.98 → 63.50、122.90 → 66.99、220.74 → 94.18 MiB。產生金鑰變快主要是因為 KSK 變小（N·l′ 列）；n=2048、4096 的 BSK 也從 L5 變成 L4。
 
+### R4-5 多執行緒（`include/Threads.h`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`src/P2_ref.cpp`、`include/helper.h`、`include/Tests.h`）
+
+使用者的第 5 項（「多執行緒也必須補上」）：一次 bootstrap 由多個執行緒一起算，輸出和單執行緒逐位元相同，不論執行緒數、排程和切法。這一步分兩部分：
+- **第一部分（本節目前的內容）：序列重構。** 把 bootstrap 會寫的狀態搬進 context，P2 的層改成一個個 piece，其他階段改成以列為單位，再加上切分的規劃器、參照實作和測試。這一部分沒有 OpenMP、沒有新選項：預設 build 的金鑰、密文和報表的每一行都和 7010691 相同（驗證見本節最後）。
+- **第二部分：OpenMP 執行期**（執行緒數、排程、平行區域、報表與量測方法）接在這一部分之後。
+
+**為什麼切開算也逐位元相同。**
+- 所有運算都是精確的模整數運算：一個輸出是一些非負整數乘積的和，最後取一次模（`LazyReducer` 的輸入上限 2^62）。
+- 把這些項任意分組，各組先加（或各自先取模）再相加，得到的是同一個整數，不會溢位，取模之後是同一個標準剩餘（design_threads 3.1 的部分和引理）。
+- 所以只要每個函式讀到的輸入列和序列版本相同，不論分給幾個 owner、怎麼切、哪個先做，輸出都相同。
+- 平行版本要遵守的規則（design_threads 3.2 的 R1–R8，第二部分的平行區域照著做）：
+  - 每一列在每個階段只有一個寫入者；整列處理，不把一列的係數分給不同執行緒（每列走同一段程式，包括 `LazyReducer` 和 `modulusSwitching` 裡的 `double`）；
+  - 不跨執行緒做浮點或原子的歸約；平行區域裡不抽亂數；
+  - 共用的 `Poly` 只用 const 的方式讀（非 const 的 `data()` 會寫 NTT 旗標）；
+  - 例外不能跑出平行區域：設定檢查在進入之前做完；
+  - 工作依實際的 team 大小分配，不依要求的執行緒數；
+  - 不同的切法只改變誰來算，不改變怎麼算。
+
+**Context 和每個執行緒的工作區（`include/NTRU.h`）。**
+- `ThreadWs`，每個執行緒一個：
+  - 原本 `AmortizedScheme` 的成員 `ws_coeff`、`ws_t`、`ws_dig`、`ws_D`、`ws_m`、`ws_R`、`ws_KS` 和 `p2_ws`，現在都是 64-byte 對齊的陣列；
+  - external key switch 的 (l_q + 2)·n 個 word：收集列、累加列、l_q 個 digit 列，在 q_ks 上；
+  - finalize 用的一列（`Poly`，N 個係數，mod Q）。
+- `BootContext`，每個同時進行的 bootstrap 一個：執行緒數與排程、各執行緒的 `ThreadWs`、accumulator 陣列 acc 和 buf（n × N；buf 只在有 1-bit 層時用：P0 路徑、P2 的奇數最後一層）、seam 列、finalize 的 n 列（n × N，在 q_ks）、key switch 的部分和、快取的 layer plan、每個執行緒一個例外槽，以及測試用的 `plan_owners`、`plan_reverse`。
+- `AmortizedScheme` 有一個 `ctx0`。每個 bootstrap 入口和單層函式都多了帶 `BootContext&`（或 `ThreadWs&`）的版本；原本的簽名改用 `ctx0` 和執行緒 0 的工作區，所以 `main.cpp` 和原有的測試都不用改。
+- `NTRUScheme::keySwitching(ct, BootContext*)`：沒有 context 時（native scheme）就是原本的序列迴圈。
+- acc、buf 和 finalize 的列在 context 裡只配置一次。以前每次 bootstrap 都重新配置並清零：n=2048 時最多 3 × 16 MiB，n=8192 時最多 3 × 64 MiB [Mod]。每次使用前每一列都會被完整寫過（test vector、整個 CMux 層、每列的 modulus switch），所以舊內容不影響結果。
+- 工作區由用到它的階段在開始時配置（在任何平行區域之前），大小依 gadget 的長度，只會變大。
+- `tmp_Q`、`tmp_q` 保留給 LEGACY 路徑。LEGACY 的 blind rotation 維持序列，只有最後的 external key switch 帶 context。
+- `set_threads()`／`threads()`／`set_schedule()` 作用在 `ctx0`；沒有 OpenMP 的 build 裡 `set_threads()` 一律變成 1，序列 build 不可能只跑一部分的 plan。
+
+**P2 的層：piece 和 seam（`include/Threads.h`、`src/P2.cpp`）。**
+- 一層有 w 個同餘類（第一層 w = 1，第 m 層 w = 2^(2m−1)），每類 M = n/w 個 source，依類別排成 x = r·M + i。
+- 規劃器 `par::plan_layer(n, w, P, A)` 把 [0, n) 切成 P 個 owner 的連續範圍：第 t 個切點是 ⌊n·t/P⌋ 四捨五入到 A 的倍數。每個範圍再在類別邊界切開，得到 piece：類別 r 的 source [i0, i1)。各 owner 的範圍大小最多差 A。
+- 對齊 A = min(max(S, K), M)（critique_correctness F5）：S 是 kernel 的 block 大小（目前 4），K = 2^k 是這層的 one-hot 金鑰數（目前 4）。所以每個 piece 都是整數個 block，而且至少 K − 1 個 source。
+- 整個類別的 piece 照原本的迴圈算，敘述一行不變。P = 1（序列 build）時每個 piece 都是整個類別，第一層也是，所以序列 build 跑的就是原本的程式。
+- 不是整個類別的 piece（split piece）只讀寫自己的列。它完成的輸出照常寫回原位，另外在自己的 seam 槽留下：
+  - K − 1 列 head：它最前面 K − 1 個輸出，缺少它之前那些 source 的貢獻；
+  - K − 1 列 tail：它最後幾個 source 對後面輸出的貢獻；類別的最後一個 piece 則是繞回到輸出 0..K−2 的項（merged 金鑰，automorphism）。
+  - 第一層只有 U − 1 = 1 列 head 和 tail（U = K/2 個位移）。
+- 所有 piece 都算完之後（第二部分：一個 barrier 之後），每個 split piece 把列 i0 .. i0+K−2 寫成 reduce(head + 前一個 piece 的 tail)。前一個 piece 是同類別裡結束在 i0 的那個；i0 = 0 時是類別的最後一個 piece。
+- head 和 tail 是同一個輸出的部分和，加起來仍在原本的上限內（存 K_0 時 < 4LQ²，推出 K_0 時 < 6LQ² + Q < 2^59 [Mod]），所以取模後相同。
+- split piece 至少有 K − 1 個 source，所以它每一列 head、tail 的第一個貢獻都來自它自己的 source（在那裡指定，之後累加），一個 seam 只牽涉兩個 piece。
+- `p2_first_piece<K>`、`p2_mid_piece<K>` 以 K 為模板參數，目前只用 K = 4（`P2Layer` 只有 4 把 one-hot 金鑰）；K = 8 在 Stack A 那一步加。推出 K_0（`P2_DERIVE_K0`）也一樣用 piece 算。
+- 每層的 plan 只看 (n, w, P, A)，快取在 context 裡。
+
+**以列為單位的階段（`src/NTRU.cpp`）。**
+- P0 的 sign step（原位，每列只由它的 owner 更新）、CMux 層（out of place：acc 只讀）、P2 的奇數 1-bit 層：每個 owner 拿一段連續的列。
+- `finalize_ntt`：每個 accumulator 一列（INTT、加 offset、modulus switch），寫進 context 的 finalize 列。
+- External key switch：每個 owner 負責 index i < N 的一段範圍，把乘積加進自己的累加列（P0-B 的延後取模照舊），取模後得到部分和；部分和依 owner 的順序 mod q_ks 相加。升高模式最後的 Q′ → q 照舊（序列）。
+  - 一個 owner 時就是原本的迴圈，連取模的位置都相同。
+  - Digit 直接分解進工作區的列（`helper::gadget_decomposition_rows`，和 `gadget_decomposition` 是同一個迴圈），在原位做 NTT；digit 和收集列不再每次配置 `Poly`。
+
+**參照實作（`src/P2_ref.cpp`）。** 7010691 的 `p2_layer0`、`p2_layer2`、`cmux_layer_ntt`、`sign_rotate_ntt`、`finalize_ntt`、`keySwitching`，以及它們用到的 `decompose_ntt`、`ep_ntt`。用 script 從 `git show 7010691:...` 複製，只做機械式的改名：函式名加 `_ref`；被移除的成員 `ws_*`、`p2_ws` 換成它們自己的工作區，大小和 7010691 相同。只有測試呼叫它們。它們是這一步、以及之後 kernel 和 Stack A 兩步的逐位元基準（plan 3.11）。
+
+**測試 `[threads]`**（每個 TEST build 都跑，見第 4 節）：沒有 OpenMP 時用模擬的 owner，`plan_owners = P` 讓一個執行緒依序跑 P 個 owner，正向或反向，所以每個 piece、seam 和 fix-up 在任何 build 都會被測到。比對對象是參照實作，用 `memcmp` 逐位元比；陣列和金鑰都是測試自己產生的亂數（逐位元比對不需要加密）。只有 T5 為升高模數的那組 key switch 從取樣器產生金鑰；`[threads]` 排在其他群組後面（之後只有 `[seed]`，它只檢查兩組金鑰不同），所以前面的群組抽到的數不變。
+- T1 規劃器：n = 1024–8192、M = n/w ≥ K 的每個位移、K = 4／8／16、S = 4／8／16（A = min(max(S, K), M)）、P = 1..64、4T、n/A，共 22,572 個 plan [M]：piece 依類別順序剛好蓋住 [0, n)；長度是 A 的倍數且 ≥ K − 1；P = 1 時全是整個類別；seam 數 ≤ 2(P − 1)；各 owner 範圍大小最多差 A；每個被切開的類別，pred 剛好形成一個環。另外檢查不合法的輸入會被拒絕。
+- T2 第一層和這個 build 的每個 2-bit 層：P = 1、3、7、64、n/A，正向和反向，K_0 存的和推出的兩種，都和 `p2_layer0_ref`／`p2_layer2_ref` 逐位元相同。
+- T3 極端情況：P = n/A（每個 piece 一個 block，seam 最多）；每類 source 最少的那一層（n=2048、8192 是 M = K = 4，只有整個類別的小 piece；n=1024、4096 是 M = 8）。
+- T4 sign step（含指數為 0 時跳過的規則）、每個 CMux 層、P2 的奇數 1-bit 層（位移 2^(ℓ_pos−1)）：P = 1、2、3、7、64 個列範圍，正向和反向，和參照實作逐位元相同。
+- T5 `finalize_ntt` 和 `keySwitching`：owner 數 1、2、3、4、7（7 整除不了 n 和 N），正向和反向，以及不帶 context，在 q 和升高的 Q′（2^28 的表中質數，預設 gadget）各一次：和 `finalize_ntt_ref`／`keySwitching_ref` 相同，也和原本的逐項取模版本（`[extKS]` 的 `reference_key_switch`）相同。
+
+**驗證（第一部分，程式是 89ff15f，開發機，序列 build）[M]：**
+- TEST（全部群組）全部通過：n=2048 VAR8 P2 104 項、n=8192 VAR8 P2（有奇數 1-bit 層）107 項、n=2048 VAR8 P0（沒有 `ENABLE_P2`）104 項、n=2048 VAR8 P2 加 `P2_DERIVE_K0` 104 項、n=2048 升高模數的 preset（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-120 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8`）105 項。`NTRU_TESTS=threads` 在 n=1024、4096 是 17、21 項，也全部通過。
+- 逐位元（`scripts/bitid.sh check`，R4-1 的 golden `S1_7010691.txt`）：quick 矩陣 10 組全部 PASS；full 矩陣裡這一步碰到的路徑（n=8192 VAR8 P2、n=2048 VAR8 P0、n=4096 K_0 推導、n=8192 升高模數、n=2048 LEGACY、n=4096 對等設定）11 組也全部 PASS。這 21 組都沒有改變、缺少或新增的行。
+- 整份報表和 7010691 比（同樣 `FIXED_SEED=7`，上面 21 組）：只有計時的數字不同，這一部分沒有新增任何報表行。native n=1024（key switch 不帶 context）的密文雜湊也和 7010691 相同。
+- Profile build（`ENABLE_PROFILE`，n=2048 VAR8，P2 和 P0）：external product 數，以及每個 message 的 transform、乘加、分解次數，都和 7010691 相同。
+- 測試抓不抓得到錯（在 repository 外的副本裡故意改壞）：fix-up 不加前一個 piece 的 tail 時，T2 中有 seam 的 8 項全部失敗（第一個不同出現在 P = 3），沒有 seam 的 T3 和其他項照樣通過；key switch 合併時漏掉最後一個 owner 時，T5 的 4 項全部失敗。改回原本的程式後 `[threads]` 的 19 項全部通過。
+- 速度：這一部分只把狀態搬進 context、改變迴圈的切法；每層多出的只有幾個比較和一次 plan 查詢，每次 bootstrap 則少了 acc、buf 和 finalize 列的配置與清零。和 7010691 的計時比較在第二部分之後的計時階段做（這裡同時有其他工作在跑，所以不計時）。
+
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
 | 測試 | 內容 |
@@ -445,11 +515,12 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
 | `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
+| `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（22,572 個 plan 的不變量，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同 |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
 
-R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。
+R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；
