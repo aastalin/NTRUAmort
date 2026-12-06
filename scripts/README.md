@@ -128,3 +128,57 @@ q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相�
 印出 DvW estimator（NTRUFatigue `estimator.sage`）和 Lattice Estimator 的呼叫片段，以及文件第 3 項要求的紀錄樣板（維度、模數、輸入變異數、縮放方式、β、DSD 先發生的機率、λ0、δ）。規則是金鑰和雜訊取較窄的一邊：accumulator 輸入雜訊變異數 ς²，base ring 輸入稀疏金鑰變異數 h/n；另外附上兩半平衡縮放的對照呼叫。文件裡的 β（335.3 等）來自 Python 移植版，只列出來供對照，採用前一律用原版重跑。
 
 Lattice Estimator 的 secret 照常見做法用 `ND.SparseTernary` 建模，固定 h/2 個 +1、h/2 個 −1。C++ 的取樣器（include/Util.h `generate_sparse_ternary`）不一樣：h 個非零係數各自獨立、均勻地取正負號，所以 +1 的個數服從 Binomial(h, 1/2)，不一定是 h/2。兩者的係數變異數都是 h/n，但 C++ 的金鑰空間 C(n,h)·2^h 比建模的 C(n,h)·C(h,h/2) 大。程式印出的說明會寫明這個差異；紀錄 λ0 時一併註明。
+
+## `bitid.sh`：逐位元相同的檢查（R4-0）
+
+用固定種子編譯同一組設定，記下輸出的雜湊和模型數字，之後拿新的程式碼重跑一次比對。用途是確認重構或新功能（預設關閉時）沒有改變任何輸出。只用 bash、cmake、make、awk，不需要 Python。
+
+```sh
+scripts/bitid.sh record OUT    [--quick|--full] [--src DIR] [--build DIR] [--cmake '<-D 選項>'] [--env '<VAR=v ...>'] [--only 名稱[,名稱]]
+scripts/bitid.sh check GOLDEN  [同樣的選項]
+```
+
+| 選項 | 預設 | 作用 |
+| --- | --- | --- |
+| `--quick`／`--full` | `--quick` | 跑哪一組設定（見下表） |
+| `--src DIR` | 這個 script 所在的 repo | 要編譯的原始碼目錄，例如另一個 commit 的 `git worktree` |
+| `--build DIR` | `$TMPDIR/ntru_bitid`（沒設 `TMPDIR` 時是 `/tmp/ntru_bitid`） | build 目錄，每個設定、每個函式各一個子目錄 `<名稱>/<函式>`；不能在原始碼目錄裡面 |
+| `--cmake '...'` | 無 | 每個設定都加上的 cmake 選項，例如之後步驟的新選項 |
+| `--env '...'` | 無 | 執行 `ntru_bench` 時的環境變數，例如 `'NTRU_FIXED_SEED=7'`（見下面的參照版本） |
+| `--only a,b` | 全部 | 只跑列出的設定（名稱寫錯會報錯，並列出可用的名稱） |
+
+每個設定的流程：
+1. 在 build 目錄 out of tree 設定：`-DFIXED_SEED=7`、該設定的選項、`--cmake` 的選項，再加上函式。
+2. `nice -n 10 make -j4 ntru_bench`。
+3. 執行 BOOTSTRAP（`-DBENCH_ITERS=1`）和 FAILURE_PROBABILITY（`-DFAIL_TRIALS=4 -DFAIL_KEYS=2`）；LEGACY 的設定只跑 BOOTSTRAP。函式是編譯時決定的，所以每個設定編兩次。
+4. 收集 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 開頭的行，前面加上設定名稱和函式；另外記一行 `BUILD ok|failed` 和程式的 `EXIT` 碼。
+
+每次都先刪掉 `CMakeCache.txt` 再設定，所以 `ENABLE_PROFILE` 這類會被 cache 的選項不會從上一次帶過來；build 目錄若是用別的原始碼目錄產生的，會整個重建。
+
+| 矩陣 | 設定（名稱：cmake 選項） |
+| --- | --- |
+| `--quick` | n=2048：`2048_paper_p0`（論文參數、P0）、`2048_var8_p2`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON`）、`2048_var8_p2_lut2`（再加 `-DMSG_BITS=2`）、`2048_var8_p2_twokey`（再加 `-DTWO_KEY=ON`） |
+| `--full` | n = 2048／4096／8192 各 8 組：`<n>_paper_p0`、`<n>_var8_p0`（`-DACC_PARAM=VAR8`）、`<n>_var8_p2`、`<n>_var8_p2_lut2`、`<n>_var8_p2_twokey`、`<n>_parity`（`docs/COMPARISON.md` 第 9 節的 2-bit 對等設定）、`<n>_var8_p2_k0`（再加 `-DP2_DERIVE_K0=ON`）、`<n>_paper_legacy`（`-DLEGACY_BOOTSTRAP=ON`，只跑 BOOTSTRAP） |
+
+`check` 先照同樣的方式跑一次（新的紀錄寫在 `<build>/last_check.txt`），再和 golden 檔逐行比對：
+- 比對的單位是一行：最後一個字是值，前面的字是名稱；同名的行依出現順序編號。
+- 每個設定、每個函式印一行 `PASS`／`FAIL`，以及相同、改變、缺少、新增的行數；golden 檔裡沒有這個設定時印 `NO-GOLDEN`（不算失敗）。
+- 改變或缺少的行會逐行列出，有任何一行就 exit 1。只在新版本出現的行列為「added」，不算失敗。
+- 參數錯誤 exit 2。
+
+Golden 檔和機器有關（浮點數用 `%.17g` 印出，換 CPU 或編譯器時最後幾位可能不同），所以放在 repo 外面，例如 `/home/user/builds/golden/`；script 不會把紀錄寫進原始碼目錄。
+
+和沒有 `FIXED_SEED` 的舊 commit 比對時，參照版本要先加上「從環境變數 `NTRU_FIXED_SEED` 讀種子」的修補（第 k 個產生的亂數產生器用 `seed_seq{s, k}`，和這裡的 `FIXED_SEED` 相同），再用 `--env 'NTRU_FIXED_SEED=7'` 執行。舊版本只印 `CIPHERTEXT_HASH`，所以比對的是 BOOTSTRAP 的雜湊；`BITID` 行在新版本都列為 added。
+
+```sh
+git worktree add --detach /path/ref_src <參照 commit>      # 再加上種子修補
+scripts/bitid.sh record /home/user/builds/golden/ref_quick.txt --src /path/ref_src --build /path/b_ref --env 'NTRU_FIXED_SEED=7'
+scripts/bitid.sh check  /home/user/builds/golden/ref_quick.txt --build /path/b_new
+```
+
+### 程式這邊對應的部分
+
+- `-DFIXED_SEED=s`（cmake，非負整數，預設不設）：程式裡每個取樣器第一次使用時建立自己的亂數產生器；第 k 個建立的用 `seed_seq{s, k}` 初始化（`include/Util.h` 的 `make_seeded_rng()`）。整個執行過程（金鑰、密文、雜訊）因此可以重現。cmake 會出 warning，BOOTSTRAP 和 FAILURE_PROBABILITY 的報表也會印一行紅字：**只能用來做比對，絕不能用來產生真正的金鑰**。沒有設定時，程式和原本完全相同（256 bit 的 `random_device` 種子）。
+- `CIPHERTEXT_HASH <16 位十六進位>`：BOOTSTRAP 在計時迴圈之後，對 bootstrap 輸出的 n 個係數依序做雜湊。`FAILURE_HASH`：同一個雜湊函式依序套用到 FAILURE_PROBABILITY 每一次試驗的輸出（所有金鑰組，依試驗順序）。兩行在每個 build 都會印出。
+- `BITID <名稱> <值>`：執行結束時一起印出，一行一個值，浮點數用 `%.17g`（可以逐位元還原）。包括 `param.*`、`gadget.*`、`blind_rotation.*`、`size.*`（位元組）、`model.*`（各 E 項、σ、log2 p_fail）、`two_key.*`、`lut.*`、`claim.*`、`sec.*`、`ciphertext_hash`、`verification`，以及 FAILURE_PROBABILITY 的 `failure_hash`、`fail.*`（每組金鑰和合併的 count、mean、rms、max，失敗數、r、SE、由實測 RMS 算出的 p_fail）、`probe.*`（每個 probe 的每組金鑰和合併統計）。人看的報表內容不變，只是多了這些行。
+- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。

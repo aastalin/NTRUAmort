@@ -60,6 +60,8 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `FAIL_TRIALS` | 正整數（100） | FAILURE_PROBABILITY 的 NAND + bootstrap 次數 |
 | `FAIL_KEYS` | 正整數（1） | 把上面的次數分給幾組重新產生的金鑰，統計數字合併計算 |
 | `BENCH_ITERS` | 正整數（1） | BOOTSTRAP 每次執行計時幾次 bootstrap，印出平均、標準差、最小、最大 |
+| `FIXED_SEED` | 非負整數（不設） | R4-0：固定種子，整個執行可以重現（第 k 個亂數產生器用 `seed_seq{s, k}`）。只用來做逐位元比對（`scripts/bitid.sh`），絕不能用來產生真正的金鑰；cmake 會警告，報表印紅字 |
+| `P_FAIL_CLAIM` | −1 到 −999（不設） | R4-0：宣稱的 log2 p_fail。只影響回報：參數報表拿模型和它比，FAILURE_PROBABILITY 多印 claim gate（見第 3 節 R4-0）。不改變任何金鑰或參數 |
 | `ENABLE_PROFILE` | 原有 | 現在多了 P0-0 的分項計數、分段時間與 HEXL NTT 量測 |
 
 範例：
@@ -243,6 +245,23 @@ python3 scripts/noise_model.py twokey
 
 `BENCH_ITERS` 可以讓一次執行計時多次 bootstrap。
 
+### R4-0 基礎（`main.cpp`、`include/helper.h`、`include/NoiseModel.h`、`include/NTRU.h`、`scripts/bitid.sh`）
+
+這一步不改變任何預設輸出：沒有新選項時，金鑰、密文和報表上原有的每一行都和 970a43f 相同，只多了新的行。
+
+- **逐位元比對的工具**：`FIXED_SEED`、`CIPHERTEXT_HASH`／`FAILURE_HASH` 兩行、執行結束時印出的 `BITID` 行，以及 `scripts/bitid.sh`（用法見 `scripts/README.md`）。
+- **Gadget 的種類**：`helper::Gadget` 多了 `kind`（`EXACT`、`APPROX_KS`、`APPROX_ACC`），每個欄位都有預設值（預設建構的 gadget 是空的，`L = 0`，不再是未初始化的值），另有 `rows()`、`j0()`、`fwd()`。`init_gadget` 在有捨去位元時產生 `APPROX_KS`（external key switch 的 gadget），沒有時和 `init_gadget_widths` 一樣是 `EXACT`。`fold_key` 只接受 `EXACT`；`gadget_decompose_raw` 拒絕 `APPROX_KS`；`gadget_decomposition` 拒絕 `APPROX_ACC`（之後的步驟才會產生），錯誤訊息寫出 gadget 和原因。
+- **雜訊模型的輸入**：`noise::ModelInputs` 和 `noise::budget(const ModelInputs&)`；原本按位置傳參數的 `budget(...)` 變成轉呼叫，算出的數字逐位元相同（對 7,776 組輸入比對過）。`main.cpp` 的 `build_model()` 是唯一填這個結構的地方。
+- **固定的產生金鑰順序**：`main.cpp` 的 `keygen_amortized()`（BOOTSTRAP、FAILURE_PROBABILITY、MEMORY_CHECK）和測試都走 `include/NTRU.h` 的 `gen_amortized_keys()`，抽亂數的順序和原本相同。
+- **FAILURE_PROBABILITY 的回報**（只多出新的行）：
+  - 每組金鑰和合併：樣本數 S、平均 ÷ 模型 σ、r = RMS ÷ 模型 σ、SE = r／√(2S)，以及用這個 build 的 p_fail 公式、代入實測 RMS 算出的 p_fail。
+  - 沒有 `P_FAIL_CLAIM` 時，印「model sanity band」：合併的 r 在 [0.85, 1.05]、每組金鑰的 r 在 [0.80, 1.15]。這只檢查模型有沒有大錯，不能證明 p_fail 達到宣稱值：2 bit 的 p_fail 只對應約 1% 的 σ。
+  - 有 `P_FAIL_CLAIM=c` 時，多印 claim gate：r_max 是這個 build 的 p_fail 公式剛好等於 2^c 時的 r；合併的 r + 2·SE ≤ r_max 才算 PASS；r_k − 2·SE_k > r_max 的金鑰組會被列出。
+  - LUT（`MSG_BITS` > 1）：「wrong outputs k of N」，λ = N·p（實測 RMS），以及 Poisson 分佈精確的 95% 區間；λ < 2^-10 時 k 必須是 0。
+  - Probe：每個 probe 有名稱、每組金鑰和合併的統計、模型 σ 和 sanity band，由 `print_failure_summary` 印出。原本的 `[two-key switch]` 那一行不變，變成第一個 probe，另外印出每組金鑰的平均和 σ（可以看出每把金鑰的偏移），band 是 [0.95, 1.05]。
+- **小修正**：`keySwitching` 只用 const 的方式讀輸入（非 const 的 `Poly::data()` 會清掉每一列的 NTT 旗標，多執行緒時是 data race）；automorphism gadget 的寬度蓋不住 log2 Q 時，錯誤訊息會指出要用 `-DAUT_WIDTHS`（`ACC_WIDTHS` 不會改 automorphism gadget），accumulator 的則指出 `-DACC_WIDTHS`。
+- **測試**：`NTRU_TESTS=<tag>[,<tag>...]` 只跑指定的群組；新增 `[gadget]`、`[seed]` 和 `[extKS]` 的 const 讀取檢查（見第 4 節）。
+
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
 | 測試 | 內容 |
@@ -252,7 +271,8 @@ python3 scripts/noise_model.py twokey
 | `[p1]` | 四種雜訊的平均、變異數、值域；每個 preset 的 Q 是質數、≡ 1 mod 2048、gadget 精確、digit 值域正確 |
 | `[lazy]` | Reducer 的邊界值加上每個模數 4M 個隨機值；內積 kernel 在 L = 1..11（有／沒有加項、in-place）正確；P2 的累加 kernel 在 L = 1..12 正確 |
 | `[ep]` | `ep_ntt` 和原本的 external product、`autKeySwitching` 逐位元相同；折疊後展開可以還原 |
-| `[extKS]` | 延後取模的 external key switch，和原本逐項取模的版本逐位元相同（兩者讀同一份 32-bit 金鑰） |
+| `[extKS]` | 延後取模的 external key switch，和原本逐項取模的版本逐位元相同（兩者讀同一份 32-bit 金鑰）；R4-0：輸入的每一列只用 const 方式讀取，NTT 旗標不會被清掉 |
+| `[gadget]` | R4-0：預設建構的 gadget 是空的；各 gadget 的種類（external KS 是 `APPROX_KS`，accumulator 和 automorphism 是 `EXACT`）；`fold_key`、`gadget_decompose_raw` 拒絕 `APPROX_KS`，`gadget_decomposition`、`fold_key` 拒絕 `APPROX_ACC`，錯誤訊息寫出 gadget；寬度不夠時的錯誤訊息指出 `-DAUT_WIDTHS`／`-DACC_WIDTHS` |
 | `[boot]` | 同一組金鑰和輸入下，每個 sign step、每個 CMux 層之後，全部 n 個 accumulator 都和原本實作逐位元相同；最後的密文相同；解密正確 |
 | `[p2]` 單層 | 每個 2-bit 層、每個 digit 值：每個輸出（含繞回的）的 phase 等於被選中候選的 phase 加上雜訊；每層雜訊 σ 對模型（4 或 6 個單位）的比值在 0.85–1.05 之間 |
 | `[p2]` 邊界 | 每個同餘類只有 4 個 source（n=1024、4096 是 8 個）時的 scatter；奇數最後一層的 1-bit CMux（移位 2^(ℓ_pos−1)，繞回走 ksk_aut） |
@@ -262,6 +282,9 @@ python3 scripts/noise_model.py twokey
 | `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確，RMS ÷ p 版模型在各組設定是 0.93–1.08（一把金鑰、一次 bootstrap；檢查門檻 0.8–1.15）；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
+| `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
+
+`NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；
