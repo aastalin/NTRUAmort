@@ -802,9 +802,15 @@ def params_from_param_h(path, config: str, defines=()) -> Params:
     'NAME=VALUE'), e.g. ACC_PARAM_VAR8 or KS_PARAM_SHORT.  Understands both the original
     layout (amortized_bQ / amortized_bA) and explicit width lists (acc/aut_gadget_widths)."""
     d = {config: ""}
+    text = Path(path).read_text()
     for x in defines:
         name, _, val = x.partition("=")
         d[name] = val
+        if not re.search(rf"\b{re.escape(name)}\b", text):
+            # CMake option names are not the macros Param.h tests (e.g. KS_BQ -> KS_BQ_OVERRIDE)
+            print(f"warning: -D {name} is not used by {path} and has no effect; Param.h tests macros such as "
+                  f"KS_BQ_OVERRIDE/KS_DROP_OVERRIDE, HAMMING_OVERRIDE, LPOS_OVERRIDE (eval also has --Bq/--drop)",
+                  file=sys.stderr)
     macros, vals = preprocess_c(path, d)
 
     def num(name, default=None):

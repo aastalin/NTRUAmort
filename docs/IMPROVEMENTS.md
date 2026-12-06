@@ -48,6 +48,7 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `LEGACY_BOOTSTRAP` | `ON`／`OFF`（OFF） | 改用原本的 blind rotation，方便在同一份程式碼下對照時間 |
 | `ACC_PARAM` | `PAPER`、`VAR2`、`VAR4`、`VAR8`（PAPER） | P1 的 accumulator 參數組 |
 | `KS_PARAM` | `PAPER`、`SHORT`（PAPER） | P1 的短 external key switch，只建議搭配 VAR8，用在 2^-64 目標 |
+| `KS_BQ`、`KS_DROP` | 2 的冪次（2–1024）、非負整數（無） | 直接指定 external key switch 的 gadget：base 和捨去的低位 bit 數，l_q = ⌈(log2 q − KS_DROP)／log2 KS_BQ⌉。兩個要一起給，不能和 `KS_PARAM=SHORT` 同時用；KS_DROP 超過 log2 q 時執行時報錯。用在 `docs/COMPARISON.md` 的 2-bit 對等設定，例如 n=2048 的 (4,8,4) 是 `-DKS_BQ=4 -DKS_DROP=4`；`noise_model.py eval` 用 `--Bq 4 --drop 4` |
 | `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位 |
 | `ENABLE_P2` | `ON`／`OFF`（OFF） | P2 的 2-bit 選擇，金鑰格式不同；要搭配 VAR8（或 VAR4） |
 | `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 不儲存，用到時以 c − P_1 − P_2 − P_3 推出（每層雜訊 6 個單位） |
