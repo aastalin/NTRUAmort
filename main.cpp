@@ -28,11 +28,16 @@ const int iter = BENCH_ITERS;   // timed bootstraps per BOOTSTRAP run (cmake -DB
 const uint64_t MSG_P = uint64_t(1) << MSG_BITS;
 
 // P3-A: two keys (cmake -DTWO_KEY=ON); sigma_e of the switching key (0 = the largest one that
-// keeps the predicted p_fail at 2^-64)
+// keeps the predicted p_fail at the target: 2^-64, or with P_FAIL_CLAIM=c 2^(c-2), a fixed 2-bit
+// margin below the claim (R4-1))
 #ifndef TWO_KEY_SIGMA
 #define TWO_KEY_SIGMA 0
 #endif
+#ifdef P_FAIL_CLAIM
+const double TWO_KEY_TARGET = static_cast<double>(P_FAIL_CLAIM) - 2.0;
+#else
 const double TWO_KEY_TARGET = -64.0;
+#endif
 const char* BOLD_CYAN  = "\033[1;36m";
 const char* BOLD_WHITE = "\033[1;37m";
 const char* BR_YELLOW  = "\033[93m";
@@ -250,6 +255,14 @@ double model_log2_pfail(const noise::Budget& b, double E_out)
 #endif
 }
 
+// R4-1: this build's p_fail with the two-key switch at its floor sigma_e = 1
+double model_log2_pfail_sigma1(const noise::Budget& b, double E_out)
+{
+    noise::Budget t = b;
+    t.V_2k = noise::two_key_variance(n, 1.0, q);
+    return model_log2_pfail(t, E_out);
+}
+
 // model of this build: P2 or the corrected one, with the message modulus and the two-key switch.
 // R4-0: the one place that fills the noise-model inputs (noise::ModelInputs) of a build.
 noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
@@ -259,6 +272,7 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
     in.gQ = &scheme.gadget_Q;  in.gAut = &scheme.gadget_aut;  in.gq = &scheme.gadget_q;
     in.s2 = acc_noise.variance();
     in.p_msg = scheme.message_modulus();
+    if( scheme.ks_raised() ) in.q_ks = scheme.ks_modulus();   // R4-1: the key switch at Q'
     auto b = noise::budget(in);
     if( scheme.two_key() && scheme.two_key_sigma()>0 ) {
         b.V_2k = noise::two_key_variance(n, scheme.two_key_sigma(), q);
@@ -267,12 +281,29 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
     return b;
 }
 
-// keygen steps shared by every experiment: message modulus and two-key mode before gen_sk_key()
+// keygen steps shared by every experiment: message modulus, two-key mode and (R4-1) the raised
+// key-switch modulus, before gen_sk_key()
 void pre_keygen(AmortizedScheme& scheme)
 {
     scheme.set_message_modulus(MSG_P);
 #ifdef TWO_KEY
     scheme.set_two_key(true);
+#endif
+    if( ks_qbits!=0 ) {   // R4-1: cmake -DKS_QBITS=b (CMake checks b and TWO_KEY)
+        const uint64_t mod = ks_mod_for_bits(static_cast<int>(ks_qbits));
+        if( !mod ) throw std::runtime_error("KS_QBITS=" + std::to_string(ks_qbits) + " is not in 22..30");
+        scheme.set_ks_modulus(mod);
+    }
+}
+
+// R4-1: what chose sigma_e of the two-key switch (report wording)
+std::string two_key_sigma_source()
+{
+    if( TWO_KEY_SIGMA>0 ) return "set with TWO_KEY_SIGMA";
+#ifdef P_FAIL_CLAIM
+    return "largest within 2^" + std::to_string(P_FAIL_CLAIM-2) + " = P_FAIL_CLAIM - 2";
+#else
+    return "largest within the p_fail target";
 #endif
 }
 
@@ -287,8 +318,14 @@ void setup_two_key(AmortizedScheme& scheme)
         sigma = noise::two_key_sigma_for(b, E_build, n, q, TWO_KEY_TARGET, MSG_BITS>1);
         if( !(sigma>=1.0) ) {
             // a sigma_e near 0 would give the noiseless ratio F / f_s the design forbids: refuse
-            throw std::runtime_error("TWO_KEY: this parameter set leaves no room for the switch noise at p_fail 2^-64 "
-                                     "(sigma_e < 1); use a set with more room (e.g. -DACC_PARAM=VAR8) or set "
+#ifdef P_FAIL_CLAIM
+            const std::string target = "2^" + std::to_string(P_FAIL_CLAIM-2) + " (P_FAIL_CLAIM=" + std::to_string(P_FAIL_CLAIM)
+                                     + " minus the 2-bit margin)";
+#else
+            const std::string target = "2^-64";
+#endif
+            throw std::runtime_error("TWO_KEY: this parameter set leaves no room for the switch noise at p_fail " + target +
+                                     " (sigma_e < 1); use a set with more room (e.g. -DACC_PARAM=VAR8) or set "
                                      "-DTWO_KEY_SIGMA explicitly");
         }
     }
@@ -332,6 +369,16 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  gadgets: base (B_q=%lu, l_q=%zu, drop_q=%lu)  accumulator %s  automorphism %s\n",
            scheme.gadget_q.base, scheme.l_q, scheme.gadget_q.drop,
            helper::gadget_str(scheme.gadget_Q).c_str(), helper::gadget_str(scheme.gadget_aut).c_str());
+    if( scheme.ks_raised() ) {
+        // R4-1: the "base" gadget above is the gadget at Q'
+        const uint64_t Qk = scheme.ks_modulus();
+        printf("  external key switch at Q' (R4-1, KS_QBITS=%lu): Q'=%lu (2^%.3f, the largest prime = 1 mod 2^14 below 2^%lu), "
+               "gadget at Q' (B'=%lu, l'=%zu, drop'=%lu), KSK %.2f MiB (N l' n 4 bytes)\n", static_cast<unsigned long>(ks_qbits),
+               static_cast<unsigned long>(Qk), std::log2(static_cast<double>(Qk)), static_cast<unsigned long>(ks_qbits),
+               scheme.gadget_q.base, scheme.l_q, scheme.gadget_q.drop, static_cast<double>(N)*scheme.l_q*n*4/(1024.0*1024.0));
+        printf("    chain: accumulators Q -> Q' (round(Q'/Q c)), key switch at Q' under F (KSK (e + g' f_Q[i]) F^-1 mod Q'), "
+               "n-ring ciphertext Q' -> q\n");
+    }
 
 #if defined(LEGACY_BOOTSTRAP)
     printf("  blind rotation: original implementation (LEGACY_BOOTSTRAP)\n");
@@ -381,13 +428,15 @@ void print_parameter_report(AmortizedScheme& scheme)
         printf("  two keys (P3-A): users and the external KSK under a dense ternary F; blind rotation under a sparse f_s (h=%lu)\n", hamming);
         printf("    switch F -> f_s: base 2, l=%zu NAF digits, sigma_e=%.2f (2^%.2f, %s), V_2k = n W sigma_e^2 = %.4g (sigma %.1f, W=%.3f)\n",
                g.L, scheme.two_key_sigma(), std::log2(scheme.two_key_sigma()),
-               TWO_KEY_SIGMA>0 ? "set with TWO_KEY_SIGMA" : "largest within the p_fail target", model.V_2k, std::sqrt(model.V_2k),
+               two_key_sigma_source().c_str(), model.V_2k, std::sqrt(model.V_2k),
                helper::naf_weight_mean(q));
         printf("    %s: p_fail with the switch 2^%.1f (without 2^%.1f); q/sigma_e = 2^%.2f\n", model_name,
                MSG_BITS>1 ? noise::log2_pfail_lut(model, E_build, q, 1.0) : noise::log2_pfail_nand(model, E_build, q),
                MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
                           : noise::log2_pfail(E_build, q),
                std::log2(static_cast<double>(q)/scheme.two_key_sigma()));
+        // R4-1: at the floor sigma_e = 1 (the most room any sigma_e leaves; the f_s estimator gate runs there)
+        printf("    %s: p_fail at the floor sigma_e = 1: 2^%.1f\n", model_name, model_log2_pfail_sigma1(model, E_build));
     }
 #if MSG_BITS > 1
     noise::print_lut(model, E_build, q, model_name);
@@ -407,6 +456,11 @@ void print_parameter_report(AmortizedScheme& scheme)
         printf("  %sclaim (P_FAIL_CLAIM): p_fail <= 2^%d per output; the model gives 2^%.1f, above the claim%s\n",
                RED, P_FAIL_CLAIM, lp, RESET);
     }
+    // R4-1: the 2-bit margin. sigma_e of a two-key build targets 2^(claim - 2) unless TWO_KEY_SIGMA is given
+    // (the largest sigma_e within the target puts the model at the target up to rounding: 1e-9 bit)
+    const bool margin_met = lp <= P_FAIL_CLAIM - 2 + 1e-9;
+    printf("  %sclaim margin: the model's 2^%.1f is %s 2^%d = P_FAIL_CLAIM - 2 (2-bit margin %s)%s\n", margin_met ? "" : RED,
+           lp, margin_met ? "at or below" : "above", P_FAIL_CLAIM - 2, margin_met ? "met" : "NOT met", margin_met ? "" : RESET);
 #endif
 
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
@@ -422,6 +476,13 @@ void print_parameter_report(AmortizedScheme& scheme)
         base_variance = std::min(static_cast<double>(hamming)/static_cast<double>(n), se*se + 0.5);
         printf("    base ring, sparse key f_s: DvW estimator n=%lu, q=%lu, variance min(h/n, sigma_e^2 + 1/2) = %.4f\n", n, q,
                base_variance);
+        if( scheme.ks_raised() ) {
+            // R4-1: the KSK is a new instance S4 (design_ks 7.1-7.2): F and its noise at Q'
+            const uint64_t Qk = scheme.ks_modulus();
+            printf("    raised key switch (S4), user key F at Q': DvW estimator n=%lu, q=Q'=%lu, variance 0.5 (F and the KSK noise "
+                   "alike); Lattice Estimator n=%lu, q=Q'=%lu, secret CBD(1), error CBD(1), m = 2n = %lu up to N l' n = %zu (every KSK row)\n",
+                   n, static_cast<unsigned long>(Qk), n, static_cast<unsigned long>(Qk), 2*n, static_cast<size_t>(N)*scheme.l_q*n);
+        }
     } else {
         printf("    base ring, DvW estimator: n=%lu, q=%lu, variance h/n = %.4f (sparse key)\n",
                n, q, static_cast<double>(hamming)/static_cast<double>(n));
@@ -438,6 +499,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     bitid_u("param.l_pos", l_pos);
     bitid_u("param.msg_p", scheme.message_modulus());
     bitid_f("param.acc_noise_variance", acc_noise.variance());
+    bitid_u("param.q_ks", scheme.ks_modulus());   // R4-1: modulus of the external key switch (q by default)
     bitid_u("gadget.q.base", scheme.gadget_q.base);
     bitid_u("gadget.q.l", scheme.l_q);
     bitid_u("gadget.q.drop", scheme.gadget_q.drop);
@@ -484,6 +546,7 @@ void print_parameter_report(AmortizedScheme& scheme)
         bitid_f("two_key.W", helper::naf_weight_mean(q));
         bitid_f("two_key.log2_pfail_without", MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
                                                          : noise::log2_pfail(E_build, q));
+        bitid_f("two_key.log2_pfail_sigma1", model_log2_pfail_sigma1(model, E_build));   // R4-1
     }
 #if MSG_BITS > 1
     bitid_f("lut.half_box", q/(4.0*model.p));
@@ -492,7 +555,24 @@ void print_parameter_report(AmortizedScheme& scheme)
 #endif
 #ifdef P_FAIL_CLAIM
     bitid_f("claim.log2_pfail", P_FAIL_CLAIM);
+    bitid_f("claim.log2_margin_target", P_FAIL_CLAIM - 2);
+    bitid_u("claim.margin_met", lp <= P_FAIL_CLAIM - 2 + 1e-9 ? 1 : 0);
 #endif
+    if( scheme.two_key() && !(TWO_KEY_SIGMA>0) ) bitid_f("two_key.target", TWO_KEY_TARGET);   // log2 p_fail target of sigma_e
+    if( scheme.ks_raised() ) {
+        // R4-1: the raised key switch
+        bitid_u("ks.qbits", ks_qbits);
+        bitid_u("ks.q_ks", scheme.ks_modulus());
+        bitid_u("ks.gadget.base", scheme.gadget_q.base);
+        bitid_u("ks.gadget.l", scheme.l_q);
+        bitid_u("ks.gadget.drop", scheme.gadget_q.drop);
+        bitid_f("ks.ksk_bytes", ksk_b);
+        bitid_f("ks.scale", model.ks_scale);
+        bitid_f("ks.E_ms1", model.E_ms1);
+        bitid_f("ks.E_ms2", model.E_ms2);
+        bitid_f("ks.E_ks_gadget", model.E_ks_gadget);
+        bitid_f("ks.E_ks_drop", model.E_ks_drop);
+    }
     bitid_f("sec.base_variance", base_variance);
 }
 
@@ -689,6 +769,8 @@ struct Probe {
     std::string model_label;   // what the model sigma is, e.g. "sqrt(V_2k)"
     double band_lo = 0, band_hi = 0;
     double model_sigma = 0;
+    std::string what;          // R4-1: printed after [name] when not empty, e.g. "[ext KS] pipeline"
+    std::string no_band;       // R4-1: when not empty the probe is informational: no band, this reason instead
     NoiseStats pooled;
     std::vector<NoiseStats> per_key;
 
@@ -717,6 +799,39 @@ Probe& get_probe(const std::string& name, const std::string& id, const std::stri
 
 // P3-A: noise added by the switch F -> f_s
 Probe& two_key_probe() { return get_probe("two-key switch", "two_key_switch", "sqrt(V_2k)", 0.95, 1.05); }
+
+// R4-1: [ext KS] pipeline, the error that finalize_ntt() adds to the phase: Q -> q_ks rounding, the
+// external key switch at q_ks (and, raised, Q' -> q), against sqrt(E_ms + E_ks). Band [0.95, 1.05]
+// with the raised key switch; informational at q, where the base-B_q digits (mean -1/2) leave a
+// per-key offset of the key switch (IMPROVEMENTS section 6, item 5).
+Probe& ext_ks_probe(bool raised)
+{
+    Probe& p = get_probe("ext KS", "ext_ks_pipeline", "sqrt(E_ms + E_ks)", raised ? 0.95 : 0.0, raised ? 1.05 : 0.0);
+    p.what = "pipeline";
+    p.no_band = raised ? "" : "informational at q: the base-B_q digits leave a per-key offset of the key switch";
+    return p;
+}
+
+// R4-1: once per trial, after the trial's own bootstrap. n random accumulators c_k (uniform mod Q in
+// the coefficient domain, given to finalize_ntt() in the NTT domain) go through finalize_ntt(), which
+// adds the offset to every coefficient, switches Q -> q_ks, key-switches to the KS target key (F with
+// two keys, the sparse key with one) and, raised, switches Q' -> q. The error of slot k against the
+// exact (q/Q) ((c_k + offset) f_Q)_0 is AmortizedScheme::ks_pipeline_errors().
+// The inputs come from a generator of its own (a fixed constant, the key set and the trial index):
+// never make_seeded_rng(), never another sampler's stream. Nothing that later trials read changes,
+// and the probe's ciphertexts are not folded into FAILURE_HASH, so every other FAILURE_PROBABILITY
+// line stays as it is. LEGACY_BOOTSTRAP builds skip it (their path does not use finalize_ntt()).
+void record_ext_ks_pipeline(AmortizedScheme& scheme, size_t trial)
+{
+#if defined(LEGACY_BOOTSTRAP)
+    (void)scheme; (void)trial;
+#else
+    std::seed_seq seq{ 0x52344b31u, static_cast<uint32_t>(fail_key), static_cast<uint32_t>(trial) };
+    std::mt19937_64 gen(seq);
+    const auto errs = scheme.ks_pipeline_errors(gen, (Q + 4) / 8);   // the NAND offset (any offset is accounted for)
+    ext_ks_probe(scheme.ks_raised()).record(errs);
+#endif
+}
 
 // P3-A: error of the switch, phase under f_s of the switched ciphertext minus the phase under F
 inline void record_two_key_noise(AmortizedScheme& scheme, Poly& ct)
@@ -877,6 +992,7 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
         stats_bootstrap.record_vector(err_bs);
         key_stats.record_vector(err_bs);
         for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
+        if constexpr( std::is_same_v<Scheme, AmortizedScheme> ) record_ext_ks_pipeline(scheme, i);   // R4-1
 
         if( (i+1)%100 == 0 ) {
             printf("  trial %lu/%lu\n", i+1, TRIALS);
@@ -936,18 +1052,27 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
     for( const auto& p : probes ) {
         if( !p.pooled.count() || !model ) continue;
         const double r = p.pooled.rms()/p.model_sigma;
-        printf("[%s] count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f; rms / model %s = %.3f\n",
-               p.name.c_str(), p.pooled.count(), p.pooled.mean(), p.pooled.sigma(), p.pooled.rms(),
+        const std::string head = "[" + p.name + "]" + (p.what.empty() ? "" : " " + p.what);   // R4-1: "[ext KS] pipeline"
+        printf("%s%s count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f  max|err|=%.0f; rms / model %s = %.3f\n",
+               head.c_str(), p.what.empty() ? "" : ":", p.pooled.count(), p.pooled.mean(), p.pooled.sigma(), p.pooled.rms(),
                p.pooled.max_abs(), p.model_label.c_str(), r);
         for( size_t k=0; k<p.per_key.size(); k++ ) {
             const auto& s = p.per_key[k];
-            printf("[%s] key set %zu: count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f; mean / model %+.4f, rms / model %.4f\n",
-                   p.name.c_str(), k+1, s.count(), s.mean(), s.sigma(), s.rms(), s.mean()/p.model_sigma, s.rms()/p.model_sigma);
+            printf("%s%s key set %zu: count=%zu  mean=%.2f  sigma=%.2f  rms=%.2f; mean / model %+.4f, rms / model %.4f\n",
+                   head.c_str(), p.what.empty() ? "" : ",", k+1, s.count(), s.mean(), s.sigma(), s.rms(),
+                   s.mean()/p.model_sigma, s.rms()/p.model_sigma);
+        }
+        if( !p.no_band.empty() ) {   // R4-1: informational probe, no verdict
+            printf("%s: no model sanity band (%s)\n", head.c_str(), p.no_band.c_str());
+            continue;
         }
         const bool in = r>=p.band_lo && r<=p.band_hi;
-        printf("%s[%s] model sanity band for rms / model: [%.2f, %.2f] %s%s\n", in ? "" : RED, p.name.c_str(),
+        printf("%s%s model sanity band for rms / model: [%.2f, %.2f] %s%s\n", in ? "" : RED, head.c_str(),
                p.band_lo, p.band_hi, in ? "inside" : "OUTSIDE", in ? "" : RESET);
     }
+#if defined(LEGACY_BOOTSTRAP)
+    if( model ) printf("[ext KS] pipeline: skipped (LEGACY_BOOTSTRAP: the original path does not go through finalize_ntt())\n");
+#endif
 
     printf("\n--- Empirical failure rates ---\n");
     printf("fresh    : %zu/%zu = %.3e\n",
@@ -1036,6 +1161,7 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
         lut_outputs += n;
         if( wrong ) { ++lut_restarts; fresh(msg, ct); }
         else        { msg = gt; ct = bs; }
+        record_ext_ks_pipeline(scheme, i);   // R4-1
 
         if( (i+1)%100 == 0 ) {
             printf("  trial %lu/%lu\n", i+1, TRIALS);
@@ -1093,6 +1219,10 @@ void print_failure_bitid(const noise::Budget* model)
         if( !p.pooled.count() ) continue;
         bitid_stats("probe." + p.id + ".pooled", p.pooled);
         for( size_t k=0; k<p.per_key.size(); k++ ) bitid_stats("probe." + p.id + ".key" + std::to_string(k+1), p.per_key[k]);
+        if( p.model_sigma>0 ) {   // R4-1
+            bitid_f("probe." + p.id + ".model_sigma", p.model_sigma);
+            bitid_f("probe." + p.id + ".r", p.pooled.rms()/p.model_sigma);
+        }
     }
 #if MSG_BITS > 1
     bitid_u("fail.lut.wrong", lut_wrong);
@@ -1123,6 +1253,9 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
 
         auto model = build_model(scheme);
         if( scheme.two_key() ) two_key_probe().model_sigma = std::sqrt(model.V_2k);
+#if !defined(LEGACY_BOOTSTRAP)
+        ext_ks_probe(scheme.ks_raised()).model_sigma = std::sqrt(model.E_ms + model.E_ks);   // R4-1
+#endif
         last_model = model;
         const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
 #if MSG_BITS > 1

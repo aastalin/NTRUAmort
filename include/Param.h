@@ -26,7 +26,77 @@ struct NoiseDist {
 
 
 //---------------------------------------------------------------------------
+//   R4-1: external key switch at a raised modulus Q' (two keys only, cmake -DKS_QBITS=b)
+//
+//   Q' = ks_mod_for_bits(b), b in 22..30: the largest prime = 1 mod 2^14 below 2^b, so it has an
+//   n-point negacyclic NTT for every n <= 8192 and bit width b. Q' <= 2^30 keeps the lazily reduced
+//   key switch (at least 4 products per reduction) and the 32-bit KSK words.
+//   Default gadget at Q' (KS_QBITS without KS_BQ/KS_DROP): two digits of w' = floor((b-1)/3) bits
+//   above drop' = b - 2w' dropped bits, B' = 2^w' (ks_default_base / ks_default_drop).
+//   This file is the one source of truth for the table and the default gadget: CMake and
+//   scripts/noise_model.py read the "case <b>: return <value>;" lines below.
+//---------------------------------------------------------------------------
+
+inline uint64_t ks_mod_for_bits(int b) {
+    switch( b ) {
+        case 22: return 4079617;
+        case 23: return 8273921;
+        case 24: return 16760833;
+        case 25: return 33538049;
+        case 26: return 67043329;
+        case 27: return 133857281;
+        case 28: return 268369921;
+        case 29: return 536690689;
+        case 30: return 1073692673;
+        default: return 0;
+    }
+}
+
+inline uint64_t ks_default_base(int b) {
+    switch( b ) {
+        case 22: return 128;
+        case 23: return 128;
+        case 24: return 128;
+        case 25: return 256;
+        case 26: return 256;
+        case 27: return 256;
+        case 28: return 512;
+        case 29: return 512;
+        case 30: return 512;
+        default: return 0;
+    }
+}
+
+inline uint64_t ks_default_drop(int b) {
+    switch( b ) {
+        case 22: return 8;
+        case 23: return 9;
+        case 24: return 10;
+        case 25: return 9;
+        case 26: return 10;
+        case 27: return 11;
+        case 28: return 10;
+        case 29: return 11;
+        case 30: return 12;
+        default: return 0;
+    }
+}
+
+// b of the raised key switch (cmake -DKS_QBITS=b); 0 = the external key switch runs at q
+#if defined(KS_QBITS_OVERRIDE)
+    static uint64_t ks_qbits = KS_QBITS_OVERRIDE;
+#else
+    static uint64_t ks_qbits = 0;
+#endif
+
+
+//---------------------------------------------------------------------------
 //   Base ring, external key switch and blind-rotation shape
+//
+//   amortized_bq / amortized_dropq: base and dropped bits of the external key-switch gadget, at q;
+//   in a KS_QBITS build at Q' (KS_BQ/KS_DROP when given, else the default gadget above).
+//   paper_ks_bq / paper_ks_dropq: the set's own gadget at q (the paper's). A KS_QBITS build keeps it
+//   for the schemes whose key switch stays at q (the tests' one-key schemes, gen_amortized_keys()).
 //---------------------------------------------------------------------------
 
 #if defined(CONFIG_NATIVE_1024) || defined(CONFIG_NATIVE_2048) || defined(CONFIG_NATIVE_4096) || defined(CONFIG_NATIVE_8192)
@@ -41,12 +111,17 @@ struct NoiseDist {
     static uint64_t q = 796673;
     static uint64_t n = 1024;
 #if defined(KS_BQ_OVERRIDE)
-    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP=
+    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP= (at Q' with KS_QBITS)
     static uint64_t amortized_dropq = KS_DROP_OVERRIDE;
+#elif defined(KS_QBITS_OVERRIDE)
+    static uint64_t amortized_bq    = ks_default_base(KS_QBITS_OVERRIDE);   // R4-1: default gadget at Q'
+    static uint64_t amortized_dropq = ks_default_drop(KS_QBITS_OVERRIDE);
 #else
     static uint64_t amortized_bq    = 1ULL<<1;   // l_q = 15
     static uint64_t amortized_dropq = 5;
 #endif
+    static uint64_t paper_ks_bq    = 1ULL<<1;   // R4-1: the gadget at q of the #else branch above
+    static uint64_t paper_ks_dropq = 5;
 #ifdef HAMMING_OVERRIDE
     static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 78)
 #else
@@ -65,8 +140,11 @@ struct NoiseDist {
     static uint64_t q = 946177;
     static uint64_t n = 2048;
 #if defined(KS_BQ_OVERRIDE)
-    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP=
+    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP= (at Q' with KS_QBITS)
     static uint64_t amortized_dropq = KS_DROP_OVERRIDE;
+#elif defined(KS_QBITS_OVERRIDE)
+    static uint64_t amortized_bq    = ks_default_base(KS_QBITS_OVERRIDE);   // R4-1: default gadget at Q'
+    static uint64_t amortized_dropq = ks_default_drop(KS_QBITS_OVERRIDE);
 #elif defined(KS_PARAM_SHORT)
     static uint64_t amortized_bq    = 1ULL<<3;   // l_q = 5
     static uint64_t amortized_dropq = 5;
@@ -74,6 +152,8 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 7
     static uint64_t amortized_dropq = 6;
 #endif
+    static uint64_t paper_ks_bq    = 1ULL<<2;   // R4-1: the gadget at q of the #else branch above
+    static uint64_t paper_ks_dropq = 6;
 #ifdef HAMMING_OVERRIDE
     static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 46)
 #else
@@ -92,8 +172,11 @@ struct NoiseDist {
     static uint64_t q = 1892353;
     static uint64_t n = 4096;
 #if defined(KS_BQ_OVERRIDE)
-    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP=
+    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP= (at Q' with KS_QBITS)
     static uint64_t amortized_dropq = KS_DROP_OVERRIDE;
+#elif defined(KS_QBITS_OVERRIDE)
+    static uint64_t amortized_bq    = ks_default_base(KS_QBITS_OVERRIDE);   // R4-1: default gadget at Q'
+    static uint64_t amortized_dropq = ks_default_drop(KS_QBITS_OVERRIDE);
 #elif defined(KS_PARAM_SHORT)
     static uint64_t amortized_bq    = 1ULL<<3;   // l_q = 5
     static uint64_t amortized_dropq = 6;
@@ -101,6 +184,8 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<2;   // l_q = 8
     static uint64_t amortized_dropq = 5;
 #endif
+    static uint64_t paper_ks_bq    = 1ULL<<2;   // R4-1: the gadget at q of the #else branch above
+    static uint64_t paper_ks_dropq = 5;
 #ifdef HAMMING_OVERRIDE
     static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 32)
 #else
@@ -119,8 +204,11 @@ struct NoiseDist {
     static uint64_t q = 5767169;
     static uint64_t n = 8192;
 #if defined(KS_BQ_OVERRIDE)
-    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP=
+    static uint64_t amortized_bq    = KS_BQ_OVERRIDE;     // cmake -DKS_BQ= -DKS_DROP= (at Q' with KS_QBITS)
     static uint64_t amortized_dropq = KS_DROP_OVERRIDE;
+#elif defined(KS_QBITS_OVERRIDE)
+    static uint64_t amortized_bq    = ks_default_base(KS_QBITS_OVERRIDE);   // R4-1: default gadget at Q'
+    static uint64_t amortized_dropq = ks_default_drop(KS_QBITS_OVERRIDE);
 #elif defined(KS_PARAM_SHORT)
     static uint64_t amortized_bq    = 1ULL<<5;   // l_q = 3
     static uint64_t amortized_dropq = 8;
@@ -128,6 +216,8 @@ struct NoiseDist {
     static uint64_t amortized_bq    = 1ULL<<4;   // l_q = 4
     static uint64_t amortized_dropq = 7;
 #endif
+    static uint64_t paper_ks_bq    = 1ULL<<4;   // R4-1: the gadget at q of the #else branch above
+    static uint64_t paper_ks_dropq = 7;
 #ifdef HAMMING_OVERRIDE
     static uint64_t hamming = HAMMING_OVERRIDE;   // P3-A: cmake -DHAMMING= (default 26)
 #else
@@ -202,6 +292,8 @@ struct NoiseDist {
     // The native scheme keeps its own accumulator ring; these only let main.cpp compile.
     static uint64_t amortized_bq    = native_bq;
     static uint64_t amortized_dropq = 0;
+    static uint64_t paper_ks_bq     = native_bq;
+    static uint64_t paper_ks_dropq  = 0;
     #define ACC_PRESET_NOISE   NoiseDist::TERNARY, 0
     #define ACC_PRESET_WIDTHS  11,11,11
     #define AUT_PRESET_WIDTHS  11,11,11

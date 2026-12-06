@@ -157,6 +157,15 @@ done
 
 # configurations: "name|options"; LEGACY ones run BOOTSTRAP only
 P2="-DACC_PARAM=VAR8 -DENABLE_P2=ON"
+# R4-1: the raised external key switch (2-bit LUT, two keys, claim 2^-120): n=2048 at 2^26 with the
+# gadget (64, 3, 8), n=4096/8192 at 2^27 with the default gadget of include/Param.h
+raised() {   # $1 = n
+    local r="$P2 -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-120"
+    case $1 in
+        2048) echo "$r -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8" ;;
+        *)    echo "$r -DKS_QBITS=27" ;;
+    esac
+}
 CONFIGS=()
 add_n() {   # the full matrix rows of one ring degree
     local n=$1 P="-DPARAM=CONFIG_AMORTIZED_$1" parity
@@ -172,14 +181,16 @@ add_n() {   # the full matrix rows of one ring degree
               "${n}_var8_p2_twokey|$P $P2 -DTWO_KEY=ON"
               "${n}_parity|$P $parity"
               "${n}_var8_p2_k0|$P $P2 -DP2_DERIVE_K0=ON"
-              "${n}_paper_legacy|$P -DLEGACY_BOOTSTRAP=ON")
+              "${n}_paper_legacy|$P -DLEGACY_BOOTSTRAP=ON"
+              "${n}_raised|$P $(raised $n)")
 }
 if [ "$MATRIX" = quick ]; then
     P="-DPARAM=CONFIG_AMORTIZED_2048"
     CONFIGS=("2048_paper_p0|$P"
              "2048_var8_p2|$P $P2"
              "2048_var8_p2_lut2|$P $P2 -DMSG_BITS=2"
-             "2048_var8_p2_twokey|$P $P2 -DTWO_KEY=ON")
+             "2048_var8_p2_twokey|$P $P2 -DTWO_KEY=ON"
+             "2048_raised|$P $(raised 2048)")
 else
     for n in 2048 4096 8192; do add_n $n; done
 fi

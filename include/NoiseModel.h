@@ -29,6 +29,15 @@
 //   adds V_2k = n W sigma_e^2, W the mean NAF weight of a centred uniform x mod q (about l/3).
 //   NAND: the paper's formula bounds the sum of the two inputs by 4 E_out (q/16 per output), so
 //   the independent switch noise enters as E_eff = E_out + V_2k/4; LUT: kappa E_out + E_round + V_2k.
+//
+//   R4-1 (two keys, external key switch at a raised modulus Q' under F, gadget (B', l', drop') at
+//   Q'): the accumulators are switched Q -> Q' instead of Q -> q, and the n-ring result Q' -> q.
+//   E_ms and E_ks are then replaced by (true rounding variances, design_ks 3.1, with the /12 of
+//   critique F8; fv = 4p^2 v, vF = Var(F_i) = 1/2):
+//     E_ms = (q/Q')^2 (1 + N fv)/12 + n vF/12          Q -> Q' rounding times f_Q, Q' -> q rounding times F
+//     E_ks = (q/Q')^2 [n N l' gamma^2(w') sigma^2 + N 4^{drop'}/12 fv]
+//   and every formula above applies unchanged. The default (key switch at q) keeps the paper's
+//   E_ms = 1 + N fv (12 times the rounding variance), so the published numbers do not move.
 //---------------------------------------------------------------------------
 
 #include <cmath>
@@ -58,6 +67,12 @@ struct Budget {
     double E_round = 0;    // rounding of the input phase to Z_2N, (q/2N)^2 h/12
     // P3-A
     double V_2k = 0;       // two-key switch of the bootstrap input (0 with one key)
+    // R4-1: external key switch at q_ks = Q' (0: at q). E_ms and E_ks above are then the raised-mode
+    // terms, E_ms = E_ms1 + E_ms2 and E_ks = E_ks_gadget + E_ks_drop, all at the scale of q
+    uint64_t q_ks = 0;
+    double ks_scale = 0;                     // (q/Q')^2
+    double E_ms1 = 0, E_ms2 = 0;             // Q -> Q' rounding times f_Q (scaled), Q' -> q rounding times F
+    double E_ks_gadget = 0, E_ks_drop = 0;   // KSK noise times the digits, dropped bits times f_Q (both scaled)
 };
 
 // R4-0: everything the output-noise model reads. main.cpp's build_model() is the one place that
@@ -71,14 +86,13 @@ struct ModelInputs {
     double v = 0.5;           // variance of f' (ternary)
     double sigma2 = 0.5;      // noise variance of the external KSK
     uint64_t p_msg = 2;       // message modulus p (2: NAND)
-    uint64_t q_ks = 0;        // modulus of the external key switch; 0 = q (a raised modulus comes later)
+    uint64_t q_ks = 0;        // modulus of the external key switch; 0 or q: at q; else the raised Q' (R4-1)
     double vF = 0.5;          // variance of the dense key F (used with a raised key-switch modulus)
 };
 
 inline Budget budget(const ModelInputs& in)
 {
     if( !in.gQ || !in.gAut || !in.gq ) throw std::runtime_error("noise::budget: a gadget is missing in ModelInputs");
-    if( in.q_ks!=0 && in.q_ks!=in.q ) throw std::runtime_error("noise::budget: an external key switch at q_ks != q is not modelled yet");
     const helper::Gadget& gQ   = *in.gQ;
     const helper::Gadget& gAut = *in.gAut;
     const helper::Gadget& gq   = *in.gq;
@@ -97,6 +111,18 @@ inline Budget budget(const ModelInputs& in)
     b.E_ks    = dn*dN*static_cast<double>(gq.L)*gamma2(static_cast<uint32_t>(gq.logb))*in.sigma2
               + dN*(std::ldexp(1.0, 2*static_cast<int>(gq.drop))/12.0)*fv;
     b.E_round = std::pow(static_cast<double>(in.q)/(2.0*dN), 2.0)*static_cast<double>(h)/12.0;
+    if( in.q_ks!=0 && in.q_ks!=in.q ) {
+        // R4-1: external key switch at Q' = q_ks with the gadget gq at Q' (see the header comment)
+        const double s = std::pow(static_cast<double>(in.q)/static_cast<double>(in.q_ks), 2.0);
+        b.q_ks        = in.q_ks;
+        b.ks_scale    = s;
+        b.E_ms1       = s*(1.0 + dN*fv)/12.0;
+        b.E_ms2       = dn*in.vF/12.0;
+        b.E_ks_gadget = s*(dn*dN*static_cast<double>(gq.L)*gamma2(static_cast<uint32_t>(gq.logb))*in.sigma2);
+        b.E_ks_drop   = s*(dN*(std::ldexp(1.0, 2*static_cast<int>(gq.drop))/12.0)*fv);
+        b.E_ms        = b.E_ms1 + b.E_ms2;
+        b.E_ks        = b.E_ks_gadget + b.E_ks_drop;
+    }
 
     const double hh = static_cast<double>(h);
     b.blind_paper     = b.E_acc0 + hh*static_cast<double>(lpos+1)*b.dE_ep + hh*static_cast<double>(lpos)*b.E_ksaut;
@@ -176,6 +202,11 @@ inline void print(const Budget& b, uint64_t q_) {
     printf("  noise model (variances; P0-C):\n");
     printf("    E_ACC0=%.4g  dE_ep=%.4g  E_ksaut=%.4g  E_ms=%.4g  E_ks=%.4g  (q/Q)^2=%.4g\n",
            b.E_acc0, b.dE_ep, b.E_ksaut, b.E_ms, b.E_ks, b.scale);
+    if( b.q_ks ) {
+        printf("    E_ms and E_ks are raised-mode terms (R4-1, key switch at Q'=%lu, (q/Q')^2=%.4g): E_ms = %.4g (Q -> Q' "
+               "rounding) + %.4g (Q' -> q rounding, n vF/12); E_ks = %.4g (KSK noise) + %.4g (dropped bits)\n",
+               static_cast<unsigned long>(b.q_ks), b.ks_scale, b.E_ms1, b.E_ms2, b.E_ks_gadget, b.E_ks_drop);
+    }
     printf("    paper model     : sigma=%9.1f  p_fail=2^%.1f\n", std::sqrt(b.E_paper), log2_pfail(b.E_paper, q_));
     printf("    corrected model : sigma=%9.1f  p_fail=2^%.1f   (E_ksaut counted once)\n",
            std::sqrt(b.E_corrected), log2_pfail(b.E_corrected, q_));

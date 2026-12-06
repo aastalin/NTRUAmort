@@ -13,6 +13,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "NTRU.h"
 #include "NoiseModel.h"
@@ -433,11 +434,13 @@ inline void test_external_product(AmortizedScheme& scheme)
 
 inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
 {
-    // copy of the original NTRUScheme::keySwitching (EltwiseMultMod + EltwiseAddMod per term)
-    auto& engine = scheme.get_engine_q();
+    // copy of the original NTRUScheme::keySwitching (EltwiseMultMod + EltwiseAddMod per term), at the
+    // scheme's key-switch modulus m (q, or R4-1's raised Q', then switched Q' -> q like keySwitching)
+    const uint64_t m = scheme.ks_modulus();
+    auto& engine = scheme.get_engine_ks();
     std::vector<uint64_t> kj(n);
-    std::vector<Poly> decomp = create_poly_vector(scheme.l_q, n, q);
-    Poly pi(n, q), res(n, q), tmp(n, q);
+    std::vector<Poly> decomp = create_poly_vector(scheme.l_q, n, m);
+    Poly pi(n, m), res(n, m), tmp(n, m);
     uint64_t* tmp_ptr = tmp.get_ntt_data();
     uint64_t* res_ptr = res.get_ntt_data();
     for( size_t i=0; i<N; i++ ) {
@@ -447,7 +450,7 @@ inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
         } else {
             for( size_t k=0; k<n; k++ ) {
                 uint64_t v = static_cast<const Poly&>(ct[k])[N-i];
-                ptr[k] = (v==0) ? 0 : (q-v);
+                ptr[k] = (v==0) ? 0 : (m-v);
             }
         }
         helper::gadget_decomposition(decomp, pi, scheme.gadget_q);
@@ -455,12 +458,15 @@ inline Poly reference_key_switch(AmortizedScheme& scheme, std::vector<Poly>& ct)
             uint64_t* a_ptr = decomp[j].get_ntt_data(&engine);
             const uint32_t* k32 = scheme.ksk_ntt(i, j);
             for( size_t k=0; k<n; k++ ) kj[k] = k32[k];
-            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, kj.data(), n, q, 1);
-            intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, q);
+            intel::hexl::EltwiseMultMod(tmp_ptr, a_ptr, kj.data(), n, m, 1);
+            intel::hexl::EltwiseAddMod(res_ptr, res_ptr, tmp_ptr, n, m);
         }
     }
     res.inverse_ntt_to_coeff(&engine);
-    return res;
+    if( !scheme.ks_raised() ) return res;
+    Poly out(n, q);
+    scheme.modulusSwitching(out, res, q);
+    return out;
 }
 
 inline void test_key_switch(AmortizedScheme& scheme)
@@ -1090,6 +1096,243 @@ inline void test_two_key_lut()
 }
 
 //---------------------------
+//   R4-1: external key switch at a raised modulus Q' under the dense user key F
+//---------------------------
+
+// the noise model of a scheme whose key switch is at its ks_modulus() (raised terms when raised)
+inline noise::Budget scheme_model(const AmortizedScheme& s, uint64_t p)
+{
+    noise::ModelInputs in;
+    in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
+    in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
+    in.s2 = acc_noise.variance();
+    in.p_msg = p;
+    if( s.ks_raised() ) in.q_ks = s.ks_modulus();
+    return noise::budget(in);
+}
+
+// two keys with the key switch at Q', gadget (B', drop') at Q', in the canonical key-generation order
+inline void keygen_raised(AmortizedScheme& s, uint64_t p, uint64_t Qk, uint64_t base, uint64_t drop, double sigma_e)
+{
+    s.set_message_modulus(p);
+    s.set_two_key(true);
+    s.set_ks_modulus(Qk);
+    s.gen_sk_key();
+    s.gen_evk_key((5*q+4) / 8);
+    s.gen_gadget_matrix(base, drop, acc_gadget_widths, aut_gadget_widths);
+    s.gen_two_key_ksk(sigma_e);
+    s.gen_bs_key((Q+2) / 4);
+    s.gen_ks_key();
+    s.gen_automorphism_ks_key();
+}
+
+// decompose xs (values mod `mod`) with g; the largest |sum_j g_j d_j - x| (centred mod `mod`) and
+// whether every digit, centred, lies in [-2^(w_j-1), 2^(w_j-1))
+inline std::pair<int64_t, bool> recomposition_check(const helper::Gadget& g, const Poly& xs, uint64_t mod)
+{
+    std::vector<Poly> d = create_poly_vector(g.L, xs.size(), mod);
+    helper::gadget_decomposition(d, xs, g);
+    const int64_t m = static_cast<int64_t>(mod);
+    int64_t worst = 0;
+    bool digits = true;
+    for( size_t i=0; i<xs.size(); i++ ) {
+        __int128 rec = 0;
+        for( size_t j=0; j<g.L; j++ ) {
+            const uint64_t v = static_cast<const Poly&>(d[j])[i];
+            const int64_t c = (v>mod/2) ? static_cast<int64_t>(v)-m : static_cast<int64_t>(v);
+            const int64_t half = int64_t(1) << (g.width[j]-1);
+            digits &= (c>=-half && c<half);
+            rec += static_cast<__int128>(c)*static_cast<__int128>(g.mat[j]);
+        }
+        int64_t e = static_cast<int64_t>(((static_cast<__int128>(static_cast<const Poly&>(xs)[i]) - rec) % m + m) % m);
+        if( e>m/2 ) e -= m;
+        worst = std::max(worst, e<0 ? -e : e);
+    }
+    return { worst, digits };
+}
+
+// design_ks 9: checks 1-11 (check 4 per critique F7), with Q' = ks_mod_for_bits(28), its default
+// gadget (512, 2, 10), p = 4 and sigma_e = 8, whatever the build's own key-switch options are
+inline void test_raised_ks()
+{
+    const int bits = 28;
+    const uint64_t p  = 4;
+    const uint64_t Qk = ks_mod_for_bits(bits);
+    const uint64_t Bk = ks_default_base(bits), dk = ks_default_drop(bits);
+    const double sigma_e = 8.0;
+    printf("  [ksraise] external key switch at Q'=%lu (2^%d table prime) under F, default gadget (B'=%lu, drop'=%lu), "
+           "p=%lu, sigma_e=%.0f\n", static_cast<unsigned long>(Qk), bits, static_cast<unsigned long>(Bk),
+           static_cast<unsigned long>(dk), static_cast<unsigned long>(p), sigma_e);
+    char msg[320];
+
+    // 1. refusals: one key; a modulus that is not a prime = 1 mod 2n in (q, 2^30]; after gen_sk_key()
+    check(throws_with([&]{ AmortizedScheme t; t.set_ks_modulus(Qk); }, "needs two keys"),
+          "set_ks_modulus with one key is refused (the KSK would put the sparse key at Q')");
+    struct Bad { uint64_t mod; const char* reason; };
+    const Bad bad[] = { { (1ULL<<28)+1, "must be prime" }, { 268435399, "= 1 mod 2n" },
+                        { 786433, "q < Q' <= 2^30" }, { 2147352577, "q < Q' <= 2^30" } };
+    bool refused = true;
+    for( const auto& b : bad ) {
+        refused &= throws_with([&]{ AmortizedScheme t; t.set_two_key(true); t.set_ks_modulus(b.mod); }, b.reason);
+    }
+    check(refused, "set_ks_modulus refuses 2^28+1 (composite), 268435399 (prime, not = 1 mod 2n), 786433 (< q) and "
+                   "2147352577 (> 2^30), naming the reason");
+
+    AmortizedScheme s;
+    keygen_raised(s, p, Qk, Bk, dk, sigma_e);
+    check(throws_with([&]{ s.set_ks_modulus(ks_mod_for_bits(27)); }, "before gen_sk_key"),
+          "set_ks_modulus after gen_sk_key() is refused");
+
+    // 2. the gadget at Q' and the KSK words
+    {
+        uint32_t mx = 0;
+        for( size_t i=0; i<N; i++ ) {
+            for( size_t j=0; j<s.l_q; j++ ) {
+                const uint32_t* k = s.ksk_ntt(i, j);
+                for( size_t t=0; t<n; t++ ) mx = std::max(mx, k[t]);
+            }
+        }
+        snprintf(msg, sizeof(msg), "gadget at Q': l'=%zu digits of 2^%lu, drop'=%lu; every KSK word < Q' (max %u); KSK %zu bytes = N l' n 4",
+                 s.l_q, static_cast<unsigned long>(s.gadget_q.logb), static_cast<unsigned long>(s.gadget_q.drop), mx, s.ksk_bytes());
+        check(s.ks_raised() && s.ks_modulus()==Qk && s.l_q==2 && s.gadget_q.base==Bk && s.gadget_q.drop==dk && mx<Qk
+              && s.ksk_bytes()==static_cast<size_t>(N)*2*n*4, msg);
+    }
+
+    // 3. decomposition at Q': random values and the edges 0, Q'-1, Q'/2, Q'/2+1
+    {
+        std::mt19937_64 gen(3);
+        Poly x(n, Qk);
+        const uint64_t edge[4] = { 0, Qk-1, Qk/2, Qk/2+1 };
+        for( size_t i=0; i<n; i++ ) x[i] = (i<4) ? edge[i] : gen() % Qk;
+        const auto [worst, digits] = recomposition_check(s.gadget_q, x, Qk);
+        snprintf(msg, sizeof(msg), "decomposition at Q': digits in [-B'/2, B'/2), sum_j g_j d_j within 2^(drop'-1) = %lld of x "
+                 "mod Q' (max %lld; edges 0, Q'-1, Q'/2, Q'/2+1)", 1LL << (dk-1), static_cast<long long>(worst));
+        check(digits && worst<=(int64_t(1) << (dk-1)), msg);
+    }
+
+    // 4. critique F7: no lost-carry guard. Q' = 2^24 - 16383 with (16, 2, 16): every input whose top
+    //    digit wraps (t = x + offset in [2^24 - 2^15, Q'-1]), and every x in that range, still
+    //    reconstructs within 2^15 (exhaustive, 16,385 values each)
+    {
+        const uint64_t Qc = 16760833;
+        const uint64_t lo = (uint64_t(1) << 24) - (uint64_t(1) << 15);
+        bool built = true;
+        helper::Gadget g;
+        try { g = helper::init_gadget(16, Qc, 16); } catch( const std::exception& ) { built = false; }
+        int64_t worst = -1;
+        bool digits = false;
+        if( built ) {
+            Poly xs(2*(Qc-lo), Qc);
+            for( uint64_t v=lo; v<Qc; v++ ) {
+                xs[v-lo] = v;                                      // x in [2^24 - 2^15, Q'-1]
+                xs[(Qc-lo) + (v-lo)] = (v + Qc - g.offmod) % Qc;   // x + offset = v: the top digit wraps
+            }
+            std::tie(worst, digits) = recomposition_check(g, xs, Qc);
+        }
+        snprintf(msg, sizeof(msg), "init_gadget(16, 16760833, 16) builds (no lost-carry guard) and all 16,385 inputs in "
+                 "[2^24 - 2^15, Q'-1] and the 16,385 whose top digit wraps reconstruct within 2^15 mod Q' (max %lld)",
+                 static_cast<long long>(worst));
+        check(built && digits && worst>=0 && worst<=(int64_t(1) << 15), msg);
+    }
+
+    // 5. the lazily reduced key switch at Q' == term by term at Q', then the same Q' -> q
+    {
+        std::mt19937_64 gen(19);
+        bool ok = true;
+        for( int trial=0; trial<2; trial++ ) {
+            std::vector<Poly> ct;
+            for( size_t k=0; k<n; k++ ) ct.push_back(random_poly(N, Qk, gen));
+            Poly ref = reference_key_switch(s, ct);
+            Poly res = s.keySwitching(ct);
+            ok &= equal(ref, res) && res.mod()==q;
+        }
+        check(ok, "keySwitching at Q' == term-by-term EltwiseMultMod/EltwiseAddMod at Q' followed by the same Q' -> q "
+                  "(2 random inputs, result at q)");
+    }
+
+    const auto model = scheme_model(s, p);
+
+    // 6. pipeline Q -> Q' -> KS -> q: 2 x n random accumulators through finalize_ntt()
+    {
+        std::mt19937_64 gen(11);
+        NoiseStats st;
+        for( int t=0; t<2; t++ ) st.record_vector(s.ks_pipeline_errors(gen, (Q+4)/8));
+        const double sm = std::sqrt(model.E_ms + model.E_ks);
+        const double r = st.rms()/sm;
+        snprintf(msg, sizeof(msg), "Q -> Q' -> key switch at Q' -> q on %zu random slots: error rms %.1f, model sqrt(E_ms + E_ks) "
+                 "%.1f, ratio %.3f (band 0.95-1.05; mean %.2f)", st.count(), st.rms(), sm, r, st.mean());
+        check(r>0.95 && r<1.05, msg);
+    }
+
+    // 7-9. p = 4 table: P0 path (0 wrong, rms against the corrected model), original path identical, P2 path
+    {
+        const auto lut = s.make_lut({1, 3, 0, 2});
+        Poly m = generate_random_message(n, q, p);
+        auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+        Poly expect(n, q);
+        for( size_t i=0; i<n; i++ ) expect[i] = lut.table[m[i]];
+
+        Poly out = s.bootstrapping_ntt(ct, lut);
+        const auto [rms, wrong] = lut_output_check(s, out, expect, p);
+        const double ratio = rms/std::sqrt(model.E_corrected);
+        snprintf(msg, sizeof(msg), "P0 path, p=4 table: %zu/%lu outputs wrong; output rms / corrected model = %.3f (band 0.8-1.15; "
+                 "model sigma %.0f)", wrong, static_cast<unsigned long>(n), ratio, std::sqrt(model.E_corrected));
+        check(wrong==0 && ratio>0.8 && ratio<1.15, msg);
+
+        Poly out_l = s.bootstrapping_legacy(ct, lut);
+        check(hash_words(static_cast<const Poly&>(out_l).data(), n)==hash_words(static_cast<const Poly&>(out).data(), n),
+              "original path with the raised key switch: identical ciphertext");
+
+        s.gen_bs_key_p2((Q+2)/4);
+        Poly out2 = s.bootstrapping_p2(ct, lut);
+        const auto [rms2, wrong2] = lut_output_check(s, out2, expect, p);
+        snprintf(msg, sizeof(msg), "P2 path, p=4 table: %zu/%lu outputs wrong (rms %.0f, P2 model sigma %.0f)",
+                 wrong2, static_cast<unsigned long>(n), rms2, std::sqrt(model.E_p2));
+        check(wrong2==0, msg);
+    }
+
+    // 10. NAND (p = 2 keys) through the raised key switch
+    {
+        AmortizedScheme t;
+        keygen_raised(t, 2, Qk, Bk, dk, sigma_e);
+        const uint64_t delta_q = (q+2)/4;
+        Poly pt_a = generate_random_binary(n, q);
+        Poly pt_b = generate_random_binary(n, q);
+        auto ct_a = t.encrypt(pt_a, delta_q);
+        auto ct_b = t.encrypt(pt_b, delta_q);
+        auto ct   = t.nand(ct_a, ct_b);
+        Poly expect(n, q);
+        for( size_t i=0; i<n; i++ ) expect[i] = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
+        Poly bs = t.bootstrapping_ntt(ct);
+        const auto [rms, wrong] = lut_output_check(t, bs, expect, 2);
+        snprintf(msg, sizeof(msg), "NAND (p=2 keys) through the raised key switch: %zu/%lu wrong (rms %.0f, corrected model sigma %.0f)",
+                 wrong, static_cast<unsigned long>(n), rms, std::sqrt(scheme_model(t, 2).E_corrected));
+        check(wrong==0, msg);
+    }
+
+    // 11. the build's own Q' and gadget at Q' (KS_QBITS builds)
+#ifdef KS_QBITS_OVERRIDE
+    {
+        const int b = static_cast<int>(ks_qbits);
+        const uint64_t Qb = ks_mod_for_bits(b);
+        bool ok = Qb!=0 && intel::hexl::IsPrime(Qb) && Qb % (uint64_t(1) << 14)==1 && std::bit_width(Qb-1)==static_cast<unsigned>(b);
+        size_t L = 0;
+        if( ok ) {
+            const helper::Gadget g = helper::init_gadget(amortized_bq, Qb, amortized_dropq);
+            L = g.L;
+            ok &= (L>=1 && L<=4);
+        }
+        snprintf(msg, sizeof(msg), "this build (KS_QBITS=%d): Q'=%lu is prime, = 1 mod 2^14, %d bits; its gadget at Q' "
+                 "(%lu, %zu, %lu) has l' <= 4", b, static_cast<unsigned long>(Qb), b, static_cast<unsigned long>(amortized_bq),
+                 L, static_cast<unsigned long>(amortized_dropq));
+        check(ok, msg);
+    }
+#else
+    printf("    [skip] check 11 (the build's Q' and its gadget at Q'): this build has no KS_QBITS\n");
+#endif
+}
+
+//---------------------------
 //   R4-0: FIXED_SEED
 //---------------------------
 
@@ -1136,6 +1379,7 @@ inline int run_all()
         { "p2",     [&]{ test_p2_layers(scheme); test_p2_small_m(scheme); test_p2_last_layer(scheme); test_p2_end_to_end(scheme); } },
         { "lut",    [&]{ test_lut_test_vector(); test_lut_binary(scheme); test_lut_end_to_end(4); } },
         { "twokey", [&]{ test_two_key(); test_two_key_lut(); } },
+        { "ksraise", [&]{ test_raised_ks(); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
 

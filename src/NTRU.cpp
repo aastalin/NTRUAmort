@@ -99,6 +99,11 @@ NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc
     red_q = helper::LazyReducer(q);
     red_Q = helper::LazyReducer(Q);
 
+    // R4-1: the external key switch runs at q unless AmortizedScheme::set_ks_modulus() raises it
+    q_ks = q;
+    engine_ks = engine_q.get();
+    red_ks = red_q;
+
     prof::set_acc_modulus(Q);
 }
 
@@ -115,28 +120,35 @@ void NTRUScheme::gen_evk_key(uint64_t delta)
     evk = poly_mul(g, finv, *engine_q, n, q);
 }
 
+// KSK_{i,j} = (e_ij + g_j f_Q[i]) f^-1 at the key-switch modulus m = q_ks: q, or in raised mode (R4-1)
+// Q' with the gadget at Q' and F^-1 mod Q' (f holds the dense user key F with two keys). The noise
+// e_ij is drawn as at q (same random words), so only the modulus of the stored values changes.
 void NTRUScheme::gen_ks_key()
 {
-    if( q>=(1ULL<<32) ) throw std::runtime_error("32-bit KSK storage needs q < 2^32");
+    const uint64_t m = q_ks;
+    if( m>=(1ULL<<32) ) throw std::runtime_error("32-bit KSK storage needs a key-switch modulus < 2^32");
+    if( ks_raised() && finv_ks_ntt.size()!=n ) {
+        throw std::runtime_error("gen_ks_key: F^-1 mod Q' is missing (gen_sk_key() makes it after set_ks_modulus())");
+    }
     ksk32.assign(static_cast<size_t>(N)*l_q*n, 0);
     std::vector<uint64_t> tmp(n);
 
-    Poly r(n, q);
-    auto engine = engine_q.get();
-    uint64_t* finv_ntt = finv.get_ntt_data(engine);
+    Poly r(n, m);
+    auto engine = engine_ks;
+    uint64_t* finv_ntt = ks_raised() ? finv_ks_ntt.data() : finv.get_ntt_data(engine);
 
     for( size_t i=0; i<N; i++ ) {
         int64_t  val   = (f_acc[i]>Q/2) ? static_cast<int64_t>(f_acc[i])-static_cast<int64_t>(Q) : static_cast<int64_t>(f_acc[i]);
-        uint64_t val_q = (val<0) ? static_cast<uint64_t>(val+q) : static_cast<uint64_t>(val);
+        uint64_t val_q = (val<0) ? static_cast<uint64_t>(val+m) : static_cast<uint64_t>(val);
 
         for( size_t j=0; j<l_q; j++ ) {
             generate_random_ternary(r);
-            uint64_t data = static_cast<uint64_t>((static_cast<unsigned __int128>(gadget_q.mat[j])*val_q) % q);
+            uint64_t data = static_cast<uint64_t>((static_cast<unsigned __int128>(gadget_q.mat[j])*val_q) % m);
             data += r[0];
-            r[0]  = (data>=q) ? (data-q) : data;
+            r[0]  = (data>=m) ? (data-m) : data;
 
             uint64_t* r_ntt = r.get_ntt_data(engine);
-            intel::hexl::EltwiseMultMod(tmp.data(), r_ntt, finv_ntt, n, q, 1);
+            intel::hexl::EltwiseMultMod(tmp.data(), r_ntt, finv_ntt, n, m, 1);
             uint32_t* dst = ksk32.data() + (i*l_q + j)*n;
             for( size_t k=0; k<n; k++ ) dst[k] = static_cast<uint32_t>(tmp[k]);
         }
@@ -145,7 +157,7 @@ void NTRUScheme::gen_ks_key()
 
 void NTRUScheme::gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t drop_q, uint64_t drop_Q)
 {
-    gadget_q = helper::init_gadget(base_q, q, drop_q);
+    gadget_q = helper::init_gadget(base_q, q_ks, drop_q);   // at the key-switch modulus (q here)
     l_q = gadget_q.L;
 
     gadget_Q = helper::init_gadget(base_Q, Q, drop_Q);
@@ -281,18 +293,29 @@ void NTRUScheme::modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod)
 
 // ct is read through the const overloads only: the non-const Poly::data() would clear the NTT
 // flags of every input row (a write, and a data race once several threads gather from the rows)
+// R4-1: everything runs at the key-switch modulus m = q_ks (q, or Q' in raised mode, where the n-ring
+// result is switched Q' -> q at the end: ct F = (q/Q') (ct' F) + r F, |r_i| <= 1/2).
 Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
 {
     PROF_CAT(prof::CAT_EXTKS);
-    std::vector<Poly> decomp = create_poly_vector(l_q, n, q);
-    Poly pi(n,q), res(n, q);
+    const uint64_t m = q_ks;
+    if( ct.size()!=n ) throw std::runtime_error("keySwitching: expects n accumulators");
+    for( const auto& c : ct ) {
+        if( c.mod()!=m || c.size()!=N ) {
+            throw std::runtime_error("keySwitching: the accumulators must have degree N and be at the key-switch modulus "
+                                     + std::to_string(m) + " (got degree " + std::to_string(c.size()) + " mod "
+                                     + std::to_string(c.mod()) + ")");
+        }
+    }
+    std::vector<Poly> decomp = create_poly_vector(l_q, n, m);
+    Poly pi(n, m), res(n, m);
 
-    auto engine = engine_q.get();
+    auto engine = engine_ks;
     uint64_t* res_ptr = res.get_ntt_data();
 
     // P0-B: N*l_q products accumulate unreduced; reduce only if the 64-bit bound is reached
     std::vector<uint64_t> acc(n, 0);
-    const uint64_t max_terms = red_q.max_terms();
+    const uint64_t max_terms = red_ks.max_terms();
     uint64_t terms = 0;
 
     for( size_t i=0; i<N; i++ ) {
@@ -306,7 +329,7 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
                 for( size_t k=0; k<n; k++ ) {
                     const uint64_t* row = ct[k].data();
                     uint64_t v = row[N-i];
-                    ptr[k] = (v==0) ? 0 : (q-v);
+                    ptr[k] = (v==0) ? 0 : (m-v);
                 }
             }
         }
@@ -317,7 +340,7 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
 
         {
             PROF_SEG(prof::SEG_DECOMP);
-            PROF_COUNT_DECOMP(q, 1);
+            PROF_COUNT_DECOMP(m, 1);
             helper::gadget_decomposition(decomp, pi, gadget_q);
         }
         for( size_t j=0; j<l_q; j++ ) {
@@ -325,17 +348,23 @@ Poly NTRUScheme::keySwitching(const std::vector<Poly>& ct)
             const uint32_t* b_ptr = ksk_ntt(i, j);
             PROF_SEG(prof::SEG_MAC);
             if( terms+1>max_terms ) {
-                for( size_t k=0; k<n; k++ ) acc[k] = red_q.reduce(acc[k]);
+                for( size_t k=0; k<n; k++ ) acc[k] = red_ks.reduce(acc[k]);
                 terms = 1;
             }
             uint64_t* acc_ptr = acc.data();
             for( size_t k=0; k<n; k++ ) acc_ptr[k] += helper::mul_u32(a_ptr[k], b_ptr[k]);
             terms++;
         }
-        PROF_COUNT_MAC(q, l_q);
+        PROF_COUNT_MAC(m, l_q);
     }
-    for( size_t k=0; k<n; k++ ) res_ptr[k] = red_q.reduce(acc[k]);
+    for( size_t k=0; k<n; k++ ) res_ptr[k] = red_ks.reduce(acc[k]);
     res.inverse_ntt_to_coeff(engine);
+    if( ks_raised() ) {
+        PROF_SEG(prof::SEG_MOVE);
+        Poly out(n, q);
+        modulusSwitching(out, res, q);
+        return out;
+    }
     return res;
 }
 
@@ -526,6 +555,9 @@ void AmortizedScheme::gen_sk_key()
             generate_random_ternary(f);
             if( !find_inverse(F_ptr, f, *engine_q, workspace, n, q) ) continue;
             f.inverse_ntt_to_coeff(engine_q.get());
+            // R4-1: with the key switch at Q', F must also be invertible mod Q' (else redraw: this changes
+            // the random stream in raised mode only); NTT(F^-1 mod Q') is kept for gen_ks_key()
+            if( ks_raised() && !inverse_mod_ks(f, workspace) ) continue;
             finv.inverse_ntt_to_coeff(engine_q.get());
             break;
         }
@@ -615,7 +647,7 @@ void AmortizedScheme::gen_automorphism_ks_key()
 void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
                                         const std::vector<uint32_t>& widths_Q, const std::vector<uint32_t>& widths_aut)
 {
-    gadget_q = helper::init_gadget(base_q, q, drop_q);
+    gadget_q = helper::init_gadget(base_q, q_ks, drop_q);   // R4-1: at the key-switch modulus (q, or Q')
     l_q = gadget_q.L;
 
     // both exact gadgets must cover log2 Q; the error names the option that sets the widths (the
@@ -801,13 +833,14 @@ Poly AmortizedScheme::bootstrapping_legacy(Poly& ct, const Poly& tv, const Poly&
         mpmul(ACC, bsk_pos[k], vec, buf);
     }
 
-    std::vector<Poly> res = create_poly_vector(n, N, q);
+    // R4-1: Q -> q_ks (q, or Q' in raised mode); keySwitching() ends at q
+    std::vector<Poly> res = create_poly_vector(n, N, q_ks);
     {
         PROF_CAT(prof::CAT_EXTKS);
         PROF_SEG(prof::SEG_MOVE);
         for( size_t k=0; k<n; k++ ) {
             ACC[k] += offset;
-            modulusSwitching(res[k], ACC[k], q);
+            modulusSwitching(res[k], ACC[k], q_ks);
         }
     }
     return keySwitching(res);
@@ -1002,7 +1035,8 @@ void AmortizedScheme::cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t 
 
 Poly AmortizedScheme::finalize_ntt(const uint64_t* acc, uint64_t offset)
 {
-    std::vector<Poly> res = create_poly_vector(n, N, q);
+    // R4-1: the accumulators are switched Q -> q_ks (q, or Q' in raised mode); keySwitching() ends at q
+    std::vector<Poly> res = create_poly_vector(n, N, q_ks);
     Poly coeff(N, Q);
     for( size_t k=0; k<n; k++ ) {
         {
@@ -1014,7 +1048,7 @@ Poly AmortizedScheme::finalize_ntt(const uint64_t* acc, uint64_t offset)
         PROF_CAT(prof::CAT_EXTKS);
         PROF_SEG(prof::SEG_MOVE);
         coeff += offset;
-        modulusSwitching(res[k], coeff, q);
+        modulusSwitching(res[k], coeff, q_ks);
     }
     return keySwitching(res);
 }
@@ -1118,6 +1152,56 @@ void AmortizedScheme::set_two_key(bool on)
 {
     if( acc_key_ready ) throw std::runtime_error("set_two_key() must come before gen_sk_key()");
     two_key_on = on;
+}
+
+//---------------------------
+//   R4-1: external key switch at a raised modulus Q' under the dense user key F
+//---------------------------
+
+void AmortizedScheme::set_ks_modulus(uint64_t mod)
+{
+    const std::string what = "set_ks_modulus(" + std::to_string(mod) + "): ";
+    if( acc_key_ready ) throw std::runtime_error(what + "must come before gen_sk_key() (F^-1 mod Q' and the KSK are made from it)");
+    if( gadget_q.L!=0 ) throw std::runtime_error(what + "must come before gen_gadget_matrix() (the gadget is built at the key-switch modulus)");
+    if( mod==q ) {   // the default: the key switch at q
+        q_ks = q;
+        engine_ks_own.reset();
+        engine_ks = engine_q.get();
+        red_ks = red_q;
+        finv_ks_ntt.clear();
+        return;
+    }
+    if( !two_key_on ) {
+        throw std::runtime_error(what + "a raised key-switch modulus needs two keys (call set_two_key(true) first): with one key the "
+                                 "external KSK would put the sparse key at Q', a modulus its security estimates do not cover");
+    }
+    if( mod<=q || mod>(1ULL<<30) ) {
+        throw std::runtime_error(what + "Q' must satisfy q < Q' <= 2^30 (q = " + std::to_string(q) + "; 2^30 keeps the lazily "
+                                 "reduced key switch and the 32-bit KSK words)");
+    }
+    if( mod%(2*n)!=1 ) throw std::runtime_error(what + "Q' must be = 1 mod 2n (2n = " + std::to_string(2*n) + ") for the n-point NTT");
+    if( !intel::hexl::IsPrime(mod) ) throw std::runtime_error(what + "Q' must be prime");
+    if( mod==Q ) throw std::runtime_error(what + "Q' must differ from the accumulator modulus Q (transforms are counted by modulus)");
+    q_ks = mod;
+    engine_ks_own = std::make_unique<intel::hexl::NTT>(n, mod);
+    engine_ks = engine_ks_own.get();
+    red_ks = helper::LazyReducer(mod);
+    finv_ks_ntt.clear();
+}
+
+// finv_ks_ntt = NTT(F^-1 mod Q') for the dense key F (coefficients 0, 1, q-1 at q); false if F is not
+// invertible mod Q'. F is read through const access only.
+bool AmortizedScheme::inverse_mod_ks(const Poly& F, std::vector<uint64_t>& workspace)
+{
+    Poly Fk(n, q_ks);
+    for( size_t i=0; i<n; i++ ) {
+        const uint64_t v = F[i];
+        Fk[i] = (v==q-1) ? q_ks-1 : v;
+    }
+    finv_ks_ntt.assign(n, 0);
+    if( find_inverse(finv_ks_ntt.data(), Fk, *engine_ks, workspace, n, q_ks) ) return true;
+    finv_ks_ntt.clear();
+    return false;
 }
 
 // K_l = (e_l + 2^l F) / f_s in NTT form, l < bit_width(q-1); e_l rounded Gaussian of standard
@@ -1238,6 +1322,46 @@ void AmortizedScheme::autKeySwitching(Poly& res, Poly& ct)
 //---------------------------
 //   Analysis
 //---------------------------
+
+// R4-1: finalize_ntt() adds `offset` to every coefficient, switches Q -> q_ks, key-switches to the
+// key-switch target (f: F with two keys, the sparse key with one) and, raised, switches Q' -> q, so
+// slot k of its result has the phase (q/Q) phi_k + error, phi_k = ((c_k + offset) f_Q)_0 mod Q. phi_k
+// is computed exactly (__int128, O(nN)) and the error, num/Q with num = phase_k Q - q phi_k centred
+// mod qQ, is rounded to an integer (at most 1/12 of variance, far below E_ms + E_ks).
+std::vector<int64_t> AmortizedScheme::ks_pipeline_errors(std::mt19937_64& gen, uint64_t offset)
+{
+    std::vector<int64_t> fq(N);   // f_Q, centred (read through const access)
+    const Poly& fa = f_acc;
+    for( size_t i=0; i<N; i++ ) fq[i] = (fa[i]>Q/2) ? static_cast<int64_t>(fa[i])-static_cast<int64_t>(Q) : static_cast<int64_t>(fa[i]);
+    offset %= Q;
+
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N);
+    std::vector<uint64_t> c(N), phi(n);
+    for( size_t k=0; k<n; k++ ) {
+        for( size_t i=0; i<N; i++ ) c[i] = gen() % Q;
+        // (c' f_Q)_0 = c'_0 f_Q[0] - sum_{i>=1} c'_{N-i} f_Q[i] (negacyclic), c' = c + offset mod Q
+        auto cp = [&](size_t i) -> __int128 { const uint64_t v = c[i] + offset; return static_cast<__int128>(v>=Q ? v-Q : v); };
+        __int128 a = cp(0)*fq[0];
+        for( size_t i=1; i<N; i++ ) a -= cp(N-i)*fq[i];
+        a %= static_cast<__int128>(Q);
+        if( a<0 ) a += Q;
+        phi[k] = static_cast<uint64_t>(a);
+        engine_Q->ComputeForward(acc.data() + k*N, c.data(), 1, 1);
+    }
+    Poly out = finalize_ntt(acc.data(), offset);
+    const Poly ph = phase(out);
+
+    std::vector<int64_t> errs(n);
+    const __int128 qQ = static_cast<__int128>(q)*Q;
+    for( size_t k=0; k<n; k++ ) {
+        __int128 num = (static_cast<__int128>(ph[k])*Q - static_cast<__int128>(q)*phi[k]) % qQ;
+        if( num<0 ) num += qQ;
+        if( num>qQ/2 ) num -= qQ;
+        const __int128 e = (num>=0) ? (num + Q/2)/Q : -((-num + Q/2)/Q);
+        errs[k] = static_cast<int64_t>(e);
+    }
+    return errs;
+}
 
 void AmortizedScheme::degree_upper_bound_test(size_t count)
 {

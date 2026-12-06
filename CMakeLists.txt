@@ -100,9 +100,9 @@ add_definitions(-DMSG_BITS=${MSG_BITS})
 # P3-A: two keys. TWO_KEY=ON: users' ciphertexts, the NAND key and the external KSK under a
 # dense ternary key F, the blind rotation under the sparse key f_s, one F -> f_s gadget key
 # switch per bootstrap (base 2, NAF digits). TWO_KEY_SIGMA: standard deviation of the
-# switching-key noise, >= 1 (default: the largest that keeps the predicted p_fail at 2^-64; a set
-# without that room is an error). HAMMING: weight h of the sparse key (amortized sets; the note's
-# 35/26/23 assume two keys).
+# switching-key noise, >= 1 (default: the largest that keeps the predicted p_fail at 2^-64, or at
+# 2^(P_FAIL_CLAIM - 2) when P_FAIL_CLAIM is given (R4-1); a set without that room is an error).
+# HAMMING: weight h of the sparse key (amortized sets; the note's 35/26/23 assume two keys).
 run_option(TWO_KEY OFF)
 run_option(TWO_KEY_SIGMA "")
 run_option(HAMMING "")
@@ -170,7 +170,9 @@ endif()
 
 # R4-0: P_FAIL_CLAIM=c, the claimed log2 failure probability (e.g. -120). FAILURE_PROBABILITY then
 # checks the measured output noise against it (claim gate) and the parameter report compares the
-# model with it. Reporting only: it changes no key and no parameter.
+# model with it and with c - 2. R4-1: in a TWO_KEY build without TWO_KEY_SIGMA it also sets the
+# target of sigma_e: the largest sigma_e whose model p_fail is <= 2^(c - 2) (a fixed 2-bit margin;
+# 2^-64 without P_FAIL_CLAIM). It changes no other key or parameter.
 run_option(P_FAIL_CLAIM "")
 if(NOT P_FAIL_CLAIM STREQUAL "")
     if(NOT P_FAIL_CLAIM MATCHES "^-[1-9][0-9]?[0-9]?$")
@@ -181,7 +183,13 @@ if(NOT P_FAIL_CLAIM STREQUAL "")
     endif()
     add_definitions(-DP_FAIL_CLAIM=${P_FAIL_CLAIM})
 endif()
-message(STATUS "Checks: FIXED_SEED=${FIXED_SEED} P_FAIL_CLAIM=${P_FAIL_CLAIM}")
+if(NOT P_FAIL_CLAIM STREQUAL "" AND TWO_KEY AND TWO_KEY_SIGMA STREQUAL "")
+    math(EXPR _claim_target "${P_FAIL_CLAIM} - 2")
+    set(_claim_note " (also the two-key sigma_e target: p_fail <= 2^${_claim_target})")
+else()
+    set(_claim_note "")
+endif()
+message(STATUS "Checks: FIXED_SEED=${FIXED_SEED} P_FAIL_CLAIM=${P_FAIL_CLAIM}${_claim_note}")
 
 if(SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     add_definitions(-DREJECT_SAMPLING)
@@ -236,6 +244,81 @@ if(NOT KS_BQ STREQUAL "" OR NOT KS_DROP STREQUAL "")
         message(FATAL_ERROR "KS_DROP must be a non-negative integer below log2 q (got '${KS_DROP}')")
     endif()
     add_definitions(-DKS_BQ_OVERRIDE=${KS_BQ} -DKS_DROP_OVERRIDE=${KS_DROP})
+endif()
+
+# R4-1: external key switch at a raised modulus Q' under the dense user key F (two keys only).
+# KS_QBITS=b (22..30): the accumulators are switched Q -> Q' (instead of Q -> q), the external key
+# switch runs at Q' with a gadget at Q' (KSK (e + g'_j f_Q[i]) F^-1 mod Q', 32-bit words), and the
+# n-ring ciphertext is switched Q' -> q. Q' is the largest prime = 1 mod 2^14 below 2^b. With
+# KS_BQ/KS_DROP these are the gadget at Q'; without them the default gadget at Q' of
+# include/Param.h is used (ks_mod_for_bits / ks_default_base / ks_default_drop: the one source of
+# truth, which is only read here for the STATUS line).
+run_option(KS_QBITS "")
+# value of "case <b>: return <v>;" in the function FN of include/Param.h ("?" if not found)
+function(param_h_case FN B OUT)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/Param.h" _ph)
+    string(REGEX MATCH "${FN}\\(int b\\)[^}]*case ${B}: return ([0-9]+);" _m "${_ph}")
+    if(_m)
+        set(${OUT} "${CMAKE_MATCH_1}" PARENT_SCOPE)
+    else()
+        set(${OUT} "?" PARENT_SCOPE)
+    endif()
+endfunction()
+if(NOT KS_QBITS STREQUAL "")
+    if(NOT KS_QBITS MATCHES "^(2[2-9]|30)$")
+        message(FATAL_ERROR "KS_QBITS must be an integer in 22..30, the bit width of the raised key-switch modulus Q' (got '${KS_QBITS}')")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "KS_QBITS applies to the amortized parameter sets")
+    endif()
+    if(NOT TWO_KEY)
+        message(FATAL_ERROR "KS_QBITS needs TWO_KEY=ON: with one key the external KSK would put the sparse key at Q', a modulus "
+                            "6-10 bits above the q its security estimates were made for (design_ks 7.5); with two keys the KSK "
+                            "is under the dense user key F")
+    endif()
+    if(KS_PARAM STREQUAL "SHORT")
+        message(FATAL_ERROR "KS_QBITS and KS_PARAM=SHORT (a gadget at q) do not go together: give KS_BQ/KS_DROP for the gadget "
+                            "at Q', or neither for the default gadget at Q'")
+    endif()
+    param_h_case(ks_mod_for_bits ${KS_QBITS} _ks_mod)
+    if(NOT KS_BQ STREQUAL "")
+        # KS_BQ/KS_DROP (checked above) are the gadget at Q': l' = ceil((b - KS_DROP) / log2 KS_BQ)
+        if(KS_DROP GREATER_EQUAL KS_QBITS)
+            message(FATAL_ERROR "KS_DROP=${KS_DROP} must be below KS_QBITS=${KS_QBITS}: the gadget at Q' keeps the top "
+                                "b - KS_DROP bits")
+        endif()
+        foreach(_w RANGE 1 10)
+            math(EXPR _p "1 << ${_w}")
+            if(_p EQUAL KS_BQ)
+                set(_ks_logb ${_w})
+            endif()
+        endforeach()
+        math(EXPR _ks_l "(${KS_QBITS} - ${KS_DROP} + ${_ks_logb} - 1) / ${_ks_logb}")
+        if(_ks_l GREATER 4)
+            message(FATAL_ERROR "KS_QBITS=${KS_QBITS} with KS_BQ=${KS_BQ} KS_DROP=${KS_DROP} gives l' = ${_ks_l} digits at Q' (at most 4): "
+                                "in a KS_QBITS build KS_BQ/KS_DROP are the gadget at Q', not at q (e.g. KS_QBITS=26 KS_BQ=64 "
+                                "KS_DROP=8 gives l' = 3); give neither for the default gadget at Q'")
+        endif()
+        set(_ks_gadget "(B', l', drop') = (${KS_BQ}, ${_ks_l}, ${KS_DROP}) from -DKS_BQ/-DKS_DROP")
+    else()
+        param_h_case(ks_default_base ${KS_QBITS} _ks_base)
+        param_h_case(ks_default_drop ${KS_QBITS} _ks_drop)
+        set(_ks_gadget "(B', l', drop') = (${_ks_base}, 2, ${_ks_drop}), the default of include/Param.h")
+    endif()
+    if(P_FAIL_CLAIM STREQUAL "" AND TWO_KEY_SIGMA STREQUAL "")
+        message(WARNING "KS_QBITS without P_FAIL_CLAIM or TWO_KEY_SIGMA: sigma_e of the F -> f_s switch then targets p_fail 2^-64 "
+                        "and uses up the gain of the raised key switch (design_ks 5.3); give e.g. -DP_FAIL_CLAIM=-120 (sigma_e "
+                        "target 2^-122) or -DTWO_KEY_SIGMA")
+    endif()
+    add_definitions(-DKS_QBITS_OVERRIDE=${KS_QBITS})
+    message(STATUS "External key switch: KS_QBITS=${KS_QBITS}: at Q' = ${_ks_mod} (two keys, include/Param.h), gadget at Q' ${_ks_gadget}")
+else()
+    message(STATUS "External key switch: KS_QBITS=: at q")
+endif()
+if(NOT P_FAIL_CLAIM STREQUAL "" AND TWO_KEY AND KS_QBITS STREQUAL "")
+    message(WARNING "P_FAIL_CLAIM with TWO_KEY but without KS_QBITS: the external key switch at q leaves a per-key offset "
+                    "(digits of mean -1/2) worth more than the claim's 2-bit margin (critique F2), so the claim gate will "
+                    "usually fail; KS_QBITS moves the key switch to Q'")
 endif()
 
 # Optional overrides of single accumulator parameters (empty = use the preset)

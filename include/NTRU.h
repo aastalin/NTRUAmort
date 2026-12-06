@@ -41,6 +41,15 @@ protected:
 
     helper::LazyReducer red_q, red_Q;   // P0-B
 
+    // R4-1: modulus of the external key switch, q_ks = q (default) or a raised prime Q' (two keys only,
+    // AmortizedScheme::set_ks_modulus()). engine_ks / red_ks are engine_q / red_q at q; in raised mode
+    // the n-point engine at Q' is owned here, and finv_ks_ntt holds NTT(F^-1 mod Q').
+    uint64_t q_ks = 0;
+    std::unique_ptr<intel::hexl::NTT> engine_ks_own;
+    intel::hexl::NTT* engine_ks = nullptr;
+    helper::LazyReducer red_ks;
+    std::vector<uint64_t> finv_ks_ntt;
+
     Poly tmp_q, tmp_Q;
 public:
     size_t l_q;
@@ -71,11 +80,19 @@ public:
 
     /* bootstrapping */
     void modulusSwitching(Poly& res, const Poly& ct, uint64_t new_mod);
-    Poly keySwitching(const std::vector<Poly>& ct);   // reads ct through const access only
+    // External key switch of the n accumulators (degree N, read through const access only). They must
+    // be at the key-switch modulus ks_modulus(): q by default; the raised Q' in raised mode (R4-1),
+    // where the n-ring result is then switched Q' -> q. The result is always at q.
+    Poly keySwitching(const std::vector<Poly>& ct);
+
+    /* R4-1: modulus of the external key switch (q, or the raised Q' of a two-key scheme) */
+    uint64_t ks_modulus() const { return q_ks; }
+    bool ks_raised() const { return q_ks!=q; }
 
     /* NTT engines (tests) */
     intel::hexl::NTT& get_engine_Q() { return *engine_Q; }
     intel::hexl::NTT& get_engine_q() { return *engine_q; }
+    intel::hexl::NTT& get_engine_ks() { return *engine_ks; }   // the q engine unless raised
     const Poly& get_test_vector() const { return T; }
 
     /* get keys */
@@ -169,6 +186,9 @@ private:
     std::vector<std::vector<uint64_t>> ksk_2k;   // [l] NTT((e_l + B^l F) / f_s)
     double sigma_2k = 0;
     Poly bs_input(Poly& ct) { return two_key_on ? key_switch_to_sparse(ct) : ct; }
+
+    /* R4-1: NTT(F^-1 mod Q') into finv_ks_ntt (raised mode); false if F is not invertible mod Q' */
+    bool inverse_mod_ks(const Poly& F, std::vector<uint64_t>& workspace);
 
     /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
     std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
@@ -287,6 +307,14 @@ public:
     const helper::Gadget& two_key_gadget() const { return gadget_2k; }
     size_t two_key_ksk_bytes() const { return ksk_2k.size()*n*sizeof(uint64_t); }
 
+    /* R4-1: external key switch at a raised modulus Q' under the dense user key F (two keys only).
+       finalize_ntt() / bootstrapping_legacy() then switch the accumulators Q -> Q' (instead of
+       Q -> q), the KSK is (e_ij + g'_j f_Q[i]) F^-1 mod Q' with a gadget at Q', and keySwitching()
+       switches the n-ring ciphertext Q' -> q. Users' encryption, NAND/evk and the F -> f_s switch stay
+       at q. Call after set_two_key(true), before gen_gadget_matrix() and gen_sk_key(); Q' must be a
+       prime = 1 mod 2n with q < Q' <= 2^30 (Q' != Q); set_ks_modulus(q) restores the default. */
+    void set_ks_modulus(uint64_t mod);
+
     /* bootstrapping */
     Poly scale_to_exponent(const Poly& ct) const;
     Poly bootstrapping(Poly& ct);          // P0-A path; the original one with -DLEGACY_BOOTSTRAP
@@ -300,6 +328,10 @@ public:
 
     /* Analysis */
     void degree_upper_bound_test(size_t count);
+    // R4-1: the error finalize_ntt() adds to the phase, on n random accumulators c_k (uniform mod Q,
+    // drawn from gen): slot k of finalize_ntt(NTT(c), offset) minus (q/Q) ((c_k + offset) f_Q)_0,
+    // the latter exact; centred mod q and rounded to an integer. Changes no key.
+    std::vector<int64_t> ks_pipeline_errors(std::mt19937_64& gen, uint64_t offset);
 
     const std::vector<std::vector<std::vector<Poly>>>& get_bsk_pos() const { return bsk_pos; }
     const std::vector<std::vector<Poly>>& get_bsk_sgn() const { return bsk_sgn; }
@@ -325,7 +357,11 @@ inline void gen_amortized_keys(AmortizedScheme& scheme, const KeygenSteps& steps
 {
     scheme.gen_sk_key();
     scheme.gen_evk_key((5*q+4) / 8);
-    scheme.gen_gadget_matrix(amortized_bq, amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+    // R4-1: in a KS_QBITS build amortized_bq/amortized_dropq are the gadget at Q'; a scheme whose key
+    // switch stays at q there (the tests' one-key schemes) uses the set's own gadget at q
+    const bool at_q = ks_qbits!=0 && !scheme.ks_raised();
+    scheme.gen_gadget_matrix(at_q ? paper_ks_bq : amortized_bq, at_q ? paper_ks_dropq : amortized_dropq,
+                             acc_gadget_widths, aut_gadget_widths);
     if( steps.two_key ) steps.two_key(scheme);
     if( steps.p2_keys ) scheme.gen_bs_key_p2((Q+2) / 4);
     else                scheme.gen_bs_key((Q+2) / 4);
