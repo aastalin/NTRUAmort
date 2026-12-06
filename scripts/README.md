@@ -136,7 +136,7 @@ Lattice Estimator 的 secret 照常見做法用 `ND.SparseTernary` 建模，固�
 ```sh
 scripts/bitid.sh record OUT    [--quick|--full] [--src DIR] [--build DIR] [--cmake '<-D 選項>'] [--env '<VAR=v ...>'] [--only 名稱[,名稱]]
 scripts/bitid.sh check GOLDEN  [同樣的選項]
-scripts/bitid.sh compare GOLDEN NEW      # 只比對兩份已有的紀錄，不編譯也不執行
+scripts/bitid.sh compare GOLDEN NEW [--only 名稱[,名稱]]   # 只比對兩份已有的紀錄，不編譯也不執行
 ```
 
 | 選項 | 預設 | 作用 |
@@ -146,7 +146,7 @@ scripts/bitid.sh compare GOLDEN NEW      # 只比對兩份已有的紀錄，不�
 | `--build DIR` | `$TMPDIR/ntru_bitid`（沒設 `TMPDIR` 時是 `/tmp/ntru_bitid`） | build 目錄，每個設定、每個函式各一個子目錄 `<名稱>/<函式>`；不能在原始碼目錄裡面 |
 | `--cmake '...'` | 無 | 每個設定都加上的 cmake 選項，例如之後步驟的新選項 |
 | `--env '...'` | 無 | 執行 `ntru_bench` 時的環境變數，例如 `'NTRU_FIXED_SEED=7'`（見下面的參照版本） |
-| `--only a,b` | 全部 | 只跑列出的設定（名稱寫錯會報錯，並列出可用的名稱） |
+| `--only a,b` | 全部 | 只跑、只比對列出的設定（名稱寫錯會報錯，並列出可用的名稱）；`compare` 也可以用 |
 
 每個設定的流程：
 1. 在 build 目錄 out of tree 設定：`-DFIXED_SEED=7`、該設定的選項、`--cmake` 的選項，再加上函式。
@@ -161,13 +161,20 @@ scripts/bitid.sh compare GOLDEN NEW      # 只比對兩份已有的紀錄，不�
 | `--quick` | n=2048：`2048_paper_p0`（論文參數、P0）、`2048_var8_p2`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON`）、`2048_var8_p2_lut2`（再加 `-DMSG_BITS=2`）、`2048_var8_p2_twokey`（再加 `-DTWO_KEY=ON`） |
 | `--full` | n = 2048／4096／8192 各 8 組：`<n>_paper_p0`、`<n>_var8_p0`（`-DACC_PARAM=VAR8`）、`<n>_var8_p2`、`<n>_var8_p2_lut2`、`<n>_var8_p2_twokey`、`<n>_parity`（`docs/COMPARISON.md` 第 9 節的 2-bit 對等設定）、`<n>_var8_p2_k0`（再加 `-DP2_DERIVE_K0=ON`）、`<n>_paper_legacy`（`-DLEGACY_BOOTSTRAP=ON`，只跑 BOOTSTRAP） |
 
-`check` 先照同樣的方式跑一次（新的紀錄寫在 `<build>/last_check.txt`），再和 golden 檔逐行比對：
-- 比對的單位是一行：最後一個字是值，前面的字是名稱；同名的行依出現順序編號。
-- 每個設定、每個函式印一行 `PASS`／`FAIL`，以及相同、改變、缺少、新增的行數；golden 檔裡沒有這個設定時印 `NO-GOLDEN`（不算失敗）。
-- 改變或缺少的行會逐行列出，有任何一行就 exit 1。只在新版本出現的行列為「added」，不算失敗。
-- 參數錯誤 exit 2。
-- 新的紀錄裡 build 失敗或 exit code 不是 0 的設定，表格後面會另外列出（兩邊都失敗時比對本身會通過，所以要看這幾行）。
-- `compare` 用同樣的規則比對兩份已有的紀錄，例如參照版本和新版本各自 `record` 的結果，不必再跑一次。
+`check` 先檢查 golden 檔，再照同樣的方式跑一次（新的紀錄寫在 `<build>/last_check.txt`），最後和 golden 檔逐行比對：
+- 下面幾種情況在編譯之前就拒絕（exit 2）：golden 檔沒有任何紀錄行（空檔，或中斷的 `record` 只留下開頭的註解）；golden 檔裡沒有任何一個選到的設定；golden 檔就是 `<build>/last_check.txt`，或在這次會重建的 `<build>/<名稱>/` 裡面（會被新的紀錄蓋掉或刪掉）。`record` 的輸出檔也不能放在 `<build>/<名稱>/` 裡面。
+- 比對的單位是一行：最後一個字是值，前面的字是名稱；同名的行依出現順序編號。值逐字比對，不當成數字：`0` 和 `-0`、`1` 和 `1.0` 不同，只含數字的十六進位雜湊也不會被當成浮點數比較。
+- 只比對選到的設定（`--quick`／`--full`，再加上 `--only`）；golden 檔裡其他設定的行不比對，表格後面會印出略過的組數。所以 `--quick` 可以拿 `--full` 的 golden 檔來比。
+- 每個設定、每個函式印一行狀態，以及相同、改變、缺少、新增的行數：
+  - `PASS`：兩邊都有這一組，沒有改變或缺少的行，新的 build 和執行都成功。
+  - `FAIL`：有改變或缺少的行，或新的紀錄裡 build 失敗、exit code 不是 0。兩邊都失敗也算失敗；這些設定另外列在表格後面。
+  - `MISSING`：golden 檔有這一組，新的紀錄卻沒有（例如紀錄被截斷），算失敗。
+  - `NO-GOLDEN`：golden 檔沒有這一組（例如拿 `--quick` 的 golden 檔跑 `--full`），只要新的 build 和執行成功就不算失敗。
+- 沒有任何一組是兩邊都有的（什麼都沒比到）也算失敗。
+- 改變或缺少的行會逐行列出；有任何失敗就 exit 1。只在新版本出現的行列為「added」，不算失敗。參數錯誤 exit 2。
+- `compare GOLDEN NEW` 用同樣的規則比對兩份已有的紀錄，例如參照版本和新版本各自 `record` 的結果，不必再跑一次。沒有 `--only` 時，golden 檔的每一組都必須出現在 NEW 裡；`--only` 只比對列出的設定（兩份紀錄都沒有的名稱會報錯）。兩個參數是同一個檔案時拒絕。
+
+`record` 遇到 build 失敗或 exit code 不是 0 的設定時，照樣寫完紀錄，但會列出這些設定並 exit 1：這樣的紀錄不能當 golden 檔。
 
 Golden 檔和機器有關（浮點數用 `%.17g` 印出，換 CPU 或編譯器時最後幾位可能不同），所以放在 repo 外面，例如 `/home/user/builds/golden/`；script 不會把紀錄寫進原始碼目錄。
 

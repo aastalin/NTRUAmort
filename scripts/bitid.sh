@@ -4,82 +4,125 @@
 #
 #   bitid.sh record OUT    [--quick|--full] [--src DIR] [--build DIR] [--cmake '<-D options>'] [--env '<VAR=v ...>'] [--only NAME[,NAME]]
 #   bitid.sh check GOLDEN  [same options]
-#   bitid.sh compare GOLDEN NEW   (two existing records, nothing is built or run)
+#   bitid.sh compare GOLDEN NEW [--only NAME[,NAME]]   (two existing records, nothing is built or run)
 #
 # Every configuration is configured out of tree with -DFIXED_SEED=7 plus its own options (and the
 # --cmake extras), built (ntru_bench) and run twice: BOOTSTRAP with -DBENCH_ITERS=1, and
 # FAILURE_PROBABILITY with -DFAIL_TRIALS=4 -DFAIL_KEYS=2 (LEGACY configurations: BOOTSTRAP only).
 # The function is chosen at compile time, so each configuration is built once per function.
-# "check" prints a PASS/FAIL table per configuration and exits 1 on any changed or missing line;
+# "check" prints a PASS/FAIL table per configuration and function and exits 1 on any changed or
+# missing line, on a golden pair (configuration, function) of the selected configurations that the
+# new record lacks, on a build or run that failed in the new tree, and when no pair was compared;
 # lines that exist only in the new tree are listed as "added" and do not fail.
-# Golden files are machine-specific: keep them outside the repository (the script refuses to
-# write a record or a build directory inside the source tree).
+# "record" exits 1 when a build or run failed (the record is still written). Errors in the
+# arguments exit 2. Golden files are machine-specific: keep them outside the repository (the
+# script refuses to write a record or a build directory inside the source tree).
 set -u
 set -o pipefail
 
 SEED=7
-usage() {
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+usage() {   # the comment block above
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
     exit 2
 }
 die() { echo "bitid.sh: error: $*" >&2; exit 2; }
 
-# compare a golden record with a new one: key = every word but the last, value = the last word;
-# a key that repeats gets #2, #3, ... Only the configurations of the new record are compared.
-compare() {   # $1 = golden, $2 = new
-    awk '
+# number of record lines (not comments, at least 3 words) of $1
+records() { awk '!/^#/ && NF >= 3 { n++ } END { print n + 0 }' < "$1"; }
+
+# Compare a golden record with a new one. A line's key is every word but the last and its value is
+# the last word, compared as text (0 and -0, or 1 and 1.0, differ); a key that repeats gets #2, #3, ...
+# Only the configurations named in $3 are compared (space-separated; empty: all), in both records.
+# Every golden pair (configuration, function) of those must be in the new record (else MISSING);
+# a new pair without golden lines is NO-GOLDEN (not a failure); a pair whose build or run failed in
+# the new record fails; and at least one pair must be in both records.
+compare() {   # $1 = golden, $2 = new, $3 = configurations
+    BITID_GOLDEN=$1 awk -v SEL="$3" '
     function kv(line,   n, a, i) {
         n = split(line, a, " "); KEY = a[1]
         for (i = 2; i < n; i++) KEY = KEY " " a[i]
-        VAL = a[n]
+        VAL = a[n] ""
+    }
+    BEGIN {
+        nsel = split(SEL, s, " "); for (i = 1; i <= nsel; i++) sel[s[i]] = 1
+        GOLDEN = ENVIRON["BITID_GOLDEN"]   # not -v, which would expand backslashes in the path
+        while ((getline line < GOLDEN) > 0) {
+            if (line ~ /^#/ || split(line, f, " ") < 3) continue
+            cf = f[1] " " f[2]
+            if (nsel && !(f[1] in sel)) { if (!(cf in outside)) { outside[cf] = 1; nout++ }; continue }
+            kv(line); c = ++gc[KEY]; if (c > 1) KEY = KEY "#" c
+            gv[KEY] = VAL; gk[++gn] = KEY
+            if (!(cf in gcf)) { gcf[cf] = 1; gorder[++ngp] = cf }
+        }
+        close(GOLDEN)
     }
     /^#/ || NF < 3 { next }
-    FNR == NR { kv($0); c = ++gc[KEY]; if (c > 1) KEY = KEY "#" c
-                gv[KEY] = VAL; gk[++gn] = KEY; gcf[$1 " " $2] = 1; next }
+    nsel && !($1 in sel) { next }
     { kv($0); c = ++nc[KEY]; if (c > 1) KEY = KEY "#" c
       nv[KEY] = VAL; nk[++nn] = KEY; cf = $1 " " $2
-      if (!(cf in ran)) { ran[cf] = 1; order[++ncf] = cf }
-      if (($3 == "BUILD" && VAL != "ok") || ($3 == "EXIT" && VAL != "0")) note[++nnote] = $0 }
+      if (!(cf in ran)) { ran[cf] = 1; order[++np] = cf }
+      if (($3 == "BUILD" && VAL != "ok") || ($3 == "EXIT" && VAL != "0")) { broken[cf] = 1; bl[++nb] = $0 } }
     END {
+        for (i = 1; i <= ngp; i++) if (!(gorder[i] in ran)) { absent[gorder[i]] = 1; order[++np] = gorder[i] }
         for (i = 1; i <= gn; i++) {
             k = gk[i]; split(k, w, " "); cf = w[1] " " w[2]
-            if (!(cf in ran)) { notrun[cf] = 1; continue }
             if (k in nv) {
                 if (nv[k] == gv[k]) same[cf]++
                 else { changed[cf]++; det[++nd] = sprintf("  changed  %s: %s -> %s", k, gv[k], nv[k]) }
-            } else { missing[cf]++; det[++nd] = sprintf("  missing  %s (golden %s)", k, gv[k]) }
+            } else {
+                missing[cf]++
+                if (!(cf in absent)) det[++nd] = sprintf("  missing  %s (golden %s)", k, gv[k])
+            }
         }
         for (i = 1; i <= nn; i++) {
             k = nk[i]; split(k, w, " "); cf = w[1] " " w[2]
             if (!(k in gv)) { added[cf]++; add[++na] = sprintf("  added    %s %s", k, nv[k]) }
         }
         printf "%-24s %-20s %-9s %6s %8s %8s %6s\n", "CONFIGURATION", "FUNCTION", "STATUS", "same", "changed", "missing", "added"
-        bad = 0
-        for (i = 1; i <= ncf; i++) {
+        bad = 0; compared = 0
+        for (i = 1; i <= np; i++) {
             cf = order[i]; split(cf, w, " ")
-            st = (cf in gcf) ? ((changed[cf] + missing[cf]) ? "FAIL" : "PASS") : "NO-GOLDEN"
-            if (st == "FAIL") bad = 1
+            if (cf in absent)   st = "MISSING"
+            else if (cf in gcf) { compared++; st = ((changed[cf] + missing[cf]) || (cf in broken)) ? "FAIL" : "PASS" }
+            else                st = (cf in broken) ? "FAIL" : "NO-GOLDEN"
+            if (st == "FAIL" || st == "MISSING") bad = 1
             printf "%-24s %-20s %-9s %6d %8d %8d %6d\n", w[1], w[2], st, same[cf], changed[cf], missing[cf], added[cf]
         }
-        nr = 0; for (cf in notrun) nr++
-        if (nr) printf "(%d configuration/function pairs of the golden file were not run here)\n", nr
-        for (i = 1; i <= nnote; i++) printf "(note, new record: %s)\n", note[i]
+        if (nout) printf "(%d configuration/function pairs of the golden file are outside the selected configurations: not compared)\n", nout
+        if (nb) { print ""; print "builds or runs that failed in the new record (failures):"; for (i = 1; i <= nb; i++) print "  " bl[i] }
         if (nd) { print ""; print "changed or missing lines:"; for (i = 1; i <= nd; i++) print det[i] }
         if (na) { print ""; print "added lines (not failures):"; for (i = 1; i <= na; i++) print add[i] }
         print ""
+        if (!compared) { bad = 1; print "no configuration/function pair is in both records: nothing was compared" }
         print (bad ? "bitid check: FAIL" : "bitid check: PASS")
         exit bad
-    }' "$1" "$2"
+    }' < "$2"
 }
 
 [ $# -ge 2 ] || usage
 MODE=$1; FILE=$2; shift 2
 case "$MODE" in record|check|compare) ;; *) usage ;; esac
 if [ "$MODE" = compare ]; then
-    [ $# -eq 1 ] || usage
-    [ -f "$FILE" ] || die "golden file $FILE not found"
-    [ -f "$1" ] || die "record $1 not found"
-    compare "$FILE" "$1"
+    [ $# -ge 1 ] || usage
+    NEW=$1; shift
+    ONLY=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --only) [ $# -ge 2 ] || usage; ONLY=$2; shift ;;
+            -h|--help) usage ;;
+            *) die "compare takes only --only (got '$1')" ;;
+        esac
+        shift
+    done
+    [ -f "$FILE" ] && [ -r "$FILE" ] || die "golden file $FILE not found"
+    [ -f "$NEW" ] && [ -r "$NEW" ] || die "record $NEW not found"
+    [ "$(realpath "$FILE")" != "$(realpath "$NEW")" ] || die "$FILE and $NEW are the same file: nothing to compare"
+    [ "$(records "$FILE")" -gt 0 ] || die "golden file $FILE has no record lines (empty, or only the header of an interrupted record)"
+    for name in ${ONLY//,/ }; do
+        cat "$FILE" "$NEW" | awk -v n="$name" '!/^#/ && $1 == n { f = 1 } END { exit !f }' \
+            || die "--only: no configuration '$name' in $FILE or $NEW"
+    done
+    compare "$FILE" "$NEW" "${ONLY//,/ }"
     exit
 fi
 
@@ -108,13 +151,6 @@ done
 SRC=$(realpath "$SRC")
 BUILD=$(realpath -m "$BUILD")
 case "$BUILD/" in "$SRC"/*) die "--build $BUILD is inside the source tree $SRC (build out of tree only)" ;; esac
-mkdir -p "$BUILD" || die "cannot create --build $BUILD"
-if [ "$MODE" = record ]; then
-    case "$(realpath -m "$FILE")" in "$SRC"/*) die "$FILE is inside the source tree: golden files are machine-specific, keep them outside the repository" ;; esac
-    mkdir -p "$(dirname "$FILE")" || die "cannot create the directory of $FILE"
-else
-    [ -f "$FILE" ] || die "golden file $FILE not found"
-fi
 for v in $RUN_ENV; do
     case "$v" in *=*) ;; *) die "--env expects VAR=value words (got '$v')" ;; esac
 done
@@ -156,6 +192,31 @@ if [ -n "$ONLY" ]; then
     done
     CONFIGS=("${SELECTED[@]}")
 fi
+NAMES=$(for c in "${CONFIGS[@]}"; do printf '%s ' "${c%%|*}"; done)
+NEW=$BUILD/last_check.txt
+
+# the record (or golden) file must not be one that this run rewrites or deletes
+guard_file() {   # $1 = file, $2 = what it is
+    local f c
+    f=$(realpath -m "$1")
+    [ "$MODE" = record ] || [ "$f" != "$NEW" ] || die "$2 $1 is the file this check writes its new record to: copy it elsewhere first"
+    for c in "${CONFIGS[@]}"; do
+        case "$f" in "$BUILD/${c%%|*}"/*) die "$2 $1 is inside $BUILD/${c%%|*}, a build directory that this run rebuilds" ;; esac
+    done
+}
+if [ "$MODE" = record ]; then
+    case "$(realpath -m "$FILE")" in "$SRC"/*) die "$FILE is inside the source tree: golden files are machine-specific, keep them outside the repository" ;; esac
+    guard_file "$FILE" "record"
+    mkdir -p "$(dirname "$FILE")" || die "cannot create the directory of $FILE"
+else
+    [ -f "$FILE" ] && [ -r "$FILE" ] || die "golden file $FILE not found"
+    guard_file "$FILE" "golden file"
+    [ "$(records "$FILE")" -gt 0 ] || die "golden file $FILE has no record lines (empty, or only the header of an interrupted record)"
+    awk -v SEL="$NAMES" 'BEGIN { n = split(SEL, s, " "); for (i = 1; i <= n; i++) sel[s[i]] = 1 }
+         !/^#/ && NF >= 3 && ($1 in sel) { f = 1; exit } END { exit !f }' < "$FILE" \
+        || die "golden file $FILE has no line of the selected configurations ($NAMES): nothing could be compared"
+fi
+mkdir -p "$BUILD" || die "cannot create --build $BUILD"
 
 # run the matrix; record lines "<config> <function> <line>"
 run_matrix() {   # $1 = record file
@@ -206,9 +267,13 @@ run_matrix() {   # $1 = record file
 if [ "$MODE" = record ]; then
     run_matrix "$FILE"
     echo "bitid.sh: recorded $(grep -vc '^#' "$FILE") lines in $FILE" >&2
+    failed=$(awk '!/^#/ && (($3 == "BUILD" && $4 != "ok") || ($3 == "EXIT" && $4 != "0"))' < "$FILE")
+    if [ -n "$failed" ]; then
+        printf 'bitid.sh: these builds or runs failed, so %s is not a usable golden file:\n%s\n' "$FILE" "$failed" >&2
+        exit 1
+    fi
     exit 0
 fi
-NEW=$BUILD/last_check.txt
 run_matrix "$NEW"
 echo "bitid.sh: new record in $NEW" >&2
-compare "$FILE" "$NEW"
+compare "$FILE" "$NEW" "$NAMES"
