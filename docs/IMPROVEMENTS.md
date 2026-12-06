@@ -4,6 +4,8 @@
 
 這份紀錄依文件的「量測與回報」格式，說明每一項改了哪裡、怎麼編譯驗證，以及在開發機上量到的數字。開發機不是論文用的 c8a.xlarge，所以時間只看倍數；換算到論文機器的數字一律標【估算】。
 
+第一輪做了 P0、P1、P2 和必修項目；第二輪補完 P2 的「K_0 不儲存」，並實作 P3 的三項（P3-B、P3-C、P3-A）。
+
 ## 1. 總覽
 
 | 項目 | 狀態 | 驗證 |
@@ -17,11 +19,13 @@
 | P1 參數（VAR2／VAR4／VAR8、短 KS） | 完成；安全度要用原版 estimator 確認 | 雜訊實測與模型比對 |
 | 必修 1、4、6，量測與回報 | 完成 | — |
 | 必修 2、3、5 | 輸入與紀錄樣板已備；β 和 λ0 要用原版 Sage 跑 | — |
-| P2 2-bit 選擇 | 完成（`-DENABLE_P2=ON`） | 單層 phase、每層雜訊、端到端解密 |
-| 獨立審查後的修正 | 完成 | 5 個領域各一位審查員；確認的問題全部修正 |
-| P3 | 研究方向，沒有實作 | — |
+| P2 2-bit 選擇 | 完成（`-DENABLE_P2=ON`）；第二輪補上 K_0 不儲存（`-DP2_DERIVE_K0=ON`） | 單層 phase、每層雜訊、端到端解密 |
+| P3-B KSK | 完成：32-bit 儲存，KSK 減半；ring packing 依文件結論不做 | KSK 的值都小於 q < 2^32（keygen 檢查）；`[extKS]` 在同一份 32-bit 金鑰上逐位元相同 |
+| P3-C 多位元 LUT | 完成（`-DMSG_BITS=k`）；2-bit 可用；3-bit 在現有參數下只有 n=8192 VAR8 換更長的 KS gadget 才到 2^-64，其他要更大的 q | test vector 全指數檢查；三條路徑端到端、串接 bootstrap；雜訊對 p 版模型 |
+| P3-A two-key | 完成（`-DTWO_KEY=ON`）；安全度要用原版 estimator 確認 | key switch 雜訊對模型；NAND 在三條路徑端到端 |
+| 獨立審查後的修正 | 完成（兩輪） | 第一輪 5 個領域、第二輪 4 個領域各一位審查員；確認的問題全部修正，第二輪的修正再由兩位核對 |
 
-commit 清單見最後一節。程式（P0、P2）和參數（P1）分開提交。
+commit 清單見最後一節。程式（P0、P2、P3）和參數（P1）分開提交。
 
 ## 2. 編譯與執行
 
@@ -46,7 +50,12 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `KS_PARAM` | `PAPER`、`SHORT`（PAPER） | P1 的短 external key switch，只建議搭配 VAR8，用在 2^-64 目標 |
 | `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位 |
 | `ENABLE_P2` | `ON`／`OFF`（OFF） | P2 的 2-bit 選擇，金鑰格式不同；要搭配 VAR8（或 VAR4） |
-| `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 = g − K_1 − K_2 − K_3（每層雜訊 6 個單位） |
+| `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 不儲存，用到時以 c − P_1 − P_2 − P_3 推出（每層雜訊 6 個單位） |
+| `MSG_BITS` | 1–9（1） | P3-C：k ≥ 2 時，BOOTSTRAP 和 FAILURE_PROBABILITY 改跑 Z_p（p = 2^k）上的隨機查表；1 是原本的 NAND |
+| `TWO_KEY` | `ON`／`OFF`（OFF） | P3-A：使用者用 dense 金鑰 F，blind rotation 用稀疏金鑰 f_s，每次 bootstrap 先做一次 F → f_s 的 key switch |
+| `TWO_KEY_SIGMA` | ≥ 1（自動） | P3-A：switching key 雜訊的標準差 σ_e。不給時取 p_fail 維持 2^-64 的最大值；那組參數沒有這個空間時直接報錯 |
+| `HAMMING` | 正整數、≤ n（各組原值） | 稀疏金鑰的權重 h；文件的 35／26／23 是以 two-key 為前提，沒開 `TWO_KEY` 時 cmake 會警告 |
+| `L_POS` | 1–13，且 2^ℓ_pos ≤ n（各組原值） | 位置的位元數 ℓ_pos（R_pos = 2^ℓ_pos），只限 amortized 參數組；h 變小時用來壓低 rejection sampling 的 δ（第 6 節第 12 點） |
 | `FAIL_TRIALS` | 正整數（100） | FAILURE_PROBABILITY 的 NAND + bootstrap 次數 |
 | `FAIL_KEYS` | 正整數（1） | 把上面的次數分給幾組重新產生的金鑰，統計數字合併計算 |
 | `BENCH_ITERS` | 正整數（1） | BOOTSTRAP 每次執行計時幾次 bootstrap，印出平均、標準差、最小、最大 |
@@ -67,7 +76,23 @@ cmake -DPARAM=CONFIG_AMORTIZED_4096 -DACC_PARAM=VAR8 -DSELECTED_FUNC=FAILURE_PRO
 ```
 
 ```bash
+cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DMSG_BITS=2 -DSELECTED_FUNC=FAILURE_PROBABILITY -DFAIL_TRIALS=100 -DFAIL_KEYS=10 . && make -j4 && ./ntru_bench
+```
+
+```bash
+cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DTWO_KEY=ON -DHAMMING=35 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && ./ntru_bench
+```
+
+```bash
 python3 scripts/noise_model.py tables
+```
+
+```bash
+python3 scripts/noise_model.py lut
+```
+
+```bash
+python3 scripts/noise_model.py twokey
 ```
 
 ## 3. 各項改了什麼
@@ -132,13 +157,67 @@ python3 scripts/noise_model.py tables
 - 每層每個 accumulator 只分解一次，和 4 把 one-hot 金鑰做內積，再 scatter 給可能選到它的 4 個輸出。
 - 第一層把 sign 和位置差的最低位合成一個 digit。
 - 繞回的候選直接對已經算好的 digit 做 slot 置換，再搭配併入 automorphism 的金鑰；第一層的兩個單項式在繞回時對調。
-- 位元數是奇數時（n=8192），最後一層用 P0-A 的 1-bit CMux。只有這種情況需要 ksk_aut；n=2048 和 4096 不會產生 ksk_aut。
+- 位元數 ℓ_pos+1 是奇數時，最後一層用 P0-A 的 1-bit CMux，只有這種情況需要 ksk_aut。預設參數只有 n=8192 是這樣；n=2048 用 `-DL_POS=8` 時也是。
 
 文件「注意事項」裡的兩點也做了：
 - 依 w 的同餘類走訪。一個輸出從第一次被寫入起，再經過四個 source 就算完，然後寫回它所取代的 source 的位置，所以不需要第二份 n×N 的 accumulator 陣列。
-- `-DP2_DERIVE_K0=ON`：K_0 = g − K_1 − K_2 − K_3。這份程式在產生金鑰時就推出 K_0 並留在記憶體，報表會另外列出不含 K_0 的大小（也就是需要儲存或傳送的部分）。
+- `-DP2_DERIVE_K0=ON`：K_0 不儲存，也不在載入時推出，而是在用到的地方推：gadget 精確，所以 ⟨g⁻¹(c), g⟩ = c，⟨g⁻¹(c), K_0⟩ = c − P_1 − P_2 − P_3（P_v = ⟨g⁻¹(c), K_v⟩，模 Q 精確）。每個 2-bit 層每個 coefficient 少存 1 個 EncV（第一層 6 → 5，其他層 7 → 6），雜訊是每層 6 個單位。n=2048／4096／8192 每個 coefficient 從 27／34／35 個 EncV 降到 23／29／30 個；n=2048 VAR8 的 BSK 從 38.81 MiB 降到 33.06 MiB。第一輪的做法是 keygen 時算出 K_0 留在記憶體，這一輪改成不存。
+  - 第一版的推導每個元素多做 4 次取模，比存 K_0 慢約 30%。在 2-bit 層，P_v 只會被累加到輸出，所以現在全部不取模：P_0 = c + 3LQ² − P_1 − P_2 − P_3（3LQ² 是 Q 的倍數，結果模 Q 不變），每個輸出累加到 6LQ² + Q < 2^59 才取模一次。第一層的 P_v 要乘單項式，仍然先取模。
+  - 修正後是存 K_0 的 ×1.16／1.04／0.83（n=2048／4096／8192，第 5 節）。n=2048 慢約 16%，profile 裡也重現；n=8192 反而快。是真實差異還是這台 VM 的效應，要在論文機器上用 100 次平均確認。
 
 金鑰同樣以折疊形式保存（P0-A），每個輸出只取模一次（P0-B）。每一層的金鑰由同一個函式 `make_p2_layer` 建立，keygen 和測試共用。
+
+### P3-B KSK 用 32-bit 儲存（`include/NTRU.h`、`src/NTRU.cpp`）
+
+- 所有參數組的 q 都小於 2^32，所以 NTT domain 的 KSK 值放得進 32 bit。改成一個 `uint32_t` 的平坦陣列（[i < N][j < ℓ_q][k < n]），keygen 時檢查 q < 2^32。
+- KSK 減半：n=2048 從 112 MiB 降到 56 MiB。`keySwitching` 直接讀 32-bit 的值。數值不變，是因為 KSK 的 NTT 值都小於 q < 2^32（`gen_ks_key` 會檢查）；`[extKS]` 驗證的是在同一份 32-bit 金鑰上，延後取模和原本逐項取模的結果逐位元相同。
+- 文件說 ring packing 走不通（打包後雜訊相對訊息放大，NTRU 不能像 RLWE 那樣暫時提高模數），所以沒有做。P1 的短 KS（ℓ_q 變短）和這一項疊加。
+
+### P3-C 多位元 LUT（`src/NTRU.cpp`、`src/P2.cpp`、`include/NoiseModel.h`）
+
+照文件的三處修改，訊息在 Z_p（p = 2^k）並保留 padding bit：
+- f_Q = 1 + 2p·f′（`set_message_modulus(p)`，要在 `gen_sk_key()` 之前；p = 2 就是原本的 1 + 4f′）。
+- 縮放因子 Q/(2p)：base ring 的 phase 是 m·q/(2p)，bootstrap 輸出用同樣的編碼。
+- Test vector 改成查表函數（`make_lut(table)`）：
+  - 每個訊息在 Z_2N 佔 N/p 個指數，以 m·N/p 為中心；比 0 小的半格經過 X^N = −1 會落到 [N − 格寬/2, N)，那裡存反號的 L(0)。
+  - Test vector 的每個係數都是 Q/(4p) 的奇數倍，最後對每個係數加 offset Q/(4p)。這樣不論旋轉時帶了什麼正負號，最後的訊息都是 Q/(2p) 的倍數，2p·f′ 那一項模 Q 消失（只剩捨入）；p = 2 時就是原本的 ±Q/8 加 Q/8。
+
+實作時發現的一點：
+- 繞回的 accumulator（起始位置 j ≥ n − s_max，s_max 是 f 最高的非零位置）先收到繞回項，再做 automorphism，再收其餘項，最後查到的是 c(−e)，不是 c(e)。
+- NAND 的 test vector 是偶函數（c(−e) = c(e)），所以二元版本一直看不出來。
+- 解法：查表時，會繞回的 accumulator 從 tv(X^-1) 開始，最後就是 tv·X^e。二元版本照舊全部從 T 開始，輸出逐位元不變。
+
+`bootstrapping_lut()` 走 P0、P2、LEGACY 三條路徑都可以，成本和二元版本相同（只差起始的 test vector 和最後的 offset）。`-DMSG_BITS=k` 讓 BOOTSTRAP 用隨機查表；FAILURE_PROBABILITY 改成串接：從第二次起，每次 bootstrap 的輸入都是上一次的輸出（隨機排列表，訊息維持均勻），每個輸出都解密檢查。
+
+雜訊模型：和 f′ 有關的三項乘上 p²/4（E_ACC0 = p²Nv、E_ms = 1 + 4p²Nv、E_ks 的捨入項乘 4p²v）。LUT 的失敗條件是輸入誤差超過半格 q/(4p)：
+- p_fail = erfc(q/(4p) / √(2(κ·E_out + E_round)))。
+- κ 是下一次輸入由幾個輸出相加：直接當輸入時 κ = 1。
+- E_round = (q/2N)²·h/12 是輸入 phase 捨入到 Z_2N 的誤差。論文模型沒有這一項（見第 6 節）。
+
+`noise_model.py lut` 列出各參數組在 p = 2、4、8 時的 p_fail，以及達到 2^-64、2^-100 所需最短的 external KS gadget。
+
+### P3-A Two-key（`src/NTRU.cpp`、`include/helper.h`、`include/NoiseModel.h`）
+
+照文件的結構：
+- 使用者的密文、NAND 的 evk、external KSK（bootstrap 的目標）都用 dense 三元金鑰 F。F 就放在原本的 `f`，所以 encrypt、decrypt、evk、`gen_ks_key` 都不用改。
+- Blind rotation 的金鑰由稀疏金鑰 f_s 產生（`bs_key()`）：bsk、P2 金鑰、位置與符號、繞回判斷都改讀它。
+- 每次 bootstrap 先把輸入從 F 換到 f_s：K_l = (e_l + 2^l·F)·f_s⁻¹，e_l 是標準差 σ_e 的捨入高斯。f_s 只透過雜訊 σ_e 出現；程式裡沒有無雜訊的 F·f_s⁻¹。σ_e 必須 ≥ 1：再小的話大部分 e_l 是 0，K_l 就等於被禁止的無雜訊比值。
+- F 和雜訊一樣用 P(0) = 1/2 的三元分佈（變異數 1/2）。
+
+和文件不同的一處：
+- 文件假設 base 2 的 gadget。一般的平衡 digit 是 {−1, 0}，平均 −1/2，乘上固定的 e_l 後，每個係數會留下隨金鑰而定、像隨機遊走的偏移。
+- 模擬時，單一金鑰的 RMS 在模型的 0.80 到 1.34 倍之間變動。
+- 改用 NAF：digit 在 {−1, 0, 1}，沒有相鄰的非零位，平均 0。E[d²] 從 1/2 降到約 1/3。
+- 這一步的雜訊是 V_2k = n·W·σ_e²，W 是置中均勻 x mod q 的平均 NAF weight（約 ℓ/3）。
+- 更大的 base 也試過：平衡 digit 的最高位很不均勻（平均可到 −B/4），誤差大多變成每把金鑰固定的偏移，實際變異數最多是模型的 1.65 倍，所以只保留 base 2。
+
+σ_e 的選法：
+- 預設取 p_fail 仍維持 2^-64 的最大值；如果那組參數連 σ_e = 1 的空間都沒有（例如 n=2048 論文參數的 2-bit LUT，或 n=2048／4096 論文參數加 P2），程式直接報錯，不會偷偷用很小的 σ_e。
+- NAND 用 E_out + V_2k/4：論文的公式把兩個輸入的和當成 4·E_out，獨立的 key switch 雜訊直接加在這個和上。
+- LUT 用 κ·E_out + E_round + V_2k。
+- 也可以用 `TWO_KEY_SIGMA` 指定。
+
+報表印出 σ_e、q/σ_e、有無 key switch 的 p_fail，以及 F 和 f_s 各自的 estimator 輸入；FAILURE_PROBABILITY 另外量 key switch 的雜訊。`HAMMING` 可以把 h 改成文件的 35／26／23（h 太小、rejection sampling 一億次都不通過時，keygen 會報錯，不會無限迴圈）。`noise_model.py twokey` 列出各參數組、各 h 在 2^-64 和 2^-100 下的 σ_e 上限；`noise_model.py estimator-inputs`（`docs/estimator_inputs.md`）多了 two-key 一節：F 的 DvW 輸入，f_s 的 DvW 與 Lattice Estimator 輸入（h 用論文值與 35／26／23，σ_e 取 2^-64 的上限），紀錄表也加了這幾列。
 
 ### 必修項目與回報（`include/Util.h`、`main.cpp`、`CMakeLists.txt`）
 
@@ -172,13 +251,25 @@ python3 scripts/noise_model.py tables
 | `[p1]` | 四種雜訊的平均、變異數、值域；每個 preset 的 Q 是質數、≡ 1 mod 2048、gadget 精確、digit 值域正確 |
 | `[lazy]` | Reducer 的邊界值加上每個模數 4M 個隨機值；內積 kernel 在 L = 1..11（有／沒有加項、in-place）正確；P2 的累加 kernel 在 L = 1..12 正確 |
 | `[ep]` | `ep_ntt` 和原本的 external product、`autKeySwitching` 逐位元相同；折疊後展開可以還原 |
-| `[extKS]` | 延後取模的 external key switch，和原本逐項取模的版本逐位元相同 |
+| `[extKS]` | 延後取模的 external key switch，和原本逐項取模的版本逐位元相同（兩者讀同一份 32-bit 金鑰） |
 | `[boot]` | 同一組金鑰和輸入下，每個 sign step、每個 CMux 層之後，全部 n 個 accumulator 都和原本實作逐位元相同；最後的密文相同；解密正確 |
 | `[p2]` 單層 | 每個 2-bit 層、每個 digit 值：每個輸出（含繞回的）的 phase 等於被選中候選的 phase 加上雜訊；每層雜訊 σ 對模型（4 或 6 個單位）的比值在 0.85–1.05 之間 |
-| `[p2]` 邊界 | 每個同餘類只有 4 個 source 時的 scatter；奇數最後一層的 1-bit CMux（移位 2^(ℓ_pos−1)，繞回走 ksk_aut） |
+| `[p2]` 邊界 | 每個同餘類只有 4 個 source（n=1024、4096 是 8 個）時的 scatter；奇數最後一層的 1-bit CMux（移位 2^(ℓ_pos−1)，繞回走 ksk_aut） |
 | `[p2]` 端到端 | P2 bootstrap 的解密和 1-bit 版本相同，也等於 NAND |
+| `[lut]` test vector | p = 2、4、8、16：對全部 2N 個指數，(tv·X^e)₀ + offset 在每個訊息的格子裡等於表值，而且處處是 Q/(2p) 的倍數（捨入 ≤ 1）；p 不是 2 的冪時拒絕 |
+| `[lut]` p=2 | 二元金鑰上的 NOT 與常數表，全部 n 個輸出正確 |
+| `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確，RMS ÷ p 版模型在各組設定是 0.93–1.08（一把金鑰、一次 bootstrap；檢查門檻 0.8–1.15）；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
+| `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
+| `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
 
-最後在 11 組設定上跑過：n=1024／2048／4096／8192 的論文參數；n=2048 的 VAR4、VAR8；n=4096、8192 的 VAR8；n=2048 VAR8 加上短 KS、K_0 推導、5 位 gadget。每組 38 到 40 項檢查，全部通過。
+第二輪最後在 16 組設定上跑過全部測試：
+- n=1024／2048／4096／8192 的論文參數；
+- n=2048 的 VAR4、VAR8；n=4096、8192 的 VAR8；
+- n=2048 VAR8 加上：短 KS、K_0 推導、5 位 gadget、h=35、h=35 加 ℓ_pos=8；
+- n=4096 VAR8 加 K_0 推導；n=8192 VAR8 加 h=23；
+- 合併最後一批修正之後，再跑一次 n=2048 論文參數。
+
+每組 61 到 63 項檢查（P2 的層數隨 n 不同，單層測試的項數也不同），全部通過。
 
 ## 5. 量測結果（開發機）
 
@@ -188,6 +279,8 @@ python3 scripts/noise_model.py tables
 - 執行方式：單執行緒、out-of-source build
 
 這台機器上，原始程式比論文的 c8a.xlarge 慢約 2.5–3 倍，而且雲端 VM 的時間每次會抖動幾個百分比。所以只看同一台機器上的倍數；「→ x ms」是把倍數套到論文的 3.41／3.01／2.68 ms 換算出來的【估算】。
+
+第一輪的表（P0–P2）沿用第一輪的量測；第二輪的表另外量，只和同一輪的參照設定比。
 
 ### 時間（這台機器；每組 3 次，n=2048 再加 3 次和原始程式交錯執行的量測，取中位數；括號內為最小–最大）
 
@@ -268,6 +361,76 @@ VAR4 和 VAR8 的 transform 和乘加次數相同。n=2048 這兩組的時間差
 
 和論文 Table 9 對照：論文參數下，實測 σ ÷ 論文模型 σ 在 n=2048／4096／8192 是 0.880／0.761／0.783；論文的實測值是 0.911／0.756／0.781。
 
+### 第二輪：時間（這台機器；每組 3 次取中位數，括號內為最小–最大；倍數是對同一列的參照設定）
+
+| 設定 | n=2048 | n=4096 | n=8192 |
+| --- | --- | --- | --- |
+| NAND，P0，論文參數（基準） | 4.30 ms (4.15–4.57) | 4.23 ms (4.21–4.30) | 3.99 ms (3.84–4.56) |
+| 2-bit LUT，P0，論文參數（對 P0，論文參數（基準）） | 4.16 ms (4.16–4.55)，×0.97 | 4.49 ms (4.11–4.62)，×1.06 | 3.89 ms (3.72–4.32)，×0.97 |
+| NAND，P0，VAR8 | 3.93 ms (3.84–4.59) | 3.49 ms (3.46–3.52) | 2.75 ms (2.61–2.76) |
+| two-key，P0，VAR8，h 不變（對 P0，VAR8） | 4.01 ms (3.89–4.11)，×1.02 | 4.03 ms (3.71–4.15)，×1.16 | 3.05 ms (2.92–3.55)，×1.11 |
+| two-key，P0，VAR8，h = 35／26／23（對 P0，VAR8） | 3.12 ms (2.94–3.24)，×0.79 | 3.01 ms (2.75–3.01)，×0.86 | 2.84 ms (2.69–2.91)，×1.03 |
+| NAND，P2，VAR8 | 2.27 ms (2.12–2.41) | 2.16 ms (2.05–2.21) | 2.21 ms (2.04–2.22) |
+| NAND，P2，VAR8，K_0 推導（對 P2，VAR8） | 2.63 ms (2.49–2.79)，×1.16 | 2.24 ms (2.23–2.28)，×1.04 | 1.84 ms (1.82–1.96)，×0.83 |
+| 2-bit LUT，P2，VAR8（對 P2，VAR8） | 2.45 ms (2.31–2.80)，×1.08 | 2.31 ms (2.12–2.44)，×1.07 | 1.93 ms (1.80–1.96)，×0.87 |
+| two-key，P2，VAR8，h = 35／26／23（對 P2，VAR8） | 1.89 ms (1.80–1.97)，×0.83 | 1.60 ms (1.58–1.64)，×0.74 | 1.92 ms (1.88–1.93)，×0.87 |
+| two-key，P0，VAR8，h = 35、ℓ_pos = 8（對 P0，VAR8） | 3.59 ms (3.21–3.94)，×0.91 | — | — |
+
+所有計時執行的解密驗證：全部 PASS。
+
+### 第二輪：金鑰大小（ENABLE_MEMORY_CHECK，MiB；KSK 是 32-bit 儲存）
+
+| 設定 | n | BSK | KSK | 全部金鑰 |
+| --- | --- | --- | --- | --- |
+| NAND，P0，論文參數（基準） | 2048 | 14.51 | 56.00 | 70.57 |
+| NAND，P0，論文參數（基準） | 4096 | 12.62 | 128.00 | 140.66 |
+| NAND，P0，論文參數（基準） | 8192 | 11.28 | 128.00 | 139.32 |
+| NAND，P2，VAR8，K_0 推導 | 2048 | 33.39 | 56.00 | 89.39 |
+| NAND，P2，VAR8，K_0 推導 | 4096 | 29.28 | 128.00 | 157.29 |
+| NAND，P2，VAR8，K_0 推導 | 8192 | 24.61 | 128.00 | 152.65 |
+
+### 第二輪：雜訊（FAILURE_PROBABILITY）
+
+LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是上一次的輸出。p_fail：LUT 是「輸出直接給下一次 bootstrap」（κ = 1）；two-key 是含 key switch 的 NAND p_fail。
+
+| 設定 | n | 樣本數 | 平均 | σ | RMS | RMS ÷ 模型 σ | 最大誤差（RMS 倍數） | 超額峰度 | p_fail | 其他 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2-bit LUT，P0，論文參數 | 2048 | 20480（2 把金鑰） | 777 | 6,511 | 6,558 | 0.995 | 3.81 | -0.0655 | 模型 2^-60.5，實測 RMS 2^-61.1 | 錯誤輸出 0/20480 |
+| 2-bit LUT，P0，VAR8 | 2048 | 20480（2 把金鑰） | -156 | 5,653 | 5,655 | 0.996 | 4.86 | 0.0808 | 模型 2^-80.0，實測 RMS 2^-80.6 | 錯誤輸出 0/20480 |
+| 2-bit LUT，P2，VAR8 | 2048 | 20480（2 把金鑰） | -615 | 6,374 | 6,403 | 0.986 | 3.74 | -0.0498 | 模型 2^-62.2，實測 RMS 2^-63.9 | 錯誤輸出 0/20480 |
+| 2-bit LUT，P0，VAR8 | 4096 | 32768（4 把金鑰） | -353 | 7,836 | 7,844 | 0.990 | 4.28 | 0.0093 | 模型 2^-159.2，實測 RMS 2^-162.4 | 錯誤輸出 0/32768 |
+| 3-bit LUT，P0，VAR8 | 4096 | 32768（4 把金鑰） | -756 | 8,184 | 8,219 | 0.973 | 4.13 | -0.0116 | 模型 2^-37.4，實測 RMS 2^-39.3 | 錯誤輸出 0/32768 |
+| two-key，P0，VAR8 | 2048 | 20480（2 把金鑰） | 264 | 4,734 | 4,742 | 0.971 | 4.21 | 0.0270 | 2^-64.0（沒有 switch 時 2^-109.8） | switch RMS 8,448，對模型 0.999；σ_e = 71.8（2^6.17） |
+| two-key，P0，VAR8，h=35 | 2048 | 20480（2 把金鑰） | -411 | 4,460 | 4,478 | 0.967 | 4.60 | 0.0062 | 2^-64.0（沒有 switch 時 2^-121.7） | switch RMS 9,008，對模型 1.000；σ_e = 76.4（2^6.26） |
+| two-key，P2，VAR8 | 2048 | 20480（2 把金鑰） | -1,514 | 5,633 | 5,833 | 1.004 | 4.26 | 0.0280 | 2^-64.0（沒有 switch 時 2^-78.4） | switch RMS 5,639，對模型 1.001；σ_e = 47.8（2^5.58） |
+| two-key，P0，VAR8，h=26 | 4096 | 32768（4 把金鑰） | -1,421 | 7,370 | 7,506 | 1.020 | 4.30 | -0.0076 | 2^-64.0（沒有 switch 時 2^-190.5） | switch RMS 21,188，對模型 0.998；σ_e = 124.3（2^6.96） |
+
+第二輪時間量測的說明：
+
+- 這台 VM 的時間不只有抖動，還有順序效應。各組交錯執行，每組 3 次取中位數，但同一個 binary 前後執行可以差到 20% 以上（例如 h=35、ℓ_pos=8：3.21–3.94 ms），表中的倍數要當成 ±20% 左右的量測：
+  - 計時矩陣裡，two-key（h 不變）比單金鑰慢 2%–16%；另外把兩個 binary 成對重跑兩次（n=4096），慢 3% 和 7%。
+  - 兩者的 transform 和乘加次數完全相同，key switch 本身每個 message 約 0.1 µs；profile 顯示變慢是所有段落均勻變慢，連 transform 段也一樣。
+  - 同一批執行裡，和 two-key 無關的 HEXL NTT 微基準本身就差到 58%（forward 1.36–2.15 µs）。所以這幾個百分比分不出是 two-key 的 binary（例如記憶體配置）還是機器狀態造成的；演算法本身沒有多做事。
+- 2-bit LUT 和 NAND 的成本相同：P0 ×0.97–1.06，P2 ×0.87–1.08，都在抖動範圍內。blind rotation 完全一樣，只差起始的 test vector 和最後的 offset。
+- h 變小的預期倍數就是 external product 數的比：
+  - h = 35／26／23 是 ×0.76／0.81／0.88，h = 35 加 ℓ_pos = 8 是 ×0.86。
+  - 實測 P0 是 ×0.79／0.86／1.03，P2 是 ×0.83／0.74／0.87，ℓ_pos = 8 是 ×0.91。
+  - P0 在 n=8192 的值偏離預期最多，最可能是上面說的順序效應。這幾個倍數要在論文機器上用 100 次平均重量。
+- P2 的 K_0 推導：第一版在 n=2048 比存 K_0 慢約 30%（profile 四對 1.10–1.39 倍），改成不取模之後是 ×1.16／1.04／0.83（第 3 節 P2）。n=2048 的約 16% 在 profile 中重現（先跑推導版仍慢 16%–17%，連 transform 段也變慢）；三個 n 平均起來大致相當。
+- P2 的四列是另外一次交錯量測（K_0 推導修正之後），倍數只和同一次量測的「NAND，P2，VAR8」比。
+
+第二輪雜訊量測的說明：
+
+- 2-bit LUT 和 two-key 的實測 RMS 都在模型的 0.97–1.05 倍之間；LUT 的串接實驗全部解密正確。
+- Two-key 的 key switch 雜訊，實測 ÷ 模型 = 0.997–1.001（NAF digit）。
+- n=4096 的三組用 4 把金鑰，因為單一金鑰的 RMS 可以偏離模型到 +13%：
+  - 第一次只用 1 把金鑰量 3-bit，得到 1.129。
+  - 為了確認不是模型漏項，另外寫了實驗（`scripts/experiments/lut_stage_split.cpp`），把誤差拆開量：blind rotation、累積到 modulus switch、KS 丟低位的捨入項、KS 的 KSK 雜訊項。
+  - p=8 兩把金鑰，實測 ÷ 模型依序是：blind rotation 0.977／0.970，累積到 modulus switch 0.976／0.968，捨入項 1.002／0.986，KSK 雜訊項 1.234／0.959，整體 1.084／0.977。p=4 一把金鑰：0.990、0.989、1.034、1.029，整體 1.007。
+  - 只有 KSK 雜訊項隨金鑰明顯變動，其他各段都和模型相符。
+  - 改用 4 把金鑰後，合併是 0.973，4 把各自是 0.96–1.01。表中 n=4096 的三列都是 4 把金鑰的結果。
+  - 波動來自 KS digit 的平均 −1/2：乘上固定的 KSK 雜訊後，每個 slot 帶一個像隨機遊走的偏移，大小隨金鑰而定（第 6 節第 5 點）。同一組參數下，各金鑰的平均可以差到 0.44σ（two-key h=26：−3,196 對 σ 7,227）。
+
 ## 6. 和文件【估算】不同、或文件本身可能有誤的地方
 
 1. **P0-A+B 的實際加速，比依 transform 次數換算的大。**
@@ -282,20 +445,45 @@ VAR4 和 VAR8 的 transform 和乘加次數相同。n=2048 這兩組的時間差
    - 來源有二：
      - 主要來源：balanced digit 落在 [−B/2, B/2)，平均是 −1/2。External key switch 的 digit 乘上固定的 KSK 雜訊後，不會被平均掉。
      - 次要來源：accumulator gadget 的最高位不置中。例如 Q=25,417,729、寬度 7,6,6,6 時，最高位落在 [−32, 16]。
-   - 實測每把金鑰的平均最多約 0.27σ，例如 n=2048 P2+VAR8：1,564／5,699；n=4096 論文參數：−2,339／9,793。原始程式也一樣。
+   - 第一輪實測每把金鑰的平均最多約 0.27σ，例如 n=2048 P2+VAR8：1,564／5,699；n=4096 論文參數：−2,339／9,793。原始程式也一樣。第二輪有一把金鑰到 0.44σ（n=4096 two-key h=26：−3,196／7,227）。
    - 模型的 E_out 是同時對金鑰和資料取的變異數，應該拿 RMS = √(σ²+μ²) 來比。這樣比，有記錄平均值的 12 組設定都落在 0.96–1.02 之間。
    - 只用 σ 外推的單把金鑰 p_fail 會偏樂觀。現在的回報改成同時用平均和 σ 計算；`FAIL_KEYS` 可以把多組金鑰合併統計。
    - 如果要消除這個偏移，可以讓 digit 的平均為零。這不在文件範圍內，而且會改變輸出，所以沒有做。
 6. **P2 加 K_0 推導**：n=2048、VAR8 時預測 p_fail 是 2^-61.1，實測（含平均）2^-62.2，不到 2^-64。所以 `P2_DERIVE_K0` 在 n=2048 要配更寬的 gadget，或不要用；參數報表會用紅字提醒。
+
+第二輪（P3）新增：
+
+7. **繞回的 accumulator 查到的是 −e。** 起始位置 j ≥ n − s_max 的 accumulator 先收繞回項、再做 automorphism，最後讀到 c(−e)。二元版本的 test vector 是偶函數，看不出來；任何非對稱的 test vector（多位元 LUT、二元的任意函數）都會錯約一半的輸出。第一次實作 LUT 時，n=2048 的常數表就有 46% 的輸出錯，修正後全部正確（第 3 節 P3-C）。
+8. **P3-C 的成本：blind rotation 不變，只差雜訊。**
+   - 和 f′ 有關的三項乘 p²/4。p = 4 時增加最多的是 external KS 丟掉低位造成的捨入項：n=2048 論文參數從 2.8M 變 11.2M。
+   - 2-bit（p = 4）：n=2048 論文參數 2^-60.5，把 KS gadget 從 (4,7,6) 改成 (4,8,4) 就有 2^-75，成本 +0.1%。VAR8 不用改就是 2^-80.0；n=4096、8192 的論文參數是 2^-100.8、2^-94.3。
+   - 3-bit（p = 8）：半格縮成 q/32。用現有的 KS gadget，沒有一組到得了 2^-64（最好是 n=4096 VAR8 的 2^-37.4）。換 KS gadget 只救得了 n=8192 VAR8（P0）：(4,9,5) 時是 2^-66，每個 message 的成本 +0.6%，但 KSK 從 128 MiB 變 288 MiB（要改 Param.h，沒有 cmake 選項）。其他組換什麼 gadget 都不夠（例如 n=4096 VAR8 最好 2^-47.7），要把 base ring 的 q 加大，這會牽動 base ring 的安全估算。
+   - 和文件一致：加寬 f_Q 不會提高 Q 的上限。這裡 Q 沒有動，加寬 f_Q 只會增加上面三項的雜訊。
+9. **論文模型少了輸入捨入到 Z_2N 的誤差。**
+   - 這一項是 E_round = (q/2N)²·h/12，約是 E_out 的 1.7%–3.8%。
+   - 放進 NAND 的公式（E_out + E_round/4）後，p_fail 差 0.4–1.6 bit（n=2048 論文參數 2^-75.7 → 2^-75.3；n=4096 VAR8 2^-170.5 → 2^-168.9）。
+   - LUT 的 p_fail 已經包含這一項。NAND 的公式維持論文的寫法，方便和論文對照。
+10. **P3-A 用 base 2 時，一般的平衡 digit 不適合。** {−1, 0} 的平均是 −1/2，乘上固定的 e_l 後，每個係數會留下隨金鑰而定的偏移。模擬三把金鑰，RMS 分別是模型的 1.34、0.91、0.80 倍。改用 NAF 之後是 0.99–1.01，而且雜訊少約 1/3（第 3 節 P3-A）。
+11. **P3-A 的 σ_e 粗估大致成立，但文件的經驗法則不一定守得住 2^-64。**
+    - 以 p_fail = 2^-64 為上限、VAR8（P0 與 P2，h 不變）時，σ_e 可以到 47.8–239（2^5.6–2^7.9），q/σ_e 是 2^13.7–2^14.8，和文件說的 2^6–2^7.5、2^14–2^15 同級。雜訊空間小的組（論文參數、VAR2，尤其是 P2）上限低得多，例如 n=2048 VAR2 P0 只有 19.0（2^4.2）。
+    - 文件的經驗法則是「這一步的變異數不超過輸出雜訊的兩倍」。在 P0 上套用這條法則，n=2048 的論文參數掉到 2^-51.4，各 n 的 VAR2 掉到 2^-44.8 到 2^-60.2。VAR8 則守得住，例如 n=2048 是 2^-74.2。
+    - 所以程式改成由 p_fail 目標決定 σ_e，不用這條經驗法則。
+12. **h 降到 35 時，n=2048 的 rejection sampling 代價變大。**
+    - ℓ_pos = 7 時 p_acc = 0.14%，δ = 9.4 bit（h=46 時 4.8）。Lattice Estimator 的 λ0 要扣掉這 9.4 bit；joint search 的預設上限是 δ ≤ 8。
+    - 改用 ℓ_pos = 8 時 δ 只剩 0.51 bit，但 external product 變成 315 個，只少 14%，不是 24%（`-DL_POS=8` 可以直接試）。
+    - n=4096 的 h=26、n=8192 的 h=23 在原本的 ℓ_pos 下，δ 只有 1.45、2.07 bit。External product 的數目和文件一致：280／260／253，少 24%／19%／12%。文件沒有提到 n=2048 這個取捨。
+13. **P3-B**：文件說 KSK 佔金鑰的 89%–96%。改成 32-bit 後 KSK 減半，n=2048 從 112 MiB 變 56 MiB，金鑰總量從約 127 MiB 變約 71 MiB（記憶體量測 127.08 → 70.57）。
+14. **原始程式的亂數種子只有 32 bit。** 每個取樣器的 mt19937_64 只用一個 32-bit 的 `random_device` 值當種子，所以每個取樣器的輸出只有 2^32 種可能，不論格參數多大，都能逐一窮舉種子還原。對 two-key 來說，e_l 來自單一取樣器，所以從公開的 K_0、K_1 就能找回 e_l，進而得到 f_s，不需要格攻擊。現在每個取樣器改用 8 個 `random_device` 值（256 bit）做種子。mt19937_64 本身仍不是密碼學等級的產生器。
 
 ## 7. 沒有做、或需要你在目標機器上做的事
 
 - **安全估算（必修 2、3，以及 P1、P2 參數的採用條件）。** 這裡沒有 SageMath，所以 DvW estimator（NTRUFatigue 的 `estimator.sage`）和 Lattice Estimator 都沒有跑。`python3 scripts/noise_model.py estimator-inputs` 會印出每組參數要貼進 Sage 的指令，`docs/estimator_inputs.md` 是要填的紀錄樣板。文件裡的 β（335.x）來自 Python 移植版，採用 VAR2／VAR4／VAR8 之前請用原版重跑。
 - **n=1024**：只加了警告，沒有刪掉。要刪掉或重新選 q、h，由你決定。
 - **時間**：這台機器不是 c8a.xlarge，第 5 節只看倍數。論文格式的 100 次平均、batch latency，要在原機器上重量；GP25 基準也要用 2026-08-17 `8938ab5` 之後的版本重跑。
-- **失敗機率**：程式預設 `FAIL_TRIALS=100`；第 5 節的雜訊表為了時間只跑了 3 到 10 次（每組 6k 到 25k 個樣本）。
-- **Joint search**：`scripts/noise_model.py search` 已經照文件改了三處（成本、雜訊、Q 和 ς² 的候選）。沒有安全度表時，安全度會標成 UNCHECKED；有了 Lattice Estimator 的 λ0 表（`--security-csv`）才能完整搜尋。
-- **P3**（two-key、KSK、多位元 LUT）：文件列為要先做分析的研究方向，沒有實作。
+- **失敗機率**：程式預設 `FAIL_TRIALS=100`；第 5 節的雜訊表為了時間只跑了 3 到 10 次（第一輪每組 6k 到 25k 個樣本，第二輪 2 萬到 3.3 萬個）。
+- **Joint search**：`scripts/noise_model.py search` 已經照文件改了三處（成本、雜訊、Q 和 ς² 的候選）。沒有安全度表時，安全度會標成 UNCHECKED；有了 Lattice Estimator 的 λ0 表（`--security-csv`），搜尋會檢查 base ring 的 λ0 − δ ≥ 128。Base ring 和 accumulator 的 DvW 條件仍要另外用原版 `estimator.sage` 檢查。
+- **P3-A 的安全度**：two-key 需要用 Lattice Estimator 確認稀疏金鑰 f_s 的參數（secret 權重 h、error σ_e；只用 K_0 時樣本數是 n，用上全部 K_l 時最多 ℓ·n），並用 DvW estimator 檢查 F 和 f_s。Sage 片段和紀錄表在 `docs/estimator_inputs.md` 第 3、4 節，報表也會印出每次執行的輸入。h 要不要降到 35／26／23，要看這些結果和 δ（第 6 節第 12 點）。
+- **P3-C 與 GP25 的比較**：2-bit LUT 的功能已經對等，比較表要在論文機器上用同一組 2-bit 參數重跑。3-bit 除了 n=8192 VAR8 換長 KS gadget 之外，都需要更大的 q，這裡沒有做。
 
 ## 8. Commit 清單
 
@@ -319,3 +507,15 @@ VAR4 和 VAR8 的 transform 和乘加次數相同。n=2048 這兩組的時間差
 | `aac3d19` | Review fixes (doc audit): P2 settings below target, derived-K0 sizes |
 | `274e52a` | Review fixes (stats/tests): pool keys, timing statistics, small fixes |
 | `2f1c216` | Keep the original decomposition loop for uniform gadgets |
+| `fb29526` | docs: improvement report and estimator input record template |
+| `a2742ab` | P2: derive K_0 where it is used instead of storing it |
+| `6e5a5c8` | P3-B: store the external KSK as 32-bit NTT words |
+| `f634135` | P3-C: lookup-table bootstrapping on 2^k-element messages |
+| `86347f6` | P3-A: two keys, a dense user key and a sparse bootstrapping key |
+| `ac8d583` | P3-A: estimator inputs for two keys; bound the key rejection loop |
+| `125fb83` | Seed every sampler from 256 bits of random_device |
+| `4212218` | Review fixes (P3-A): two-key options, test, report and estimator inputs |
+| `ce9f862` | Review fixes: model sizes and counts after P3-B and derived K_0, labels |
+| `26f5981` | L_POS option: position bits for a smaller sparse-key weight |
+| `7e2f7ff` | Fix-check follow-ups: error order, estimator doc sections, JSON field |
+| `e9c190b` | P2: derive K_0 without reductions in the 2-bit layers |

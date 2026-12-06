@@ -71,6 +71,13 @@ NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out�
 
 q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相加而成：輸出直接當輸入時 κ = 1，兩個輸出相加（例如 p = 4 時用 a + b 做二輸入閘）時 κ = 2。`lut` 對每個 n、accumulator 組（paper、VAR2／4／8）、blind rotation（P0 用修正版模型，P2 用 P2 模型並把奇數層的 E_ksaut 算一次，和 C++ 相同）和 p，列出目前 KS gadget 下的 σ 與 p_fail，以及達到 2^-64、2^-100 所需最短的 KS gadget，和它相對二元版本的每 message 成本。k = 1 那幾列用 NAND 的公式。
 
+## `experiments/`
+
+第二輪報告引用的兩個研究用小程式，不在 CMake build 裡：
+
+- `lut_stage_split.cpp`：把 LUT bootstrap 的誤差拆成 blind rotation、累積到 modulus switch、external KS 的捨入項與 KSK 雜訊項，各自和 `include/NoiseModel.h` 的對應項比較（編譯指令在檔頭）。
+- `twokey_digits.py`：模擬 two-key 的 switch 誤差，比較 base 2 的平衡 digit {−1, 0} 和 NAF digit 在單一金鑰下的 RMS（需要 numpy）。
+
 ## `tables` 的比對規則
 
 - σ 相差 0.1% 以內；log2 p_fail 相差 max(0.15, 文件最後一位的半個單位)；其他數字完全相等，或在文件顯示的精度內四捨五入相同。
