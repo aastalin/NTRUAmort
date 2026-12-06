@@ -1151,6 +1151,12 @@ AmortizedScheme::Lut AmortizedScheme::make_lut(const std::vector<uint64_t>& tabl
 void AmortizedScheme::set_two_key(bool on)
 {
     if( acc_key_ready ) throw std::runtime_error("set_two_key() must come before gen_sk_key()");
+    // R4-1: a raised key switch needs two keys: set_ks_modulus() refuses one key, and this refuses going back to one
+    if( !on && ks_raised() ) {
+        throw std::runtime_error("set_two_key(false): the key switch is at the raised modulus Q' = " + std::to_string(q_ks) +
+                                 ", which needs two keys (with one key the external KSK would put the sparse key at Q'); "
+                                 "call set_ks_modulus(q) first");
+    }
     two_key_on = on;
 }
 

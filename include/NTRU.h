@@ -297,7 +297,7 @@ public:
        so f_s is only seen through noise sigma_e. With NAF digits it adds n W sigma_e^2 to the input
        noise, W the mean NAF weight mod q (about l/3). Never switch with the noiseless ratio F / f_s:
        it would move every low-noise ciphertext under F, and the KSK, to f_s. */
-    void set_two_key(bool on);                         // before gen_sk_key()
+    void set_two_key(bool on);                         // before gen_sk_key(); not false while the key switch is raised (R4-1)
     bool two_key() const { return two_key_on; }
     void gen_two_key_ksk(double sigma_e);
     Poly key_switch_to_sparse(Poly& ct);               // c' with c' f_s = c F + sum_l d_l e_l
@@ -312,7 +312,8 @@ public:
        Q -> q), the KSK is (e_ij + g'_j f_Q[i]) F^-1 mod Q' with a gadget at Q', and keySwitching()
        switches the n-ring ciphertext Q' -> q. Users' encryption, NAND/evk and the F -> f_s switch stay
        at q. Call after set_two_key(true), before gen_gadget_matrix() and gen_sk_key(); Q' must be a
-       prime = 1 mod 2n with q < Q' <= 2^30 (Q' != Q); set_ks_modulus(q) restores the default. */
+       prime = 1 mod 2n with q < Q' <= 2^30 (Q' != Q); set_ks_modulus(q) restores the default (until
+       then set_two_key(false) is refused). */
     void set_ks_modulus(uint64_t mod);
 
     /* bootstrapping */

@@ -1165,9 +1165,11 @@ inline void test_raised_ks()
            static_cast<unsigned long>(dk), static_cast<unsigned long>(p), sigma_e);
     char msg[320];
 
-    // 1. refusals: one key; a modulus that is not a prime = 1 mod 2n in (q, 2^30]; after gen_sk_key()
-    check(throws_with([&]{ AmortizedScheme t; t.set_ks_modulus(Qk); }, "needs two keys"),
-          "set_ks_modulus with one key is refused (the KSK would put the sparse key at Q')");
+    // 1. refusals: one key (also set_two_key(false) once raised); a modulus that is not a prime = 1 mod 2n
+    // in (q, 2^30]; after gen_sk_key()
+    check(throws_with([&]{ AmortizedScheme t; t.set_ks_modulus(Qk); }, "needs two keys")
+          && throws_with([&]{ AmortizedScheme t; t.set_two_key(true); t.set_ks_modulus(Qk); t.set_two_key(false); }, "needs two keys"),
+          "set_ks_modulus with one key is refused (the KSK would put the sparse key at Q'), and so is set_two_key(false) after it");
     struct Bad { uint64_t mod; const char* reason; };
     const Bad bad[] = { { (1ULL<<28)+1, "must be prime" }, { 268435399, "= 1 mod 2n" },
                         { 786433, "q < Q' <= 2^30" }, { 2147352577, "q < Q' <= 2^30" } };

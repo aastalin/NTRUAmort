@@ -252,7 +252,7 @@ endif()
 # n-ring ciphertext is switched Q' -> q. Q' is the largest prime = 1 mod 2^14 below 2^b. With
 # KS_BQ/KS_DROP these are the gadget at Q'; without them the default gadget at Q' of
 # include/Param.h is used (ks_mod_for_bits / ks_default_base / ks_default_drop: the one source of
-# truth, which is only read here for the STATUS line).
+# truth, which is only read here, for the STATUS line and the checks of Q' against q and ACC_Q).
 run_option(KS_QBITS "")
 # value of "case <b>: return <v>;" in the function FN of include/Param.h ("?" if not found)
 function(param_h_case FN B OUT)
@@ -264,6 +264,30 @@ function(param_h_case FN B OUT)
         set(${OUT} "?" PARENT_SCOPE)
     endif()
 endfunction()
+# value of "static uint64_t q = <v>;" in the block of the parameter set SET of include/Param.h ("?" if not found)
+function(param_h_set_q SET OUT)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/Param.h" _ph)
+    string(REGEX MATCH "defined\\(${SET}\\)[^#]*static uint64_t q = ([0-9]+);" _m "${_ph}")
+    if(_m)
+        set(${OUT} "${CMAKE_MATCH_1}" PARENT_SCOPE)
+    else()
+        set(${OUT} "?" PARENT_SCOPE)
+    endif()
+endfunction()
+# l' = ceil((b - DROP) / log2 BASE), the digits helper::init_gadget gives a gadget of base BASE (a power of
+# two in 2..1024) at a b-bit Q' ("?" if BASE or DROP is not such a number)
+function(ks_gadget_len B BASE DROP OUT)
+    set(_len "?")
+    if(DROP MATCHES "^[0-9]+$")
+        foreach(_w RANGE 1 10)
+            math(EXPR _p "1 << ${_w}")
+            if(_p EQUAL BASE)
+                math(EXPR _len "(${B} - ${DROP} + ${_w} - 1) / ${_w}")
+            endif()
+        endforeach()
+    endif()
+    set(${OUT} "${_len}" PARENT_SCOPE)
+endfunction()
 if(NOT KS_QBITS STREQUAL "")
     if(NOT KS_QBITS MATCHES "^(2[2-9]|30)$")
         message(FATAL_ERROR "KS_QBITS must be an integer in 22..30, the bit width of the raised key-switch modulus Q' (got '${KS_QBITS}')")
@@ -273,27 +297,28 @@ if(NOT KS_QBITS STREQUAL "")
     endif()
     if(NOT TWO_KEY)
         message(FATAL_ERROR "KS_QBITS needs TWO_KEY=ON: with one key the external KSK would put the sparse key at Q', a modulus "
-                            "6-10 bits above the q its security estimates were made for (design_ks 7.5); with two keys the KSK "
-                            "is under the dense user key F")
+                            "0.5-10.4 bits above the q its security estimates were made for (design_ks 7.5); with two keys the "
+                            "KSK is under the dense user key F")
     endif()
     if(KS_PARAM STREQUAL "SHORT")
         message(FATAL_ERROR "KS_QBITS and KS_PARAM=SHORT (a gadget at q) do not go together: give KS_BQ/KS_DROP for the gadget "
                             "at Q', or neither for the default gadget at Q'")
     endif()
     param_h_case(ks_mod_for_bits ${KS_QBITS} _ks_mod)
+    # q < Q', as AmortizedScheme::set_ks_modulus() requires (q of the set from include/Param.h; e.g. the
+    # n=8192 set cannot take b = 22)
+    param_h_set_q(${PARAM} _ks_q)
+    if(_ks_mod MATCHES "^[0-9]+$" AND _ks_q MATCHES "^[0-9]+$" AND NOT _ks_mod GREATER _ks_q)
+        message(FATAL_ERROR "KS_QBITS=${KS_QBITS}: Q' = ${_ks_mod} is not above q = ${_ks_q} of ${PARAM} (include/Param.h); the "
+                            "raised key switch needs q < Q': take a larger KS_QBITS")
+    endif()
     if(NOT KS_BQ STREQUAL "")
         # KS_BQ/KS_DROP (checked above) are the gadget at Q': l' = ceil((b - KS_DROP) / log2 KS_BQ)
         if(KS_DROP GREATER_EQUAL KS_QBITS)
             message(FATAL_ERROR "KS_DROP=${KS_DROP} must be below KS_QBITS=${KS_QBITS}: the gadget at Q' keeps the top "
                                 "b - KS_DROP bits")
         endif()
-        foreach(_w RANGE 1 10)
-            math(EXPR _p "1 << ${_w}")
-            if(_p EQUAL KS_BQ)
-                set(_ks_logb ${_w})
-            endif()
-        endforeach()
-        math(EXPR _ks_l "(${KS_QBITS} - ${KS_DROP} + ${_ks_logb} - 1) / ${_ks_logb}")
+        ks_gadget_len(${KS_QBITS} ${KS_BQ} ${KS_DROP} _ks_l)
         if(_ks_l GREATER 4)
             message(FATAL_ERROR "KS_QBITS=${KS_QBITS} with KS_BQ=${KS_BQ} KS_DROP=${KS_DROP} gives l' = ${_ks_l} digits at Q' (at most 4): "
                                 "in a KS_QBITS build KS_BQ/KS_DROP are the gadget at Q', not at q (e.g. KS_QBITS=26 KS_BQ=64 "
@@ -303,7 +328,8 @@ if(NOT KS_QBITS STREQUAL "")
     else()
         param_h_case(ks_default_base ${KS_QBITS} _ks_base)
         param_h_case(ks_default_drop ${KS_QBITS} _ks_drop)
-        set(_ks_gadget "(B', l', drop') = (${_ks_base}, 2, ${_ks_drop}), the default of include/Param.h")
+        ks_gadget_len(${KS_QBITS} ${_ks_base} ${_ks_drop} _ks_l)
+        set(_ks_gadget "(B', l', drop') = (${_ks_base}, ${_ks_l}, ${_ks_drop}), the default of include/Param.h")
     endif()
     if(P_FAIL_CLAIM STREQUAL "" AND TWO_KEY_SIGMA STREQUAL "")
         message(WARNING "KS_QBITS without P_FAIL_CLAIM or TWO_KEY_SIGMA: sigma_e of the F -> f_s switch then targets p_fail 2^-64 "
@@ -326,6 +352,12 @@ run_option(ACC_Q      "")   # override Q (prime, Q = 1 mod 2N, Q < 2^26)
 run_option(ACC_NOISE  "")   # override bsk/ksk_aut noise: TERNARY, UNIFORM<B> (values -B..B) or CBD<eta>
 run_option(ACC_WIDTHS "")   # override accumulator gadget digit widths, low to high, e.g. 6,6,6,6
 run_option(AUT_WIDTHS "")   # override automorphism gadget digit widths
+# R4-1: Q' must differ from Q (AmortizedScheme::set_ks_modulus() counts transforms by modulus); no preset Q
+# is a prime of the Q' table, so only ACC_Q can collide
+if(NOT KS_QBITS STREQUAL "" AND ACC_Q AND ACC_Q EQUAL _ks_mod)
+    message(FATAL_ERROR "ACC_Q=${ACC_Q} is the Q' of KS_QBITS=${KS_QBITS}: the raised key-switch modulus must differ from the "
+                        "accumulator modulus Q (transforms are counted by modulus); take another KS_QBITS or ACC_Q")
+endif()
 if(ACC_Q)
     add_definitions(-DACC_Q_OVERRIDE=${ACC_Q})
 endif()

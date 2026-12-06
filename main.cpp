@@ -449,7 +449,8 @@ void print_parameter_report(AmortizedScheme& scheme)
         printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
     }
 #ifdef P_FAIL_CLAIM
-    // R4-0: the claimed p_fail (reporting only; FAILURE_PROBABILITY checks the measured noise against it)
+    // R4-0: the claimed p_fail (FAILURE_PROBABILITY checks the measured noise against it). R4-1: in a two-key
+    // build without TWO_KEY_SIGMA it also sets the sigma_e target, 2^(P_FAIL_CLAIM - 2) (setup_two_key())
     if( lp <= P_FAIL_CLAIM ) {
         printf("  claim (P_FAIL_CLAIM): p_fail <= 2^%d per output; the model gives 2^%.1f\n", P_FAIL_CLAIM, lp);
     } else {
@@ -459,8 +460,11 @@ void print_parameter_report(AmortizedScheme& scheme)
     // R4-1: the 2-bit margin. sigma_e of a two-key build targets 2^(claim - 2) unless TWO_KEY_SIGMA is given
     // (the largest sigma_e within the target puts the model at the target up to rounding: 1e-9 bit)
     const bool margin_met = lp <= P_FAIL_CLAIM - 2 + 1e-9;
-    printf("  %sclaim margin: the model's 2^%.1f is %s 2^%d = P_FAIL_CLAIM - 2 (2-bit margin %s)%s\n", margin_met ? "" : RED,
-           lp, margin_met ? "at or below" : "above", P_FAIL_CLAIM - 2, margin_met ? "met" : "NOT met", margin_met ? "" : RESET);
+    // a model just above the target rounds to it with %.1f, so a missed margin also prints the gap
+    char gap[64] = "";
+    if( !margin_met ) snprintf(gap, sizeof(gap), "%.3g bit ", lp - (P_FAIL_CLAIM - 2));
+    printf("  %sclaim margin: the model's 2^%.1f is %s%s 2^%d = P_FAIL_CLAIM - 2 (2-bit margin %s)%s\n", margin_met ? "" : RED,
+           lp, gap, margin_met ? "at or below" : "above", P_FAIL_CLAIM - 2, margin_met ? "met" : "NOT met", margin_met ? "" : RESET);
 #endif
 
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
