@@ -6,15 +6,18 @@
 # BUILD_DIR is a configured and built tree (cmake -S . -B BUILD_DIR ...; make -C BUILD_DIR): its
 # ntru_bench and the object files of ntru_kern (the kernel TUs), ntru_lib and ntru_bench are read,
 # nothing is built. Checks:
-#   1. no vpmadd52* instruction in any function of kern::avx512 or kern::scalar, in the kernel
+#   1. no vpmadd52* instruction in any function of the avx512 or the scalar kernel TU, in the kernel
 #      objects and in the binary (an AVX-512 CPU without IFMA must be able to run them);
-#   2. no zmm register in any function of kern::scalar (the portable path);
+#   2. no zmm register in any function of the scalar kernel TU (the portable path);
 #   3. ODR: no weak or COMDAT symbol defined in a kernel TU is also defined by another TU of the link
-#      (the objects of ntru_lib and ntru_bench, and libhexl.a); otherwise the linker may keep one TU's
-#      copy, compiled with other ISA flags, for every caller;
-#   and, so that a pass means something: the binary holds functions of kern::scalar and kern::avx512
-#   (and kern::ifma when its TU is built), and the ifma TU does contain vpmadd52 instructions.
-# Functions are classified by their mangled names (namespace kern::scalar is _ZN4kern6scalar...).
+#      (the other kernel TUs, the objects of ntru_lib and ntru_bench, and libhexl.a); otherwise the
+#      linker may keep one TU's copy, compiled with other ISA flags, for every caller;
+#   and, so that a pass means something: the binary holds functions of the scalar and avx512 TUs (and
+#   of the ifma TU when it is built), and the ifma TU's functions do contain vpmadd52 instructions.
+# A function belongs to a TU by where it is defined, whatever its name: in a kernel object every
+# function is that TU's (kern::<isa>, its anonymous namespace, or any other name); in the binary, a
+# function is a TU's if that TU's object defines a function of its name (every FUNC symbol of the
+# object, local ones included). A name two kernel objects define counts for both.
 # Exit 0 if every check passes, 1 on a violation, 2 on a usage error (missing files or tools).
 # Tools: objdump, readelf, gcc-nm (or NM=...; it reads the LTO objects of ntru_lib), c++filt.
 set -u
@@ -52,8 +55,8 @@ if [ -z "$HEXL_A" ]; then
 fi
 [ -f "$HEXL_A" ] || die "libhexl.a not found at $HEXL_A (give --hexl PATH)"
 
-KOBJS=()
-for t in scalar avx512 ifma; do [ -f "$KDIR/$t.cpp.o" ] && KOBJS+=("$KDIR/$t.cpp.o"); done
+KTUS=()
+for t in scalar avx512 ifma; do [ -f "$KDIR/$t.cpp.o" ] && KTUS+=("$t"); done
 OTHER=()
 while IFS= read -r f; do OTHER+=("$f"); done < <(find "$BUILD/CMakeFiles" -name '*.o' ! -path '*/ntru_kern.dir/*' ! -path '*/CMakeScratch/*' \
                                                      ! -path '*/CompilerId*' | sort)
@@ -63,32 +66,49 @@ fail=0
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/check_isa.XXXXXX") || die "mktemp failed"
 trap 'rm -rf "$TMP"' EXIT
 
-# per function of the kernel namespaces: "<ns> <mangled> <instructions> <vpmadd52> <zmm>"
-scan() {   # $1 = object or binary
-    objdump -d --no-show-raw-insn "$1" | awk '
-        function flush() { if (ns != "") printf "%s %s %d %d %d\n", ns, fn, ni, nm, nz }
+# the functions each kernel object defines, "<tu> <mangled>" (every FUNC symbol, local ones included)
+: > "$TMP/fnames"
+for t in "${KTUS[@]}"; do
+    readelf -sW "$KDIR/$t.cpp.o" | awk -v t="$t" '$4 == "FUNC" && $7 != "UND" { print t, $8 }' >> "$TMP/fnames" \
+        || die "readelf failed on $KDIR/$t.cpp.o"
+done
+
+# per function: "<tu> <mangled> <instructions> <vpmadd52> <zmm>". $2 = the TU of every function of the file
+# (a kernel object), or "" (the binary: the TU(s) whose object defines the function's name, else none)
+scan() {   # $1 = object or binary, $2 = TU or ""
+    objdump -d --no-show-raw-insn "$1" | awk -v tu="$2" -v names="$TMP/fnames" '
+        BEGIN {
+            if (tu == "") while ((getline line < names) > 0) {
+                split(line, f, " ")
+                owner[f[2]] = (f[2] in owner) ? owner[f[2]] " " f[1] : f[1]
+            }
+        }
+        function flush(   n, i, ts) {
+            if (fn == "") return
+            if (tu != "") { print tu, fn, ni, nm, nz; return }
+            if (!(fn in owner)) return
+            n = split(owner[fn], ts, " ")
+            for (i = 1; i <= n; i++) print ts[i], fn, ni, nm, nz
+        }
         /^[0-9a-f]+ <[^>]*>:$/ {
             flush()
             fn = $2; sub(/^</, "", fn); sub(/>:$/, "", fn)
-            ns = ""; ni = 0; nm = 0; nz = 0
-            if (fn ~ /^_ZN[KVRO]*4kern6scalar/)      ns = "scalar"
-            else if (fn ~ /^_ZN[KVRO]*4kern6avx512/) ns = "avx512"
-            else if (fn ~ /^_ZN[KVRO]*4kern4ifma/)   ns = "ifma"
+            ni = 0; nm = 0; nz = 0
             next
         }
-        ns != "" && /^ +[0-9a-f]+:\t/ { ni++; if ($0 ~ /vpmadd52/) nm++; if ($0 ~ /zmm/) nz++ }
+        fn != "" && /^ +[0-9a-f]+:\t/ { ni++; if ($0 ~ /vpmadd52/) nm++; if ($0 ~ /zmm/) nz++ }
         END { flush() }'
 }
 
-check_scan() {   # $1 = file, $2 = label
-    local f=$1 label=$2 out
+check_scan() {   # $1 = file, $2 = TU or "", $3 = label
+    local f=$1 tu=$2 label=$3 out
     out=$TMP/scan.$$.$RANDOM
-    scan "$f" > "$out" || { echo "  $label: objdump failed"; fail=1; return; }
+    scan "$f" "$tu" > "$out" || { echo "  $label: objdump failed"; fail=1; return; }
     awk -v L="$label" '
         { n[$1]++; ins[$1] += $3; m[$1] += $4; z[$1] += $5 }
-        $1 == "avx512" && $4 > 0 { print "  VIOLATION " L ": vpmadd52 in kern::avx512 function " $2; bad = 1 }
-        $1 == "scalar" && $4 > 0 { print "  VIOLATION " L ": vpmadd52 in kern::scalar function " $2; bad = 1 }
-        $1 == "scalar" && $5 > 0 { print "  VIOLATION " L ": zmm register in kern::scalar function " $2; bad = 1 }
+        $1 == "avx512" && $4 > 0 { print "  VIOLATION " L ": vpmadd52 in a function of the avx512 TU: " $2; bad = 1 }
+        $1 == "scalar" && $4 > 0 { print "  VIOLATION " L ": vpmadd52 in a function of the scalar TU: " $2; bad = 1 }
+        $1 == "scalar" && $5 > 0 { print "  VIOLATION " L ": zmm register in a function of the scalar TU: " $2; bad = 1 }
         END {
             s = ""
             for (k in n) s = s sprintf("%s%s %d functions, %d instructions, vpmadd52 %d, zmm %d", (s == "" ? "" : "; "), k, n[k], ins[k], m[k], z[k])
@@ -100,21 +120,20 @@ check_scan() {   # $1 = file, $2 = label
 }
 
 echo "check_isa.sh: $BUILD"
-echo "1-2. instructions (vpmadd52 only in kern::ifma, no zmm in kern::scalar):"
-for o in "${KOBJS[@]}"; do check_scan "$o" "object $(basename "$o")"; done
-check_scan "$BIN" "binary ntru_bench"
-# sanity: the binary has the kernel functions the build compiled, and the IFMA ones use IFMA
-for t in scalar avx512 ifma; do
-    [ -f "$KDIR/$t.cpp.o" ] || continue
+echo "1-2. instructions (vpmadd52 only in the ifma TU, no zmm in the scalar TU; every function of each kernel TU):"
+for t in "${KTUS[@]}"; do check_scan "$KDIR/$t.cpp.o" "$t" "object $t.cpp.o"; done
+check_scan "$BIN" "" "binary ntru_bench"
+# sanity: the binary has functions of every kernel TU the build compiled, and the ifma ones use IFMA
+for t in "${KTUS[@]}"; do
     if ! awk -v t="$t" '$1 == t { f = 1 } END { exit !f }' "$TMP/last_scan"; then
-        echo "  VIOLATION: the binary has no function of kern::$t although its TU is built (stripped binary?)"; fail=1
+        echo "  VIOLATION: the binary has no function of the $t TU although it is built (stripped binary?)"; fail=1
     fi
 done
 if [ -f "$KDIR/ifma.cpp.o" ] && ! awk '$1 == "ifma" { m += $4 } END { exit !(m > 0) }' "$TMP/last_scan"; then
-    echo "  VIOLATION: no vpmadd52 in the kern::ifma functions of the binary: the instruction check would see nothing"; fail=1
+    echo "  VIOLATION: no vpmadd52 in the ifma TU's functions of the binary: the instruction check would see nothing"; fail=1
 fi
 
-echo "3. ODR (weak and COMDAT symbols of the kernel TUs against the other TUs and libhexl.a):"
+echo "3. ODR (weak and COMDAT symbols of each kernel TU against every other TU: the other kernel TUs, ntru_lib, ntru_bench, libhexl.a):"
 : > "$TMP/others"
 for o in "${OTHER[@]}" "$HEXL_A"; do
     "$NM" --defined-only "$o" 2>/dev/null | awk 'NF >= 3 { print $3 }' >> "$TMP/others"
@@ -122,22 +141,31 @@ done
 sort -u "$TMP/others" -o "$TMP/others"
 nothers=$(wc -l < "$TMP/others")
 [ "$nothers" -gt 0 ] || die "$NM listed no symbol of the other objects (an nm without LTO support? set NM=gcc-nm)"
-for o in "${KOBJS[@]}"; do
+for t in "${KTUS[@]}"; do
+    "$NM" --defined-only "$KDIR/$t.cpp.o" | awk 'NF >= 3 { print $3 }' | sort -u > "$TMP/defs.$t" || die "$NM failed on $t.cpp.o"
+done
+for t in "${KTUS[@]}"; do
+    o=$KDIR/$t.cpp.o
     {
         nm --defined-only "$o" | awk '$2 ~ /^[WVu]$/ { print $3 }'
         readelf -gW "$o" | sed -n 's/^COMDAT group section \[ *[0-9]*\] `[^`]*'"'"' \[\(.*\)\] contains.*/\1/p'
     } | sort -u > "$TMP/weak"
     nweak=$(wc -l < "$TMP/weak")
-    shared=$(comm -12 "$TMP/weak" "$TMP/others")
+    # every other TU of the link: the non-kernel objects and libhexl.a, and the other kernel objects
+    cp "$TMP/others" "$TMP/others.$t"
+    for u in "${KTUS[@]}"; do [ "$u" = "$t" ] || cat "$TMP/defs.$u" >> "$TMP/others.$t"; done
+    sort -u "$TMP/others.$t" -o "$TMP/others.$t"
+    shared=$(comm -12 "$TMP/weak" "$TMP/others.$t")
     if [ -n "$shared" ]; then
-        echo "  VIOLATION $(basename "$o"): weak/COMDAT symbols also defined by another TU:"
+        echo "  VIOLATION $t.cpp.o: weak/COMDAT symbols also defined by another TU:"
         echo "$shared" | c++filt | sed 's/^/    /'
         fail=1
     else
-        echo "  $(basename "$o"): $nweak weak/COMDAT symbols, none defined by another TU"
+        echo "  $t.cpp.o: $nweak weak/COMDAT symbols, none defined by another TU"
     fi
 done
-echo "  (other TUs: ${#OTHER[@]} objects of ntru_lib / ntru_bench and $(basename "$HEXL_A"), $nothers defined symbols)"
+echo "  (the other TUs of a kernel TU: the other kernel objects among ${KTUS[*]}, and ${#OTHER[@]} objects of ntru_lib /" \
+     "ntru_bench and $(basename "$HEXL_A") with $nothers defined symbols)"
 
 if [ $fail -ne 0 ]; then echo "check_isa.sh: FAIL"; exit 1; fi
 echo "check_isa.sh: PASS"

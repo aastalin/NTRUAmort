@@ -319,12 +319,13 @@ scripts/check_isa.sh BUILD_DIR [--hexl LIBHEXL_A]
 ```
 
 讀一個已經編好的 build 目錄（`ntru_bench`，以及 `ntru_kern`、`ntru_lib`、`ntru_bench` 的 object 檔），不會重新編譯。檢查：
-1. `kern::avx512` 和 `kern::scalar` 的每個函式（kernel 的 object 檔和 binary 裡）都沒有 `vpmadd52*` 指令：沒有 IFMA 的 AVX-512 CPU 要能跑它們。
-2. `kern::scalar` 的函式沒有用到 `zmm` 暫存器（可攜的路徑）。
-3. ODR：kernel TU 定義的 weak 或 COMDAT 符號，沒有一個也被這次連結的其他 TU（`ntru_lib`、`ntru_bench` 的 object 檔和 `libhexl.a`）定義。否則 linker 可能只保留其中一份，例如用 AVX-512 編出來的那份，再讓每個呼叫者都用它（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 的 ODR 規則）。
+1. avx512 和 scalar 這兩個 kernel TU 的每個函式（kernel 的 object 檔和 binary 裡）都沒有 `vpmadd52*` 指令：沒有 IFMA 的 AVX-512 CPU 要能跑它們。
+2. scalar TU 的函式沒有用到 `zmm` 暫存器（可攜的路徑）。
+3. ODR：kernel TU 定義的 weak 或 COMDAT 符號，沒有一個也被這次連結的其他 TU 定義：其他的 kernel TU、`ntru_lib` 和 `ntru_bench` 的其他 object 檔，以及 `libhexl.a`。否則 linker 可能只保留其中一份，例如用 AVX-512 編出來的那份，再讓每個呼叫者都用它（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 的 ODR 規則）。兩個 kernel TU 共用的 inline 函式（例如放在它們都 include 的 header 裡）也算違反。
 
-另外確認檢查本身有看到東西：binary 裡要有 `kern::scalar`、`kern::avx512`（以及有編的話 `kern::ifma`）的函式，`kern::ifma` 的函式裡要有 `vpmadd52` 指令。函式依 mangled name 分類（`kern::scalar` 是 `_ZN4kern6scalar...`）。全部通過時 exit 0，有違反時印出函式或符號並 exit 1，參數或檔案有問題時 exit 2。
+另外確認檢查本身有看到東西：binary 裡要有 scalar、avx512（以及有編的話 ifma）TU 的函式，ifma TU 的函式裡要有 `vpmadd52` 指令。函式屬於哪個 TU 看它定義在哪裡，不看名稱：kernel object 裡的每個函式都屬於那個 TU（`kern::<isa>`、它的匿名 namespace，或任何其他名稱，例如全域的 helper）；binary 裡的函式，名稱是哪個 kernel object 定義的函式（object 的每個 FUNC 符號，包括 local 的），就屬於那個 TU，兩個 kernel object 都定義的名稱兩邊都算。全部通過時 exit 0，有違反時印出函式或符號並 exit 1，參數或檔案有問題時 exit 2。
 
 - 需要 `objdump`、`readelf`、`c++filt`，以及看得懂 LTO object 的 `gcc-nm`（`ntru_lib` 用 `-flto` 編譯；可以用 `NM=...` 換）。
 - `libhexl.a` 預設從 `CMakeLists.txt` 的 `HEXL_DIR`（`/usr/local/`）找，`--hexl` 可以指定。
-- 輸出每個 kernel object 和 binary 裡各 namespace 的函式數、指令數、`vpmadd52` 和 `zmm` 的個數，以及每個 kernel TU 的 weak／COMDAT 符號數（現在都是 0：`include/kernels/impl.h` 的內容都在各 TU 自己的匿名 namespace 裡）。
+- 輸出每個 kernel object 和 binary 裡各 TU 的函式數、指令數、`vpmadd52` 和 `zmm` 的個數，以及每個 kernel TU 的 weak／COMDAT 符號數（現在都是 0：`include/kernels/impl.h` 的內容都在各 TU 自己的匿名 namespace 裡）。
+- R4-2 審查後（`docs/IMPROVEMENTS.md` 第 3 節 R4-2「審查與修正」）：以前函式依 mangled name 分類，只看 `kern::scalar`、`kern::avx512`、`kern::ifma` 開頭的函式；ODR 只和非 kernel 的 object、`libhexl.a` 比。所以 avx512 TU 裡全域 namespace 的 IFMA 函式，以及 scalar 和 avx512 兩個 TU 共用的 inline 函式，都會被當成 PASS。現在這兩種都會報出來 [M]（兩個在 repository 外故意改壞的 build：以前 PASS、exit 0，現在 FAIL、exit 1）。
