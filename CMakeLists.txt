@@ -407,7 +407,57 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
     message(WARNING "ENABLE_P2 with the paper accumulator (Q = 925,697): P2 doubles the blind-rotation noise and "
                     "the predicted p_fail misses 2^-64 (n=2048: 2^-48). P2 is meant on top of P1: use ACC_PARAM=VAR8 (or VAR4).")
 endif()
-message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING} L_POS=${L_POS}; "
+
+# R4-2: kernel back end of the accumulator ring (include/kernels/Kernels.h). KERNELS is the build default:
+# HEXL (default: HEXL's NTT and helper.h's MAC, the code paths of R4-5), SCALAR (portable kernels; HEXL's
+# NTT until S3b), AVX512 (the U32 NTT engine), IFMA (the IFMA52 NTT engine) or AUTO (the best the CPU and
+# the bounds allow). At run time NTRU_KERNELS=hexl|scalar|avx512|ifma|auto overrides it (read once, before
+# key generation); a back end the CPU lacks is an error (exit 1), never a silent fallback. Every back end
+# gives bit-identical outputs. The kernel TUs (src/kernels/{scalar,avx512,ifma}.cpp) get their own ISA
+# flags and no LTO (the object library ntru_kern below); the IFMA TU only when the compiler takes its flags.
+run_option(KERNELS "HEXL")
+if(NOT KERNELS MATCHES "^(HEXL|AUTO|IFMA|AVX512|SCALAR)$")
+    message(FATAL_ERROR "KERNELS must be HEXL, AUTO, IFMA, AVX512 or SCALAR (got '${KERNELS}'); NTRU_KERNELS="
+                        "hexl|scalar|avx512|ifma|auto picks one at run time")
+endif()
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-mavx512f" NTRU_CC_MAVX512F)
+check_cxx_compiler_flag("-mavx512dq" NTRU_CC_MAVX512DQ)
+check_cxx_compiler_flag("-mavx512vl" NTRU_CC_MAVX512VL)
+check_cxx_compiler_flag("-mavx512ifma" NTRU_CC_MAVX512IFMA)
+if(NTRU_CC_MAVX512F AND NTRU_CC_MAVX512DQ AND NTRU_CC_MAVX512VL)
+    set(NTRU_CC_AVX512 TRUE)
+else()
+    set(NTRU_CC_AVX512 FALSE)
+endif()
+if(NTRU_CC_AVX512 AND NTRU_CC_MAVX512IFMA)
+    set(NTRU_CC_IFMA TRUE)
+else()
+    set(NTRU_CC_IFMA FALSE)
+endif()
+if(KERNELS STREQUAL "IFMA" AND NOT NTRU_CC_IFMA)
+    message(FATAL_ERROR "KERNELS=IFMA: the compiler cannot build AVX512-IFMA code (it does not take -mavx512f -mavx512dq "
+                        "-mavx512vl -mavx512ifma); use KERNELS=AUTO, AVX512, SCALAR or HEXL")
+endif()
+if(KERNELS STREQUAL "AVX512" AND NOT NTRU_CC_AVX512)
+    message(FATAL_ERROR "KERNELS=AVX512: the compiler cannot build AVX-512 code (it does not take -mavx512f -mavx512dq "
+                        "-mavx512vl); use KERNELS=AUTO, SCALAR or HEXL")
+endif()
+if(LEGACY_BOOTSTRAP AND NOT KERNELS STREQUAL "HEXL")
+    message(WARNING "KERNELS=${KERNELS} with LEGACY_BOOTSTRAP: the kernels serve the P0/P2 blind rotations only; "
+                    "LEGACY_BOOTSTRAP runs the original code (HEXL)")
+endif()
+add_definitions(-DNTRU_KERNELS_DEFAULT="${KERNELS}")
+set(_kern_tus "scalar")
+if(NTRU_CC_AVX512)
+    string(APPEND _kern_tus " avx512")
+endif()
+if(NTRU_CC_IFMA)
+    string(APPEND _kern_tus " ifma")
+endif()
+
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING} L_POS=${L_POS} "
+               "KERNELS=${KERNELS} (NTRU_KERNELS overrides it at run time; kernel TUs: ${_kern_tus}); "
                "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 
 if(LEGACY_BOOTSTRAP)
@@ -503,7 +553,34 @@ endif()
 
 
 include_directories(include)
-add_library(ntru_lib src/NTRU.cpp src/P2.cpp src/P2_ref.cpp)   # P2_ref.cpp: R4-5 reference oracles (tests)
+
+# R4-2: the kernel TUs, each with its own ISA flags and namespace (include/kernels/impl.h), outside LTO and
+# IPO (the library builds with -flto): an object library without INTERPROCEDURAL_OPTIMIZATION, linked into
+# ntru_lib. No -march=native here: the scalar TU has no AVX-512 (no zmm), the avx512 TU no IFMA (no
+# vpmadd52); scripts/check_isa.sh checks both and the ODR rule.
+set(_kern_common -O3 -fno-lto)
+set(_kern_avx512 -mavx512f -mavx512dq -mavx512vl -mprefer-vector-width=512)
+set_source_files_properties(src/kernels/scalar.cpp PROPERTIES COMPILE_OPTIONS "${_kern_common};-mno-avx512f")
+set(_kern_sources src/kernels/scalar.cpp)
+if(NTRU_CC_AVX512)
+    set_source_files_properties(src/kernels/avx512.cpp PROPERTIES COMPILE_OPTIONS "${_kern_common};${_kern_avx512};-mno-avx512ifma")
+    list(APPEND _kern_sources src/kernels/avx512.cpp)
+endif()
+if(NTRU_CC_IFMA)
+    set_source_files_properties(src/kernels/ifma.cpp PROPERTIES COMPILE_OPTIONS "${_kern_common};${_kern_avx512};-mavx512ifma")
+    list(APPEND _kern_sources src/kernels/ifma.cpp)
+endif()
+add_library(ntru_kern OBJECT ${_kern_sources})
+set_target_properties(ntru_kern PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+
+add_library(ntru_lib src/NTRU.cpp src/P2.cpp src/P2_ref.cpp   # P2_ref.cpp: R4-5 reference oracles (tests)
+            src/kernels/dispatch.cpp $<TARGET_OBJECTS:ntru_kern>)
+if(NTRU_CC_AVX512)
+    target_compile_definitions(ntru_lib PRIVATE NTRU_KERN_AVX512=1)
+endif()
+if(NTRU_CC_IFMA)
+    target_compile_definitions(ntru_lib PRIVATE NTRU_KERN_IFMA=1)
+endif()
 if(THREADS GREATER 1)
     # PUBLIC: main.cpp (tests, reports) is compiled with OpenMP too, so _OPENMP is the same in every unit
     target_link_libraries(ntru_lib PUBLIC OpenMP::OpenMP_CXX)

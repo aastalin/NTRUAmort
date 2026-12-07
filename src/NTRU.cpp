@@ -598,6 +598,56 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
     ctx0.set_threads(d.threads);
     ctx0.sched = d.sched;
     prepare_ws(ctx0);   // every thread's accumulator-ring rows (the digit rows follow the gadgets when they exist)
+
+    // R4-2: the kernel back end this process asks for (NTRU_KERNELS, else the build's KERNELS), read once,
+    // before any key is generated; a back end the CPU lacks throws (main() prints it and exits 1)
+    const kern::Request& kr = kern::process_request();
+    apply_kernels(kr.backend, kr.source);
+}
+
+
+//---------------------------
+//   R4-2: kernel back end of the accumulator ring
+//---------------------------
+
+// what the plan's bound verdicts depend on: the gadgets (before gen_gadget_matrix(), the build's widths),
+// the one-hot keys of a layer and whether K_0 is derived
+kern::Shape AmortizedScheme::kernel_shape() const
+{
+    kern::Shape sh;
+    sh.L_acc = gadget_Q.L ? gadget_Q.L : acc_gadget_widths.size();
+    sh.L_aut = gadget_aut.L ? gadget_aut.L : aut_gadget_widths.size();
+#if defined(BLIND_ROTATION_P2)
+    sh.K = 4;
+#else
+    sh.K = 1;
+#endif
+#if defined(P2_DERIVE_K0)
+    sh.k0_derived = true;
+#endif
+    return sh;
+}
+
+// the plan (and, when it picks one, the NTT engine built from HEXL's engine of (N, Q)): made whole
+// before either member changes, so a refused request (kern::Unavailable) leaves the scheme as it was
+void AmortizedScheme::apply_kernels(kern::Backend b, const std::string& source)
+{
+    kern::Plan plan = kern::make_plan(b, source, kern::detect(), Q, N, kernel_shape());
+    std::unique_ptr<kern::AccNtt> engine;
+    if( plan.ntt!=kern::NttEngine::HEXL ) {
+        engine = std::make_unique<kern::AccNtt>(*engine_Q, plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32);
+    }
+    kplan = std::move(plan);
+    acc_ntt = std::move(engine);
+}
+
+void AmortizedScheme::set_kernels(kern::Backend b)
+{
+    if( acc_key_ready ) {
+        throw std::runtime_error(std::string("set_kernels(") + kern::name(b) + ") must come before gen_sk_key(): the kernels "
+                                 "are fixed before key generation");
+    }
+    apply_kernels(b, std::string("set_kernels(") + kern::name(b) + ")");
 }
 
 
@@ -828,6 +878,12 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
     gadget_aut = helper::init_gadget_widths(widths_aut, Q);
     l_aut = gadget_aut.L;
 
+    // R4-2: the kernel plan's bound verdicts at these gadgets (same request and CPU: the same back end and
+    // engine, which stays as it is)
+    const kern::NttEngine engine_before = kplan.ntt;
+    kplan = kern::make_plan(kplan.requested, kplan.source, kplan.caps, Q, N, kernel_shape());
+    if( kplan.ntt!=engine_before ) throw std::logic_error("gen_gadget_matrix: the kernel plan changed its NTT engine");
+
     printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) widths_Q=%s (l_Q=%lu) widths_aut=%s (l_aut=%lu)\n",
            base_q, l_q, drop_q, helper::gadget_str(gadget_Q).c_str(), l_Q, helper::gadget_str(gadget_aut).c_str(), l_aut);
     printf("Accumulator: Q=%lu, bsk/ksk_aut noise variance %.3g\n", Q, acc_noise.variance());
@@ -1050,6 +1106,40 @@ void AmortizedScheme::restore_legacy_keys()
     keys_folded = false;
 }
 
+// R4-2 (plan 3.5): the digit rows j0..L-1 of g^{-1}(INTT(d_hat)) into dig_out, forward-transformed: one
+// inverse NTT into w's coefficient row, the decomposition, and g.fwd() forward NTTs in place. The NTTs run
+// on the plan's engine; without one, on HEXL's (the R4-5 calls). Every mode's output is the NTT mod Q:
+// CANON canonical (both engines: bit-identical), TWO_Q below 2Q, RAW below 21Q (HEXL: output factor 4,
+// below 4Q). The inverse output is always canonical (the decomposition needs it).
+void AmortizedScheme::decompose_ntt_to(const uint64_t* d_hat, const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out,
+                                       kern::FwdMode mode)
+{
+    if( g.L==0 || w.coeff.size()<N || w.t.size()<N ) {
+        throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(g.L)
+                                 + " digits (size them with prepare_ws())");
+    }
+    const kern::AccNtt* eng = acc_ntt.get();
+    {
+        PROF_COUNT_INV(Q, 1);
+        PROF_SEG(prof::SEG_NTT);
+        if( eng ) eng->inverse(w.coeff.data(), d_hat);
+        else      engine_Q->ComputeInverse(w.coeff.data(), d_hat, 1, 1);
+    }
+    {
+        PROF_COUNT_DECOMP(Q, 1);
+        PROF_SEG(prof::SEG_DECOMP);
+        helper::gadget_decompose_raw(dig_out, w.coeff.data(), N, Q, g, g.j0(), w.t.data());
+    }
+    const size_t rows = g.fwd();
+    for( size_t r=0; r<rows; r++ ) {
+        uint64_t* dj = dig_out + r*N;
+        PROF_COUNT_FWD(Q, 1);
+        PROF_SEG(prof::SEG_NTT);
+        if( eng ) eng->forward(dj, dj, mode);
+        else      engine_Q->ComputeForward(dj, dj, 1, mode==kern::FwdMode::RAW ? 4 : 1);
+    }
+}
+
 // out = <g^{-1}(INTT(d_hat)), key> in the NTT domain, key folded by fold_key().
 // One inverse NTT and L-1 forward NTTs, into the rows of the thread's workspace w (prepare_ws()).
 void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g)
@@ -1062,24 +1152,7 @@ void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const he
         throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                  + " digits (size them with prepare_ws())");
     }
-    auto engine = engine_Q.get();
-
-    {
-        PROF_COUNT_INV(Q, 1);
-        PROF_SEG(prof::SEG_NTT);
-        engine->ComputeInverse(w.coeff.data(), d_hat, 1, 1);
-    }
-    {
-        PROF_COUNT_DECOMP(Q, 1);
-        PROF_SEG(prof::SEG_DECOMP);
-        helper::gadget_decompose_raw(w.dig.data(), w.coeff.data(), N, Q, g, 1, w.t.data());
-    }
-    for( size_t j=1; j<L; j++ ) {
-        uint64_t* dj = w.dig.data() + (j-1)*N;
-        PROF_COUNT_FWD(Q, 1);
-        PROF_SEG(prof::SEG_NTT);
-        engine->ComputeForward(dj, dj, 1, 1);
-    }
+    decompose_ntt_to(d_hat, g, w, w.dig.data());
 }
 
 void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
@@ -1239,7 +1312,10 @@ void AmortizedScheme::finalize_rows(ThreadWs& w, std::vector<Poly>& res, const u
             PROF_CAT(prof::CAT_CONV);
             PROF_COUNT_INV(Q, 1);
             PROF_SEG(prof::SEG_NTT);
-            engine_Q->ComputeInverse(coeff.data(), acc + k*N, 1, 1);
+            // R4-2: the plan's engine (HEXL's without one); canonical either way. The Poly row of w.fin
+            // is not 64-byte aligned: the engine then uses unaligned loads and stores.
+            if( acc_ntt ) acc_ntt->inverse(coeff.data(), acc + k*N);
+            else          engine_Q->ComputeInverse(coeff.data(), acc + k*N, 1, 1);
         }
         PROF_CAT(prof::CAT_EXTKS);
         PROF_SEG(prof::SEG_MOVE);

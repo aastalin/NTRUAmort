@@ -10,6 +10,7 @@
 #include "helper.h"
 #include "NTTDomain.h"
 #include "Threads.h"
+#include "kernels/Kernels.h"
 
 
 // P1: noise of the bootstrapping keys (EncV) and of ksk_aut, distribution chosen in Param.h
@@ -382,6 +383,14 @@ private:
     /* R4-5: the context of the signatures without one (was: the members ws_*, p2_ws and per-call arrays) */
     BootContext ctx0;
 
+    /* R4-2: the kernel back end of the accumulator ring (include/kernels/Kernels.h): its plan and, when
+       the plan picks a custom NTT engine, the engine (null: HEXL's NTT). Made serially (constructor,
+       set_kernels(), gen_gadget_matrix()) and only read afterwards: any thread may call the engine. */
+    kern::Plan kplan;
+    std::unique_ptr<kern::AccNtt> acc_ntt;
+    void apply_kernels(kern::Backend b, const std::string& source);
+    kern::Shape kernel_shape() const;   // the gadgets (the build's widths before gen_gadget_matrix())
+
     /* R4-5: serial set-up of a context, before a stage runs (sizes only grow) */
     void check_acc_config(const helper::Gadget& g) const;                        // configuration checks before any region (R6)
     void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
@@ -462,6 +471,20 @@ public:
     void prepare_context(BootContext& ctx);
     // R4-5: the plans of this build's P2 layers (first layer, then every 2-bit layer) for ctx's owners
     std::vector<const par::LayerPlan*> p2_plans(BootContext& ctx);
+
+    /* R4-2: kernels. The constructor applies the process's request (NTRU_KERNELS, else the build's
+       KERNELS; kern::process_request()); set_kernels() replaces it before gen_sk_key() (tests) and
+       throws after it. A back end the CPU (or HEXL_DISABLE_*, or the build) does not offer throws
+       kern::Unavailable: never a silent fallback. Every back end gives bit-identical outputs. */
+    void set_kernels(kern::Backend b);
+    const kern::Plan& kernel_plan() const { return kplan; }
+    const kern::AccNtt* acc_engine() const { return acc_ntt.get(); }   // null: HEXL's NTT
+    // plan 3.5: 1 INTT of d_hat + g.fwd() forward NTTs: the digit rows j0..L-1 of g^{-1}(INTT(d_hat))
+    // (g.fwd() rows of N words) into dig_out, forward-transformed in output mode `mode` (S3a: always
+    // CANON), with w's coefficient and scratch rows. The NTTs run on the plan's engine (HEXL's when
+    // there is none). dig_out must hold g.fwd() rows; the decomposition and ep_ntt use it.
+    void decompose_ntt_to(const uint64_t* d_hat, const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out,
+                          kern::FwdMode mode = kern::FwdMode::CANON);
 
     // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
     // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT).

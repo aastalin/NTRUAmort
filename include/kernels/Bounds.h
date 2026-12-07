@@ -1,0 +1,104 @@
+#ifndef KERNELS_BOUNDS_H_
+#define KERNELS_BOUNDS_H_
+
+//---------------------------------------------------------------------------
+//   R4-2: the exactness bounds of the kernels and of the reference path
+//
+//   Every inequality of design_kernels 4.2, 4.3, 5.2 and 7 (and design_presets
+//   3.5, critique_correctness F12(d)) as an exact integer test (unsigned
+//   __int128: no rounding, no overflow for Q < 2^62). One source for the plan
+//   (include/kernels/Kernels.h), the NTT engine and the tests, which evaluate
+//   each test at its boundary. Dependency-free, so that any header can use it.
+//
+//   Units: Q is the accumulator modulus; "A" is the bound of an operand row in
+//   units of Q (1 for canonical rows, 2 for TWO_Q rows, 21 for RAW forward
+//   outputs); beta is the quotient width of an NTT engine's Shoup and Barrett
+//   steps (52 for IFMA52, 32 for U32).
+//---------------------------------------------------------------------------
+
+#include <cstdint>
+
+namespace kern {
+namespace bounds {
+
+using u128 = unsigned __int128;
+
+constexpr u128 pow2(unsigned e) { return u128(1) << e; }
+
+// ---- the NTT engine for N = 1024 (10 stages; design_kernels 4.2, 4.3)
+
+constexpr unsigned kStages = 10;
+
+// Forward (Cooley-Tukey, no per-stage correction): with canonical input the values after stage s
+// are below (1 + 2s) Q, so the multiplicand of stage s (1-based) is below (2s - 1) Q, at most
+// 19 Q at the last stage, and the raw output is below 21 Q.
+constexpr uint64_t kFwdMultBound = 19;   // units of Q
+constexpr uint64_t kFwdRawBound  = 21;   // units of Q
+constexpr uint64_t fwd_stage_bound(unsigned s) { return 1 + 2*uint64_t(s); }   // after stage s (s = 0: the input)
+// every multiplicand of the forward transform is below 2^beta: 19 Q < 2^beta
+constexpr bool fwd_mult_ok(uint64_t Q, unsigned beta) { return u128(kFwdMultBound)*Q < pow2(beta); }
+// the final Barrett step of the CANON / TWO_Q outputs takes the raw output: 21 Q < 2^beta
+constexpr bool fwd_final_ok(uint64_t Q, unsigned beta) { return u128(kFwdRawBound)*Q < pow2(beta); }
+// the output bound of a forward output mode, in units of Q (0 = CANON, 1 = TWO_Q, 2 = RAW)
+constexpr uint64_t fwd_mode_bound(int mode) { return mode==0 ? 1 : mode==1 ? 2 : kFwdRawBound; }
+
+// Inverse (Gentleman-Sande): b_s bounds (in units of Q) the values entering stage s, c_s is the
+// smallest power of two >= b_s. The butterfly forms X + Y < 2 b_s Q (sum path) and multiplies
+// X - Y + c_s Q < 2 c_s Q (product path, reset to [0, 2Q)). A stage is exact iff both are below
+// 2^beta (the sum path is the multiplicand of the last stage, and the input of a Barrett step
+// where the planner reduces it).
+constexpr uint64_t pow2_ceil(uint64_t b) { uint64_t c = 1; while( c<b ) c <<= 1; return c; }
+constexpr bool inv_stage_ok(uint64_t Q, uint64_t b, unsigned beta) {
+    return u128(2)*pow2_ceil(b)*Q < pow2(beta) && u128(2)*b*Q < pow2(beta);
+}
+
+// ---- the multiply-accumulate (design_kernels 5.2; used by the blocked MAC of S3b)
+
+// IFMA52 products (vpmadd52luq keeps the low 52 bits): an operand below A Q times a canonical
+// key word: A Q Q < 2^52 (canonical operands: Q < 2^26)
+constexpr bool mac_ifma52_ok(uint64_t Q, uint64_t A) { return u128(A)*Q*Q < pow2(52); }
+// U32 products (vpmuludq, as helper::mul_u32): both operands below 2^32: A Q <= 2^32
+constexpr bool mac_u32_operands_ok(uint64_t Q, uint64_t A) { return u128(A)*Q <= pow2(32); }
+// one output: `terms` products of an operand below A Q and a key word below Q, plus one reduced
+// residue (a carry or an addend), below the reducers' input bound 2^62
+constexpr bool sum_ok(uint64_t terms, uint64_t Q, uint64_t A = 1) {
+    return u128(terms)*(u128(A)*Q - 1)*(Q - 1) + Q < pow2(62);
+}
+// the most such terms before a reduction is due (0 if not even one fits)
+constexpr uint64_t max_sum_terms(uint64_t Q, uint64_t A = 1) {
+    return (u128(A)*Q - 1)*(Q - 1)==0 ? ~uint64_t(0)
+         : uint64_t((pow2(62) - 1 - Q) / ((u128(A)*Q - 1)*(Q - 1)));
+}
+// derived K_0 in a block (design_kernels 5.2): KC = (K-1) D A Q^2 is a multiple of Q above the
+// subtrahends; an output then stays below Q + 2 KC
+constexpr u128 derived_kc(uint64_t K, uint64_t D, uint64_t Q, uint64_t A = 1) { return u128(K - 1)*D*A*Q*Q; }
+constexpr bool derived_kc_ok(uint64_t K, uint64_t D, uint64_t Q, uint64_t A = 1) {
+    return Q + 2*derived_kc(K, D, Q, A) < pow2(62);
+}
+
+// ---- the reference path (helper.h, src/P2.cpp; design_presets 3.5 items 1-4)
+
+// inner_product_lazy: L products of canonical residues plus an addend below Q, reduced once
+constexpr bool ip_lazy_ok(uint64_t L, uint64_t Q) { return u128(L)*(Q - 1)*(Q - 1) + Q < pow2(62); }
+// p2_layer2, stored K_0: the sources whose L products may enter an output before it must be
+// reduced, the reduced residue counted as one term (critique_correctness F12(d))
+constexpr uint64_t src_per_reduce(uint64_t L, uint64_t Q) {
+    return uint64_t((pow2(62) - 1 - Q) / (u128(L)*(Q - 1)*(Q - 1)));
+}
+// derived K_0 without reductions: an output sums at most 6 L (Q-1)^2 + Q
+constexpr bool derived_k0_unreduced_ok(uint64_t L, uint64_t Q) { return u128(6)*L*(Q - 1)*(Q - 1) + Q < pow2(62); }
+
+// ---- reductions of a 64-bit sum to [0, Q) (design_kernels 5.2)
+
+// helper::LazyReducer (and the scalar kernels): x < 2^62, 2^11 < Q < 2^31
+constexpr bool lazy_reducer_ok(uint64_t Q) { return Q>(uint64_t(1) << 11) && Q<(uint64_t(1) << 31); }
+// Split52 (IFMA): x < 2^63; x = hi 2^51 + lo, lo + hi (2^51 mod Q) < 2^51 + 2^12 Q < 2^52 needs Q < 2^39
+constexpr bool split52_ok(uint64_t Q) { return Q>1 && Q<(uint64_t(1) << 39); }
+// DoubleMullo (AVX512DQ): x < 2^62; the quotient estimate RZ(RZ(x) RZ(1/Q)) is off by less than
+// 3 2^-52 x / Q < 3 2^10 / Q, below 1 for Q > 3 2^10; vpmullq and the double need Q < 2^31
+constexpr bool doublemullo_ok(uint64_t Q) { return Q>3*(uint64_t(1) << 10) && Q<(uint64_t(1) << 31); }
+
+}  // namespace bounds
+}  // namespace kern
+
+#endif

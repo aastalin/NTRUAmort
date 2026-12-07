@@ -206,6 +206,21 @@ void print_threads_report(AmortizedScheme& scheme)
 }
 
 
+// R4-2: the "kernels:" line of the BOOTSTRAP and FAILURE_PROBABILITY reports (the TEST banner prints the
+// same line): requested and resolved back end and where the request came from, CPU flags, HEXL_DISABLE_*,
+// NTT engine and forward mode, the inverse reductions, the MAC path and every bound verdict. A report
+// line, never a BITID line: no BITID, CIPHERTEXT_HASH or FAILURE_HASH line depends on the back end.
+void print_kernels_report(const AmortizedScheme& scheme)
+{
+#if defined(LEGACY_BOOTSTRAP)
+    const char* note = " | LEGACY_BOOTSTRAP: the original blind rotation runs HEXL and helper.h; no kernel is used";
+#else
+    const char* note = "";
+#endif
+    printf("  kernels: %s%s\n", scheme.kernel_plan().line().c_str(), note);
+}
+
+
 //---------------------------
 //   Bootstrapping (native)
 //---------------------------
@@ -522,6 +537,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, %skeys %.2f MiB\n",
            ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, tk_txt, (bsk_b+aut_b+ksk_b+tk_b)/MiB);
     print_threads_report(scheme);   // R4-5
+    print_kernels_report(scheme);   // R4-2
 
     double E_build = 0;
     auto model = build_model(scheme, &E_build);

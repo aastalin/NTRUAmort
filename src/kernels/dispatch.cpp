@@ -1,0 +1,504 @@
+//---------------------------------------------------------------------------
+//   R4-2: the dispatcher of the kernel back ends (include/kernels/Kernels.h)
+//
+//   An ordinary TU of the library (the library's flags; no ISA-specific code):
+//   CPU detection, the request (NTRU_KERNELS or the build default), the plan
+//   with every bound verdict, and the tables of the NTT engines. The kernels
+//   themselves are in the kernel TUs (src/kernels/{scalar,avx512,ifma}.cpp),
+//   reached through their tables only.
+//---------------------------------------------------------------------------
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cpuid.h>
+#include <cstdio>
+#include <cstdlib>
+#include "kernels/Kernels.h"
+
+#ifndef NTRU_KERNELS_DEFAULT
+#define NTRU_KERNELS_DEFAULT "HEXL"
+#endif
+
+namespace kern {
+
+namespace {
+
+using u128 = unsigned __int128;
+
+std::string lower(std::string s)
+{
+    for( auto& c : s ) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string upper(std::string s)
+{
+    for( auto& c : s ) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string num(u128 v)
+{
+    if( v==0 ) return "0";
+    std::string s;
+    while( v ) { s.insert(s.begin(), static_cast<char>('0' + static_cast<int>(v % 10))); v /= 10; }
+    return s;
+}
+
+std::string log2s(uint64_t Q)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "2^%.3f", std::log2(static_cast<double>(Q)));
+    return buf;
+}
+
+uint64_t mulmod(uint64_t a, uint64_t b, uint64_t q) { return static_cast<uint64_t>(u128(a)*b % q); }
+
+uint64_t powmod(uint64_t a, uint64_t e, uint64_t q)
+{
+    uint64_t r = 1 % q;
+    a %= q;
+    while( e ) {
+        if( e & 1 ) r = mulmod(r, a, q);
+        a = mulmod(a, a, q);
+        e >>= 1;
+    }
+    return r;
+}
+
+// XCR0 (XGETBV with ECX = 0); only called when CPUID says the OS enabled XSAVE (OSXSAVE)
+uint64_t xgetbv0()
+{
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+// why a back end is not available ("" if it is)
+std::string avx512_missing(const Caps& c)
+{
+    if( !(c.avx512f && c.avx512dq && c.avx512vl) ) return "the CPU lacks AVX-512 F/DQ/VL (CPU: " + c.cpu_flags() + ")";
+    if( !c.os_avx512 ) return "the OS does not enable the AVX-512 state (XCR0)";
+    if( c.disable_dq ) return "HEXL_DISABLE_AVX512DQ is set (HEXL and the kernels then treat the CPU as one without AVX-512)";
+    if( !c.built_avx512 ) return "this binary has no avx512 kernel TU (the compiler did not take -mavx512f -mavx512dq -mavx512vl)";
+    return "";
+}
+
+std::string ifma_missing(const Caps& c)
+{
+    const std::string a = avx512_missing(c);
+    if( !a.empty() ) return a;
+    if( !c.avx512ifma ) return "the CPU lacks AVX-512 IFMA (CPU: " + c.cpu_flags() + ")";
+    if( c.disable_ifma ) return "HEXL_DISABLE_AVX512IFMA is set (HEXL and the kernels then treat the CPU as one without IFMA)";
+    if( !c.built_ifma ) return "this binary has no ifma kernel TU (the compiler did not take -mavx512ifma)";
+    return "";
+}
+
+std::string yes(bool b) { return b ? "yes" : "NO"; }
+
+}  // namespace
+
+
+//---------------------------
+//   Names
+//---------------------------
+
+const char* name(Backend b)
+{
+    switch( b ) {
+        case Backend::HEXL:   return "hexl";
+        case Backend::SCALAR: return "scalar";
+        case Backend::AVX512: return "avx512";
+        case Backend::IFMA:   return "ifma";
+        case Backend::AUTO:   return "auto";
+    }
+    return "?";
+}
+
+const char* name(NttEngine e)
+{
+    switch( e ) {
+        case NttEngine::HEXL:   return "HEXL";
+        case NttEngine::U32:    return "U32";
+        case NttEngine::IFMA52: return "IFMA52";
+    }
+    return "?";
+}
+
+const char* name(FwdMode m)
+{
+    switch( m ) {
+        case FwdMode::CANON: return "CANON";
+        case FwdMode::TWO_Q: return "TWO_Q";
+        case FwdMode::RAW:   return "RAW";
+    }
+    return "?";
+}
+
+const char* name(Arith a) { return a==Arith::IFMA52 ? "IFMA52" : "U32"; }
+
+unsigned beta(Arith a) { return a==Arith::IFMA52 ? 52 : 32; }
+
+bool parse_backend(const std::string& s, Backend& out)
+{
+    const std::string l = lower(s);
+    for( Backend b : { Backend::HEXL, Backend::SCALAR, Backend::AVX512, Backend::IFMA, Backend::AUTO } ) {
+        if( l==name(b) ) { out = b; return true; }
+    }
+    return false;
+}
+
+
+//---------------------------
+//   CPU capabilities
+//---------------------------
+
+std::string Caps::cpu_flags() const
+{
+    if( !avx512f ) return "no AVX-512";
+    std::string s = "avx512f";
+    if( avx512dq )   s += "/dq";
+    if( avx512vl )   s += "/vl";
+    if( avx512ifma ) s += "/ifma";
+    if( !os_avx512 ) s += " (AVX-512 state not enabled by the OS)";
+    return s;
+}
+
+std::string Caps::env() const
+{
+    auto one = [](const char* v) {
+        const char* e = std::getenv(v);
+        return std::string(v) + (e ? "=" + std::string(e) : std::string(" unset"));
+    };
+    return one("HEXL_DISABLE_AVX512IFMA") + ", " + one("HEXL_DISABLE_AVX512DQ");
+}
+
+// CPUID leaf 7 (AVX-512 F, DQ, IFMA, VL) and XCR0 (the OS saves the opmask, ZMM_Hi256 and Hi16_ZMM
+// state: bits 5-7, plus SSE and AVX: bits 1-2), as cpu_features does for HEXL; the environment as HEXL
+// reads it (hexl/util/cpu-features.hpp: a variable that is set disables, whatever its value)
+Caps detect()
+{
+    Caps c;
+    unsigned a = 0, b = 0, cx = 0, d = 0;
+    if( __get_cpuid(1, &a, &b, &cx, &d) && ((cx >> 27) & 1u) ) c.os_avx512 = (xgetbv0() & 0xE6u)==0xE6u;
+    if( __get_cpuid_count(7, 0, &a, &b, &cx, &d) ) {
+        c.avx512f    = (b >> 16) & 1u;
+        c.avx512dq   = (b >> 17) & 1u;
+        c.avx512ifma = (b >> 21) & 1u;
+        c.avx512vl   = (b >> 31) & 1u;
+    }
+    c.disable_dq   = std::getenv("HEXL_DISABLE_AVX512DQ")!=nullptr;
+    c.disable_ifma = std::getenv("HEXL_DISABLE_AVX512IFMA")!=nullptr;
+#if defined(NTRU_KERN_AVX512)
+    c.built_avx512 = true;
+#endif
+#if defined(NTRU_KERN_IFMA)
+    c.built_ifma = true;
+#endif
+    return c;
+}
+
+Backend build_default()
+{
+    Backend b = Backend::HEXL;
+    parse_backend(NTRU_KERNELS_DEFAULT, b);   // CMake accepts HEXL|AUTO|IFMA|AVX512|SCALAR only
+    return b;
+}
+
+const Request& process_request()
+{
+    static const Request r = [] {
+        Request q;
+        const char* e = std::getenv("NTRU_KERNELS");
+        if( e && *e ) {
+            if( !parse_backend(e, q.backend) ) {
+                throw std::runtime_error(std::string("NTRU_KERNELS=") + e + ": expected hexl, scalar, avx512, ifma or auto");
+            }
+            q.source = std::string("NTRU_KERNELS=") + e;
+        } else {
+            q.backend = build_default();
+            q.source = "KERNELS=" + upper(name(q.backend)) + " (build default)";
+        }
+        return q;
+    }();
+    return r;
+}
+
+
+//---------------------------
+//   Plans
+//---------------------------
+
+std::string InvPlan::stages() const
+{
+    std::string s;
+    for( unsigned t=0; t<kNttStages; t++ ) if( (reduce >> t) & 1u ) s += (s.empty() ? "" : ", ") + std::to_string(t);
+    return s.empty() ? "none" : "after stage " + s;
+}
+
+// design_kernels 4.3: b_0 = 1 (canonical input); the sum path doubles, the product path restarts in
+// [0, 2Q): b_{s+1} = max(2 b_s, 2). A Barrett reduction of the sum path (to [0, 2Q)) is placed after
+// stage s whenever stage s + 1 would break 2 c Q < 2^beta or 2 b Q < 2^beta.
+InvPlan plan_inverse(uint64_t Q, unsigned beta)
+{
+    InvPlan p;
+    uint64_t b = 1;
+    for( unsigned s=0; s<kNttStages; s++ ) {
+        const uint64_t c = bounds::pow2_ceil(b);
+        if( !bounds::inv_stage_ok(Q, b, beta) ) {
+            p.refused = "inverse stage " + std::to_string(s) + ": 2 c Q < 2^" + std::to_string(beta) + " and 2 b Q < 2^"
+                      + std::to_string(beta) + " fail (b = " + std::to_string(b) + ", c = " + std::to_string(c) + ", 2 c Q = "
+                      + num(u128(2)*c*Q) + ")";
+            return p;
+        }
+        p.b[s] = b;
+        p.c[s] = c;
+        uint64_t nb = std::max<uint64_t>(2*b, 2);
+        if( s+1<kNttStages && !bounds::inv_stage_ok(Q, nb, beta) ) {
+            p.reduce |= 1u << s;
+            nb = 2;
+        }
+        b = nb;
+    }
+    p.ok = true;
+    return p;
+}
+
+std::string forward_refusal(uint64_t Q, unsigned beta)
+{
+    const std::string pw = "2^" + std::to_string(beta);
+    if( !bounds::fwd_mult_ok(Q, beta) ) {
+        return "forward: 19 Q < " + pw + " fails (19 Q = " + num(u128(bounds::kFwdMultBound)*Q) + ")";
+    }
+    if( !bounds::fwd_final_ok(Q, beta) ) {
+        return "forward: 21 Q < " + pw + " fails (21 Q = " + num(u128(bounds::kFwdRawBound)*Q) + ")";
+    }
+    return "";
+}
+
+const Table* table(Backend b)
+{
+    switch( b ) {
+        case Backend::SCALAR: return scalar::table();
+#if defined(NTRU_KERN_AVX512)
+        case Backend::AVX512: return avx512::table();
+#endif
+#if defined(NTRU_KERN_IFMA)
+        case Backend::IFMA:   return ifma::table();
+#endif
+        default: return nullptr;
+    }
+}
+
+const Table* table_for(Arith a)
+{
+    return table(a==Arith::IFMA52 ? Backend::IFMA : Backend::AVX512);
+}
+
+Plan make_plan(Backend requested, const std::string& source, const Caps& caps, uint64_t Q, size_t N, const Shape& shape)
+{
+    Plan p;
+    p.requested = requested;
+    p.source = source;
+    p.caps = caps;
+    p.Q = Q;
+    p.N = N;
+    p.shape = shape;
+    p.inv_u32 = plan_inverse(Q, 32);
+    p.inv_ifma52 = plan_inverse(Q, 52);
+
+    switch( requested ) {
+        case Backend::HEXL:
+        case Backend::SCALAR:
+            p.resolved = requested;
+            break;
+        case Backend::AVX512: {
+            const std::string m = avx512_missing(caps);
+            if( !m.empty() ) throw Unavailable(source + ": the avx512 back end is not available: " + m + " (never a silent fallback; "
+                                               "use NTRU_KERNELS=auto, scalar or hexl)");
+            p.resolved = Backend::AVX512;
+            break;
+        }
+        case Backend::IFMA: {
+            const std::string m = ifma_missing(caps);
+            if( !m.empty() ) throw Unavailable(source + ": the ifma back end is not available: " + m + " (never a silent fallback; "
+                                               "use NTRU_KERNELS=auto, avx512, scalar or hexl)");
+            p.resolved = Backend::IFMA;
+            break;
+        }
+        case Backend::AUTO:
+            if( caps.ifma() ) {
+                p.resolved = Backend::IFMA;
+                p.why = "the CPU has AVX-512 IFMA";
+            } else if( caps.avx512() ) {
+                p.resolved = Backend::AVX512;
+                p.why = "no ifma: " + ifma_missing(caps);
+            } else {
+                p.resolved = Backend::SCALAR;
+                p.why = "no avx512: " + avx512_missing(caps);
+            }
+            break;
+    }
+
+    // the NTT engine of the resolved back end, where its bounds hold at this Q
+    if( p.resolved==Backend::AVX512 || p.resolved==Backend::IFMA ) {
+        const Arith a = p.resolved==Backend::IFMA ? Arith::IFMA52 : Arith::U32;
+        const InvPlan& inv = a==Arith::IFMA52 ? p.inv_ifma52 : p.inv_u32;
+        std::string refusal;
+        if( N!=kNttN ) refusal = "N = " + std::to_string(N) + ": the engine serves the accumulator ring N = 1024 only";
+        else           refusal = forward_refusal(Q, beta(a));
+        if( refusal.empty() && !inv.ok ) refusal = inv.refused;
+        if( refusal.empty() ) p.ntt = a==Arith::IFMA52 ? NttEngine::IFMA52 : NttEngine::U32;
+        else                  p.ntt_note = std::string(name(a)) + " engine refused at Q = " + std::to_string(Q) + " (" + refusal + "): HEXL's NTT runs";
+    } else if( p.resolved==Backend::SCALAR ) {
+        p.ntt_note = "the scalar back end runs HEXL's NTT until its own loops arrive with the blocked MAC (S3b)";
+    }
+    p.fwd = FwdMode::CANON;
+    p.mac = MacPath::HELPER;
+
+    // every bound of design_kernels 7 at this Q (and this shape for the sums)
+    const uint64_t D  = std::max<size_t>(shape.L_acc, 1);
+    const uint64_t La = std::max<size_t>(shape.L_aut, 1);
+    const uint64_t K  = std::max<size_t>(shape.K, 1);
+    const uint64_t KD = K*D;
+    auto add = [&](const std::string& what, const std::string& ineq, bool holds) { p.verdicts.push_back({ what, ineq, holds }); };
+    add("NTT IFMA52 forward", "21Q<2^52", bounds::fwd_mult_ok(Q, 52) && bounds::fwd_final_ok(Q, 52));
+    add("NTT IFMA52 inverse", "2bQ<2^52 every stage, " + std::to_string(p.inv_ifma52.reductions()) + " reductions", p.inv_ifma52.ok);
+    add("NTT U32 forward", "21Q<2^32", bounds::fwd_mult_ok(Q, 32) && bounds::fwd_final_ok(Q, 32));
+    add("NTT U32 inverse", p.inv_u32.ok ? "2bQ<2^32 every stage, " + std::to_string(p.inv_u32.reductions()) + " reduction"
+                                          + (p.inv_u32.reductions()==1 ? "" : "s") + " (" + p.inv_u32.stages() + ")"
+                                        : p.inv_u32.refused, p.inv_u32.ok);
+    add("MAC IFMA52 (S3b)", "Q^2<2^52 (TWO_Q 2Q^2 " + yes(bounds::mac_ifma52_ok(Q, 2)) + ", RAW 21Q^2 "
+                            + yes(bounds::mac_ifma52_ok(Q, bounds::kFwdRawBound)) + ")", bounds::mac_ifma52_ok(Q, 1));
+    add("MAC U32 (S3b)", "KD(Q-1)^2+Q<2^62, KD=" + std::to_string(KD) + " (at most " + num(bounds::max_sum_terms(Q, 1)) + ")",
+        bounds::mac_u32_operands_ok(Q, 1) && bounds::sum_ok(KD, Q, 1));
+    if( shape.k0_derived ) {
+        add("derived K_0 block (S3b)", "Q+2(K-1)DQ^2<2^62", bounds::derived_kc_ok(K, D, Q, 1));
+        add("derived K_0 reference", "6L(Q-1)^2+Q<2^62", bounds::derived_k0_unreduced_ok(D, Q));
+    } else if( K>1 ) {
+        add("stored K_0 reference", "src_per_reduce=" + num(bounds::src_per_reduce(D, Q)) + ">=" + std::to_string(K),
+            bounds::src_per_reduce(D, Q)>=K);
+    }
+    add("inner_product_lazy", "(L+1)(Q-1)^2+Q<2^62, L=" + std::to_string(std::max(D, La)),
+        bounds::ip_lazy_ok(std::max(D, La) + 1, Q));
+    add("LazyReducer", "2^11<Q<2^31", bounds::lazy_reducer_ok(Q));
+    add("Split52", "Q<2^39", bounds::split52_ok(Q));
+    add("DoubleMullo", "3*2^10<Q<2^31", bounds::doublemullo_ok(Q));
+    return p;
+}
+
+std::string Plan::line() const
+{
+    std::string s = name(resolved);
+    s += " (requested " + std::string(name(requested)) + " by " + source;
+    if( !why.empty() ) s += ": " + why;
+    s += ") | CPU " + caps.cpu_flags() + ", " + caps.env();
+    s += " | NTT ";
+    if( ntt==NttEngine::HEXL ) {
+        s += "HEXL";
+        if( !ntt_note.empty() ) s += " (" + ntt_note + ")";
+    } else {
+        const InvPlan& inv = ntt==NttEngine::IFMA52 ? inv_ifma52 : inv_u32;
+        s += std::string(name(ntt)) + " engine (HEXL's tables, no per-stage correction): forward " + name(fwd) + ", inverse "
+           + std::to_string(inv.reductions()) + " sum-path reduction" + (inv.reductions()==1 ? "" : "s");
+        if( inv.reductions() ) s += " (" + inv.stages() + ")";
+    }
+    s += "; U32 inverse plan: ";
+    s += inv_u32.ok ? std::to_string(inv_u32.reductions()) + " (" + inv_u32.stages() + ")" : "refused";
+    s += " | MAC helper.h (u32 products, LazyReducer)";
+    char head[96];
+    snprintf(head, sizeof(head), " | bounds at Q=%llu (%s), D=%zu, K=%zu: ", static_cast<unsigned long long>(Q), log2s(Q).c_str(),
+             shape.L_acc, shape.K);
+    s += head;
+    for( size_t i=0; i<verdicts.size(); i++ ) {
+        s += (i ? "; " : "") + verdicts[i].what + " " + verdicts[i].inequality + " " + yes(verdicts[i].holds);
+    }
+    return s;
+}
+
+
+//---------------------------
+//   The NTT engine
+//---------------------------
+
+AccNtt::AccNtt(const intel::hexl::NTT& hexl, Arith a) : arith_(a)
+{
+    const uint64_t N = hexl.GetDegree();
+    const uint64_t Q = hexl.GetModulus();
+    const unsigned bt = beta(a);
+    const std::string who = std::string(name(a)) + " NTT engine at Q = " + std::to_string(Q) + ": ";
+    if( N!=kNttN ) throw BoundError(who + "N = " + std::to_string(N) + ", the engine serves N = 1024 only");
+    const std::string fr = forward_refusal(Q, bt);
+    if( !fr.empty() ) throw BoundError(who + fr);
+    plan_ = plan_inverse(Q, bt);
+    if( !plan_.ok ) throw BoundError(who + plan_.refused);
+    const Table* t = table_for(a);
+    fwd_fn_ = t ? (a==Arith::IFMA52 ? t->fwd_ifma52 : t->fwd_u32) : nullptr;
+    inv_fn_ = t ? (a==Arith::IFMA52 ? t->inv_ifma52 : t->inv_u32) : nullptr;
+    if( !fwd_fn_ || !inv_fn_ ) throw std::runtime_error(who + "this binary has no kernel TU with this engine");
+
+    // HEXL's tables: W = GetRootOfUnityPowers() (forward, W[m + i] for group i of the stage with m
+    // groups), V = GetInvRootOfUnityPowers() (inverse, consecutive per stage: N/2 twiddles for t = 1
+    // from V[1], N/4 for t = 2, ...); the Shoup factor of w is floor(w 2^beta / Q)
+    const auto& W = hexl.GetRootOfUnityPowers();
+    const auto& V = hexl.GetInvRootOfUnityPowers();
+    if( W.size()!=N || V.size()!=N ) throw std::runtime_error(who + "unexpected HEXL table sizes");
+    auto shoup = [&](uint64_t w) { return static_cast<uint64_t>((u128(w) << bt) / Q); };
+    const size_t H = N/2;
+    store_.assign(4*N + 12*H, 0);   // W, Wp, V, Vp (N each), then 12 lane-expanded tables of N/2
+    uint64_t* p = store_.data();
+    auto take = [&](size_t len) { uint64_t* r = p; p += len; return r; };   // multiples of 8 words: aligned
+    uint64_t *w = take(N), *wp = take(N), *v = take(N), *vp = take(N);
+    uint64_t *w4 = take(H), *wp4 = take(H), *w2 = take(H), *wp2 = take(H), *w1 = take(H), *wp1 = take(H);
+    uint64_t *v1 = take(H), *vp1 = take(H), *v2 = take(H), *vp2 = take(H), *v4 = take(H), *vp4 = take(H);
+    for( size_t k=0; k<N; k++ ) {
+        w[k] = W[k]; wp[k] = shoup(W[k]);
+        v[k] = V[k]; vp[k] = shoup(V[k]);
+    }
+    // lane l of block k (16 values, two vectors): forward t = 4 (N/8 groups of 8 values, two per
+    // block), t = 2 (four groups per block), t = 1 (eight); inverse t = 1, 2, 4 likewise, from the
+    // first twiddle of their stage (V[1], V[1 + N/2], V[1 + N/2 + N/4])
+    for( size_t k=0; k<N/16; k++ ) {
+        for( size_t l=0; l<8; l++ ) {
+            const size_t i = 8*k + l;
+            const size_t g4 = N/8 + 2*k + l/4, g2 = N/4 + 4*k + l/2, g1 = N/2 + 8*k + l;
+            w4[i] = W[g4]; wp4[i] = shoup(W[g4]);
+            w2[i] = W[g2]; wp2[i] = shoup(W[g2]);
+            w1[i] = W[g1]; wp1[i] = shoup(W[g1]);
+            const size_t h1 = 1 + 8*k + l, h2 = 1 + N/2 + 4*k + l/2, h4 = 1 + N/2 + N/4 + 2*k + l/4;
+            v1[i] = V[h1]; vp1[i] = shoup(V[h1]);
+            v2[i] = V[h2]; vp2[i] = shoup(V[h2]);
+            v4[i] = V[h4]; vp4[i] = shoup(V[h4]);
+        }
+    }
+    d_.Q = Q;
+    d_.beta = bt;
+    d_.W = w;   d_.Wp = wp;   d_.W4 = w4; d_.Wp4 = wp4; d_.W2 = w2; d_.Wp2 = wp2; d_.W1 = w1; d_.Wp1 = wp1;
+    d_.V = v;   d_.Vp = vp;   d_.V1 = v1; d_.Vp1 = vp1; d_.V2 = v2; d_.Vp2 = vp2; d_.V4 = v4; d_.Vp4 = vp4;
+    // last inverse stage, as HEXL's: the sum times N^-1, the difference times W_last N^-1 (W_last = V[N-1])
+    d_.ninv = powmod(N % Q, Q - 2, Q);   // Q prime (HEXL checked it)
+    d_.ninv_p = shoup(d_.ninv);
+    d_.nw = mulmod(d_.ninv, V[N-1], Q);
+    d_.nw_p = shoup(d_.nw);
+    d_.barrett = static_cast<uint64_t>((u128(1) << bt) / Q);
+    d_.inv_reduce = plan_.reduce;
+    for( unsigned s=0; s<kNttStages; s++ ) d_.inv_cq[s] = plan_.c[s]*Q;
+}
+
+RedData make_red_data(uint64_t Q)
+{
+    RedData r{};
+    r.Q = Q;
+    r.r52 = static_cast<uint64_t>((u128(1) << 52) / Q);
+    r.c51 = (uint64_t(1) << 51) % Q;
+    // 1/Q rounded toward zero: the round-to-nearest quotient, stepped down while d Q > 1 (the sign of
+    // d Q - 1 is exact: one rounding in fma)
+    double d = 1.0/static_cast<double>(Q);
+    while( std::fma(d, static_cast<double>(Q), -1.0)>0.0 ) d = std::nextafter(d, 0.0);
+    r.inv_rz = d;
+    r.inv_rn = 1.0/static_cast<double>(Q);
+    return r;
+}
+
+}  // namespace kern
