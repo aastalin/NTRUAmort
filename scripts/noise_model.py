@@ -1590,6 +1590,24 @@ def _uniform_layers(p: Params, L: int) -> tuple[LayerSpec, ...]:
     return parse_schedule("", p.Q, p.l_pos, balanced_widths(p.Q, L))
 
 
+def _uniform_points(base: Params, C: dict, Ls) -> list[tuple]:
+    """The uniform layouts as front points of cost set C: today's layout with one exact E<L> in every layer, built
+    with ACC_WIDTHS = E<L> and no P2_SCHEDULE (item 1's rows; today's row is one of them), per L of Ls (an L that
+    cannot split Q's bits is skipped, as in gadget_options): (us per message of the layers and the tail's ksk_aut
+    steps, bracket, layers, the build's Params), the quantities of schedule_front's points."""
+    out = []
+    for L in Ls:
+        try:
+            w = balanced_widths(base.Q, L)
+        except ValueError:
+            continue
+        pl = replace(base, acc_widths=w)
+        c = cost_segments(pl, "p2", C)
+        out.append((c["total"] - c["fixed"] - c["external KS"], noise(pl, "p2", odd_ksaut=True).bracket,
+                    _uniform_layers(pl, L), pl))
+    return out
+
+
 def today_row(p: Params, target: float, C: dict, *, kappa: float = 1.0, Ls=(4, 5)) -> dict | None:
     """Today's row under cost set C (design_stacka 4.6, plan 7.1): today's layout with the uniform exact E4 or E5
     gadget (ACC_WIDTHS = E<L>, no P2_SCHEDULE), one key, the external KS at q, the cheapest (B_q, drop) meeting the
@@ -1621,13 +1639,17 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
     One DP per cost set (schedule_front): for each external-KS gadget (at q: KS_BASES and every drop; ks_qbits = b:
     at Q', KS_BASES_RAISED with l' <= 4), and each front point the gadget admits, a feasible row: log2 p_fail <=
     target with one key, or with two keys at sigma_e = sigma_floor (NAND E_out + V_2k/4; LUT kappa E_out + E_round
-    + V_2k).  Per set its `top` cheapest rows (Pareto front points x KS gadgets; per schedule and digit count the
-    gadget with the lowest p_fail); the set's cheapest is its winner (row field winner_of).  The returned rows are
-    the union over the sets (deduplicated), each with its cost and ratio (to that set's today_row) under every set,
-    ordered by the rank set's cost (default: cost_sets[0]).  max_ksk_mib: None, a number, or "today" (today's row's
-    KSK under the rank set).  uniform: today's layout with exact E<L> per L of Ls only (item 1's rows: ACC_WIDTHS =
-    E<L>, no P2_SCHEDULE).  claim / fixed_sigma only shape the rows' cmake arguments.  Constant per-unit costs [A].
-    Every value of a row is recomputed with noise(), cost_segments() and the count functions of this file."""
+    + V_2k).  The front of a set holds the DP's schedules on p's gadget_Q and the uniform layouts (today's layout
+    with one exact E<L> per L of Ls, built with ACC_WIDTHS = E<L> and no P2_SCHEDULE: item 1's rows, today's row
+    among them; row field uniform), so a set's winner never costs more than its uniform rows at the same KS gadget,
+    although under blocks = "current" the DP prices E<L> layers with L > L_Q at the reference MAC.  Per set its
+    `top` cheapest rows (Pareto front points x KS gadgets; per layout and digit count the gadget with the lowest
+    p_fail); the set's cheapest is its winner (row field winner_of).  The returned rows are the union over the sets
+    (deduplicated), each with its cost and ratio (to that set's today_row) under every set, ordered by the rank set's
+    cost (default: cost_sets[0]).  max_ksk_mib: None, a number, or "today" (today's row's KSK under the rank set).
+    uniform: the uniform layouts only (item 1's rows).  claim / fixed_sigma only shape the rows' cmake arguments.
+    Constant per-unit costs [A].  Every value of a row is recomputed with noise(), cost_segments() and the count
+    functions of this file."""
     if not target < 0:
         raise InputError(f"the target log2 p_fail must be < 0 (got {target:g})")
     if max_k not in (2, 3):
@@ -1678,16 +1700,20 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
     opts = gadget_options(p.Q, Ls)
     per_set, rows = {}, {}
     for C in sets:
-        if uniform:                        # item 1's rows: one exact E<L> everywhere, ACC_WIDTHS = E<L>
-            cands = []
-            for L in Ls:
-                pl = replace(base, acc_widths=balanced_widths(p.Q, L))
-                c = cost_segments(pl, "p2", C)
-                cands.append((c["total"] - c["fixed"] - c["external KS"], noise(pl, "p2", odd_ksaut=True).bracket,
-                              _uniform_layers(p, L), pl))
-            front = _pareto(cands)
+        upts = _uniform_points(base, C, Ls)    # item 1's rows: one exact E<L> everywhere, ACC_WIDTHS = E<L>
+        if uniform:
+            front = _pareto(upts)
         else:
-            front = [(c, e, lay, None) for c, e, lay in schedule_front(p, C, opts, max_k=max_k, blocks=blocks)]
+            # the DP's schedules on p's gadget_Q and the uniform layouts.  A DP point with a uniform layout's layers is
+            # that layout built on gadget_Q (P2_SCHEDULE of E<L> tags): the same noise, but under blocks = "current"
+            # its E<L> layers run blocked only if L <= L_Q.  Of the two builds the cheaper stays (on a tie the uniform
+            # one, the plain build), so no layout is listed twice and no set's winner costs more than its uniform rows.
+            dp = schedule_front(p, C, opts, max_k=max_k, blocks=blocks)
+            ucost = {lay: c for c, _, lay, _ in upts}
+            dcost = {lay: c for c, _, lay in dp if lay in ucost}
+            front = _pareto([u for u in upts if not dcost.get(u[2], math.inf) < u[0] * (1 - 1e-12)]
+                            + [(c, e, lay, None) for c, e, lay in dp
+                               if lay not in ucost or c < ucost[lay] * (1 - 1e-12)])
         # the bracket of each front point as noise() computes it (the DP sums in another order)
         exact_br = [noise(pl if pl is not None else replace(base, schedule=lay), "p2", odd_ksaut=True).bracket
                     for _, _, lay, pl in front]
@@ -1715,11 +1741,11 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
                 continue
             l, lp, B, d = best
             lay, pl = front[i][2], front[i][3]
-            text = schedule_text(lay, p.Q)
-            prow = replace(pl if pl is not None else replace(base, schedule=lay), ks_qbits=ks_qbits, Bq=B, drop_q=d,
-                           tk_sigma=tk)
+            text, uni = schedule_text(lay, p.Q), pl is not None
+            prow = replace(pl if uni else replace(base, schedule=lay), ks_qbits=ks_qbits, Bq=B, drop_q=d, tk_sigma=tk)
             c = cost_segments(prow, "p2", C, blocks=blocks)["total"]
-            cands.append(((c, l, lp, text), dict(key=text, p=prow, layers=lay, log2_pfail=lp, ks=(B, l, d))))
+            cands.append(((c, l, lp, text, uni), dict(key=(text, uni), p=prow, layers=lay, log2_pfail=lp, ks=(B, l, d),
+                                                      uniform=uni)))
         cands.sort(key=lambda x: x[0])
         per_set[C["name"]] = [f["key"] for _, f in cands[:top]]
         for _, f in cands[:top]:
@@ -1729,18 +1755,19 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
         pr = f["p"]
         costs = {C["name"]: cost_segments(pr, "p2", C, blocks=blocks)["total"] for C in sets}
         out.append(_engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor,
-                               ks_qbits, blocks, uniform, claim, fixed_sigma))
-    out.sort(key=lambda r: (r["cost_us"][rank], r["ks"]["l"], r["log2_pfail"], r["schedule"]))
+                               ks_qbits, blocks, claim, fixed_sigma))
+    out.sort(key=lambda r: (r["cost_us"][rank], r["ks"]["l"], r["log2_pfail"], r["schedule"], r["uniform"]))
     return out
 
 
 def _engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor, ks_qbits, blocks,
-                uniform, claim, fixed_sigma) -> dict:
-    """One result row of search_schedules (every value recomputed from the row's Params pr)."""
+                claim, fixed_sigma) -> dict:
+    """One result row of search_schedules (every value recomputed from the row's Params pr; f["uniform"]: a uniform
+    layout, built with ACC_WIDTHS = E<L> and no P2_SCHEDULE)."""
     r = noise(pr, "p2", odd_ksaut=True)
     B, l, d = f["ks"]
     sig_max = _sigma_e_max(pr, target, kappa, lut) if two_key else None
-    lay = f["layers"]
+    lay, uniform = f["layers"], f["uniform"]
     return dict(
         schedule=schedule_text(lay, p.Q), p2_schedule=None if uniform else schedule_text(lay, p.Q),
         uniform=uniform, layers=[dict(k=s.k, tag=s.gadget_tag(p.Q), gadget=s.gadget_str(), L=s.L, rows=s.rows,
@@ -3870,12 +3897,13 @@ def cmd_schedule(a) -> int:
              "; external KS at q")
           + (f"; KSK <= today's" if cap == "today" else f"; KSK <= {cap:g} MiB" if cap is not None else "")
           + ("; uniform exact E<L> layouts only (item 1)" if a.uniform else
-             f"; layers k <= {a.max_k}, L in {a.L}, first layer k = 2"))
+             f"; schedules with layers k <= {a.max_k}, L in {a.L}, first layer k = 2, and the uniform exact E<L> "
+             "layouts (item 1)"))
     print(f"blocks: {resolve_blocks(blocks)} ("
-          + ("S4a: exact K = 4 layers with L <= L_Q run S3b's blocks, K = 8 and approximate layers the reference MAC; "
-             "the kernels-vm winner is then an exact K = 4 layout, right for S4a's code" if resolve_blocks(blocks) ==
-             "current" else "S4b: every layer on its own blocks; K = 8 layers priced at c_mac '<path>/K8', else at "
-             "the K = 4 value") + ")")
+          + ("S4a: in a schedule, exact K = 4 layers with L <= L_Q run S3b's blocks, K = 8 and approximate layers the "
+             "reference MAC; a uniform row (ACC_WIDTHS = E<L>) runs S3b's plan, so no set's winner costs more than its "
+             "uniform rows" if resolve_blocks(blocks) == "current" else "S4b: every layer on its own blocks; K = 8 "
+             "layers priced at c_mac '<path>/K8', else at the K = 4 value") + ")")
     for C in sets:
         print(f"cost set {C['name']} (back end {C['backend']}): {C['label']}")
     for n, t in todays.items():
@@ -3905,9 +3933,9 @@ def cmd_schedule(a) -> int:
                    + [f"{r['cost_us'][x]:,.1f} (x{r['ratio'][x]:.3f})" if r["ratio"][x] else f"{r['cost_us'][x]:,.1f}"
                       for x in names]
                    + [", ".join(r["winner_of"])])
-    print(f"\nrows: the {a.top} cheapest feasible (Pareto) schedules of each cost set, ordered by {rank}; ratios to that "
-          "set's today's row; MACs as the C++ profile counts them (+ the layer-0 wrap extras); BSK as 8-byte rows "
-          "(32-bit panels where layers run blocked) [Mod]")
+    print(f"\nrows: the {a.top} cheapest feasible (Pareto) layouts of each cost set, ordered by {rank}; (uniform): built "
+          "with ACC_WIDTHS = E<L> and no P2_SCHEDULE; ratios to that set's today's row; MACs as the C++ profile counts "
+          "them (+ the layer-0 wrap extras); BSK as 8-byte rows (32-bit panels where layers run blocked) [Mod]")
     print_table(head, tab)
     for i, r in enumerate(rows, 1):
         if a.cmake or r["winner_of"]:
@@ -4536,10 +4564,41 @@ def selftest_stacka(expect) -> None:
         for x in names:
             w = [r for r in rows if x in r["winner_of"]]
             ok &= len(w) == 1 and w[0]["cost_us"][x] == min(r["cost_us"][x] for r in rows)
-        win = {x: next(r["schedule"] for r in rows if x in r["winner_of"]) for x in names}
+        win = {x: next(r["schedule"] + (" (uniform)" if r["uniform"] else "") for r in rows if x in r["winner_of"])
+               for x in names}
         ok &= win[names[0]] == "2/A5,3/A4,3/A5" and win[names[0]] != win[names[1]]
     expect(ok, f"ranking: rows ordered by the rank set's cost (either set), each set's winner flagged once and cheapest "
                f"under its set; n=2048 2^-100: {win[names[0]]} (hexl) vs {win[names[1]]} (kernels, blocks current)")
+    # 9. the uniform rows compete: under blocks = "current" the DP on the preset gadget_Q (L_Q = 4) prices E5 layers at
+    # the reference MAC, so before they were candidates a kernel set's winner could cost more than its own today's row
+    # (L5 points: x1.040 / x1.125 / x1.187 with the frozen kernels set [Mod])
+    bad, seen = [], []
+    for n, target in ((2048, -100.0), (2048, -120.0), (4096, -100.0), (4096, -120.0), (8192, -100.0)):
+        pn = replace(p1_params(n, 8.0), msg_bits=2)
+        rows = search_schedules(pn, target, cost_sets=sets, max_ksk_mib="today", top=3)
+        for x in names:
+            w = next(r for r in rows if x in r["winner_of"])
+            seen.append(f"{w['schedule']}{' (uniform)' if w['uniform'] else ''} x{w['ratio'][x]:.3f}")
+            if not w["ratio"][x] <= 1.0:
+                bad.append(f"n={n} 2^{target:g} {x}: {seen[-1]}")
+        if len({r["schedule"] for r in rows}) != len(rows):
+            bad.append(f"n={n} 2^{target:g}: a layout listed twice")
+        for r in rows:                     # today's layout with one exact gadget: the uniform build (never dearer)
+            ls = r["layers"]
+            if ([x["k"] for x in ls] == [2] * (pn.bits // 2) + [1] * (pn.bits % 2) and not r["uniform"]
+                    and all(x["drop"] == 0 and x["gadget"] == ls[0]["gadget"] for x in ls)):
+                bad.append(f"n={n} 2^{target:g}: {r['schedule']} listed with P2_SCHEDULE, not as the uniform build")
+        if (n, target) == (4096, -120.0):
+            w = next(r for r in rows if names[1] in r["winner_of"])
+            if not (w["schedule"] == "2/E5,2/E5,2/E5,2/E5,2/E5" and w["uniform"] and w["p2_schedule"] is None
+                    and w["ratio"][names[1]] == 1.0 and w["macs"] == 3328 and "-DACC_WIDTHS=5,5,5,5,5" in w["cmake"]
+                    and not any(c.startswith("-DP2_SCHEDULE") for c in w["cmake"])):
+                bad.append(f"n=4096 2^-120 kernels winner: {w['schedule']} {w['cmake']}")
+    expect(not bad, "uniform rows compete (blocks current, frozen sets, KS at q, KSK <= today's): no winner costs more "
+                    "than its set's today's row at n=2048 2^-100 / 2^-120, n=4096 2^-100 / 2^-120 and n=8192 2^-100 "
+                    f"(hexl / kernels: {'; '.join(seen)}); at n=4096 2^-120 the kernels winner is today's row (uniform "
+                    "E5, ACC_WIDTHS=5,5,5,5,5, no P2_SCHEDULE); no layout listed twice; today's layout with one exact "
+                    "gadget always as the uniform build" + (f" (differ: {bad})" if bad else ""))
 
 
 # ---------------------------------------------------------------------------
