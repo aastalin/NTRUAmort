@@ -217,7 +217,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 - 第一層 k = 2（符號和 gap 的第 0 位；k_0 = 2，critique feas §9 第 5 點）；k = 1 是 CMux 尾層，只能在最後；各層的位元數加起來是 ℓ_pos + 1（n = 2048／4096／8192 是 8／10／11）。
 - `E<L>` 是 Q 的平衡 L 位精確 gadget（`balanced_widths`，寬的在低位）；`A<L>` 是同一個 gadget 捨去最低位（APPROX_ACC：存 D = L − 1 位，捨去的 W 位做零平均的捨入）。VAR8：E4 = 7,6,6,6、E5 = 5,5,5,5,5、A4 = 捨 7｜6,6,6、A5 = 捨 5｜5,5,5,5。
 - 沒標的層用預設 gadget（`gadget_Q`，也就是 `--widths` 等給的 accumulator gadget）。加 `--acc-drop-bits W`（CMake `ACC_DROP_BITS`）時改用它的近似形式：W 必須等於它最低位的寬度、它至少要有 2 位，其餘各位照舊保留（不重新平衡）。只給 `--acc-drop-bits` 時是今天的排法，每一層都近似。
-- 錯誤訊息和 C++ 相同，例如 `P2_SCHEDULE='3,3,2': layer 0: a 3-bit first layer is not supported (k_0 = 2, critique feas 9 item 5)`；層號從 0 數，和報表相同。
+- 錯誤訊息和 C++ 相同，例如 `P2_SCHEDULE='3,3,2': layer 0: a 3-bit first layer is not supported (k_0 = 2, critique_feasibility 9 item 5)`；層號從 0 數，和報表相同；每一層依序檢查語法、k、L、位置，最後檢查位元總數。
 
 **每層的雜訊模型**（和 `include/NoiseModel.h` 同一個式子、同樣的加總順序）：
 

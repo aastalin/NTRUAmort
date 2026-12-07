@@ -1177,58 +1177,56 @@ def parse_schedule(spec: str, Q: int, l_pos: int, default_widths, drop_bits: int
     checks, their order and their wording of p2::Schedule::parse (include/Schedule.h): "P2_SCHEDULE='spec': layer
     m: ..." with m counted from 0 (as the report numbers the layers)."""
     dw = tuple(default_widths)
-    at = f"P2_SCHEDULE='{spec}'" + (f" with ACC_DROP_BITS={drop_bits}" if drop_bits else "") + ": "
+    at = f"P2_SCHEDULE='{spec}'" + (f", ACC_DROP_BITS={drop_bits}" if drop_bits else "") + ": "
     gstr = "{" + ",".join(map(str, dw)) + "}"
     if drop_bits:
-        why = f"{at}ACC_DROP_BITS={drop_bits}: "
         if len(dw) < 2:
-            raise InputError(f"{why}the default gadget {gstr} has one digit: dropping it would keep none (ACC_DROP_BITS "
-                             "needs at least 2 digits)")
+            raise InputError(f"{at}the default gadget {gstr} has one digit: dropping it would keep none (ACC_DROP_BITS "
+                             "needs a default gadget of at least 2 digits)")
         if drop_bits != dw[0]:
-            raise InputError(f"{why}the default gadget's lowest digit is {dw[0]} bits (gadget {gstr}; ACC_DROP_BITS drops "
-                             f"exactly that digit, nothing is re-balanced: give ACC_DROP_BITS={dw[0]})")
+            raise InputError(f"{at}the default gadget's lowest digit is {dw[0]} bits (gadget {gstr}; ACC_DROP_BITS drops "
+                             f"exactly that digit and re-balances nothing: give ACC_DROP_BITS={dw[0]})")
     untagged = LayerSpec(0, dw[1:], dw[0]) if drop_bits else LayerSpec(0, dw, 0)
     bits = l_pos + 1
     if spec == "":
         a, b = divmod(bits, 2)
         return tuple(replace(untagged, k=k) for k in [2] * a + [1] * b)
     tokens = spec.split(",")
-    form = " (a layer is k[/(A|E)L] with k in 1..3 and L in 2..15, e.g. 3/A4)"
+    form = " (a layer is k or k/AL or k/EL with k in 1..3 and L in 2..15, e.g. 3/A4)"
     out = []
     for m, t in enumerate(tokens):
         lm = f"{at}layer {m}: "
-        if t == "":
-            raise InputError(f"{lm}empty layer{form}")
-        if not "0" <= t[0] <= "9":
-            raise InputError(f"{lm}'{t}' does not start with the bit count k{form}")
+        tagged = len(t) > 1                # syntax: one digit k, then nothing or "/" (A|E) L, L without a leading zero
+        if (t == "" or not "0" <= t[0] <= "9"
+                or (tagged and not (4 <= len(t) <= 5 and t[1] == "/" and t[2] in ("A", "E") and "1" <= t[3] <= "9"
+                                    and (len(t) == 4 or "0" <= t[4] <= "9")))):
+            raise InputError(f"{lm}'{t}' is not a layer{form}")
         k = int(t[0])
         if not 1 <= k <= 3:
-            raise InputError(f"{lm}'{t}': k must be 1, 2 or 3 (a {k}-bit layer is not supported: K = 16 is not written, "
-                             f"critique feas 9 item 5){form}")
+            raise InputError(f"{lm}'{t}': k must be 1, 2 or 3 (a layer of {k} bits is not supported; K = 16 and up are "
+                             "not written: k_0 = 2 and k <= 3, critique_feasibility 9 item 5)")
+        L = int(t[3:]) if tagged else 0
+        if tagged:
+            if t[2] == "A" and L < 2:
+                raise InputError(f"{lm}A{L}: an approximate gadget needs L >= 2 (it drops the lowest of L balanced digits "
+                                 "and keeps L - 1)")
+            if not SCHED_MIN_L <= L <= SCHED_MAX_L:
+                raise InputError(f"{lm}{t[2:]}: L must be in 2..15{form}")
         if m == 0 and k == 3:
-            raise InputError(f"{lm}a 3-bit first layer is not supported (k_0 = 2, critique feas 9 item 5)")
+            raise InputError(f"{lm}a 3-bit first layer is not supported (k_0 = 2, critique_feasibility 9 item 5)")
         if m == 0 and k == 1:
             raise InputError(f"{lm}a 1-bit first layer is not supported (the first layer holds the sign and gap bit 0: "
                              "k_0 = 2)")
         if k == 1 and m + 1 != len(tokens):
             raise InputError(f"{lm}a 1-bit layer must be last (the CMux tail)")
-        if len(t) == 1:                    # untagged: the default gadget
+        if not tagged:                     # untagged: the default gadget
             out.append(replace(untagged, k=k))
             continue
-        if not (4 <= len(t) <= 5 and t[1] == "/" and t[2] in ("A", "E") and "1" <= t[3] <= "9"
-                and (len(t) == 4 or "0" <= t[4] <= "9")):
-            raise InputError(f"{lm}'{t}' is not k/AL or k/EL{form}")
-        kind, L = t[2], int(t[3:])
-        if kind == "A" and L < 2:
-            raise InputError(f"{lm}A{L}: an approximate gadget needs L >= 2 (it drops the lowest of L balanced digits and "
-                             "keeps L - 1)")
-        if not SCHED_MIN_L <= L <= SCHED_MAX_L:
-            raise InputError(f"{lm}{t[2:]}: L must be in 2..15{form}")
         try:
             w = balanced_widths(Q, L)
         except ValueError as e:
             raise InputError(f"{lm}{t[2:]} at Q = {Q}: {e}") from None
-        out.append(LayerSpec(k, w[1:], w[0]) if kind == "A" else LayerSpec(k, w, 0))
+        out.append(LayerSpec(k, w[1:], w[0]) if t[2] == "A" else LayerSpec(k, w, 0))
     if sum(s.k for s in out) != bits:
         raise InputError(f"{at}the bits sum to {sum(s.k for s in out)}, l_pos + 1 = {bits} (the sign and the l_pos gap "
                          "bits of a key coefficient)")
@@ -4397,8 +4395,9 @@ def selftest_stacka(expect) -> None:
            ("3,3,2", "layer 0: a 3-bit first layer is not supported (k_0 = 2"), ("1,3,2,2", "a 1-bit first layer"),
            ("2,4,2", "layer 1: '4': k must be 1, 2 or 3"), ("2,3/E16,3", "layer 1: E16: L must be in 2..15"),
            ("2,3/A1,3", "layer 1: A1: an approximate gadget needs L >= 2"), ("2,3/E1,3", "E1: L must be in 2..15"),
-           ("2,,3,3", "layer 1: empty layer"), ("2,3/X4,3", "is not k/AL or k/EL"), ("2,3/A04,3", "is not k/AL"),
-           ("2,3A4,3", "is not k/AL"), ("2, 3,3", "does not start with the bit count k"))
+           ("2,,3,3", "layer 1: '' is not a layer"), ("2,3/X4,3", "'3/X4' is not a layer"),
+           ("2,3/A04,3", "is not a layer"), ("2,3A4,3", "is not a layer"), ("2, 3,3", "' 3' is not a layer"),
+           ("3/A1,3,2", "layer 0: A1:"), ("2,3/E16,1,2", "E16: L must be"))
     rej = [spec for spec, words in bad if not raises(lambda s=spec: parse_schedule(s, Q8, 7, A8), "P2_SCHEDULE='", words)]
     rej += [d for d, words in ((5, "the default gadget's lowest digit is 7 bits"),)
             if not raises(lambda dd=d: parse_schedule("2,3,3", Q8, 7, A8, dd), f"ACC_DROP_BITS={d}", words)]
