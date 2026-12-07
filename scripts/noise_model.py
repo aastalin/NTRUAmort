@@ -23,6 +23,10 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   (eval/lut/twokey --ks-qbits b). Q' and the default gadget come from include/Param.h
   (ks_mod_for_bits / ks_default_base / ks_default_drop), the one source of truth; `estimator-inputs`
   lists the new instance S4 (F at Q') and f_s at the floor sigma_e = 1
+* R4-2b (kernels): the BSK as the kernels store it (32-bit key panels for the P2 one-hot and merged keys,
+  eval --kernels panel32), the kernels' MAC plan (block set and forward output mode per layer type, from the
+  bounds of include/kernels/Bounds.h) and the segment cost model with unit-cost sets shared with Stack A
+  (eval --cost segments --unit-costs hexl-vm|kernels-vm|FILE.json)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -650,9 +654,23 @@ def encv_per_coeff(p: Params, scheme: str, k0_derived: bool = False) -> int:
     return (6 + 7 * (a - 1) if a else 0) + b
 
 
-def bsk_bytes(p: Params, scheme: str, k0_derived: bool = False) -> int:
-    """BSK size: h * EncV * L_Q * N 8-byte words (no container overhead)."""
-    return p.h * encv_per_coeff(p, scheme, k0_derived) * p.L_Q * p.N * 8
+def bsk_bytes(p: Params, scheme: str, k0_derived: bool = False, word_bytes: int = 8) -> int:
+    """BSK size: h * EncV * L_Q * N words (no container overhead).
+
+    word_bytes is the word size of the P2 one-hot and automorphism-merged keys: 8 for Poly rows (the hexl back
+    end; also the parameter-derived size the C++ report prints as BITID size.bsk_bytes under every back end),
+    4 for the 32-bit key panels of the R4-2b kernels (kern::KeyPanel, every value < Q < 2^32).  The P0-path keys
+    (legacy, p0a: bsk_sgn / bsk_pos) and the keys of an odd last 1-bit layer (p2_last) stay 8-byte Poly rows
+    under every back end (spec R4-2b A5), so word_bytes changes only the 2-bit layers' share."""
+    if scheme not in SCHEMES:
+        raise ValueError(scheme)
+    if word_bytes not in (4, 8):
+        raise ValueError(f"word_bytes must be 8 (Poly rows) or 4 (32-bit key panels), not {word_bytes}")
+    encv = encv_per_coeff(p, scheme, k0_derived)
+    if word_bytes == 8 or scheme != "p2":
+        return p.h * encv * p.L_Q * p.N * 8
+    b = p.layers[1]                       # p2_last: one EncV per key coefficient, 8-byte rows
+    return p.h * p.L_Q * p.N * ((encv - b) * word_bytes + b * 8)
 
 
 def ksk_aut_bytes(p: Params) -> int:
@@ -691,6 +709,320 @@ def cost_terms(p: Params, scheme: str = "p0a", *, odd_ksaut: bool = False) -> di
 def cost_per_msg(p: Params, scheme: str = "p0a", **kw) -> float:
     """Cost per message in units of one N-point transform C_N."""
     return sum(cost_terms(p, scheme, **kw).values()) / p.n / ntt_cost(p.N)
+
+
+# ---------------------------------------------------------------------------
+# R4-2b: the kernels' MAC plan and the segment cost model (design_kernels 7, 12; design_stacka 4.4)
+# ---------------------------------------------------------------------------
+
+KERNEL_LAYOUTS = ("hexl", "panel32")             # eval --kernels: the P2 keys as 8-byte Poly rows / 32-bit panels
+BACKENDS = ("hexl", "scalar", "avx512", "ifma")  # resolved kernel back ends (include/kernels/Kernels.h)
+LAYER_TYPES = ("first", "middle", "odd", "aut")  # P2 layer types of the MAC plan (mac_plan)
+MAC_PATHS = ("IFMA52", "U32", "SCALAR", "HELPER")   # the block sets' MAC arithmetics; HELPER: the reference body
+FWD_MODES = ("RAW", "TWO_Q", "CANON")            # forward output modes of a decomposition, laziest first
+ENGINE_RAW_BOUND = 21                            # the NTT engines' RAW forward output is below 21 Q (Bounds.h)
+# the MAC arithmetics of a back end in the plan's order, with the input bound (bits) of their reduction:
+# Split52 63, DoubleMullo and the scalar reduction 62 (include/kernels/Bounds.h, abi.h BlockSet::sum_bits)
+_BACKEND_MACS = {"ifma": (("IFMA52", 63), ("U32", 63)), "avx512": (("U32", 62),), "scalar": (("SCALAR", 62),)}
+_BACKEND_NTT_BETA = {"ifma": 52, "avx512": 32}   # quotient width of the back end's NTT engine (scalar: HEXL's NTT)
+
+
+def block_bounds_ok(arith: str, Q: int, kind: str, D: int, A: int = 1, *, K: int = 4, derived: bool = False,
+                    extra: int = 0, sum_bits: int = 63, seams: bool = True) -> bool:
+    """Every bound one block of the R4-2b MAC assumes, as kern::block_verdicts (include/kernels/Bounds.h; exact
+    integers).  Operand rows: row 0 the source (canonical), D - 1 digit rows below A Q (A = 1 CANON, 2 TWO_Q,
+    21 the engines' RAW, 4 HEXL's RAW); keys canonical.
+      products  IFMA52: A Q^2 < 2^52;  U32 and SCALAR: A Q <= 2^32 (both operands below 2^32)
+      sums      below 2^sum_bits, with src = (Q-1)^2 + (D-1)(A Q - 1)(Q-1), one source's D products:
+                scatter K src; derived K_0: Q - 1 + KC + (K-1) src with KC = (K-1) D A Q^2 < 2^62 (a multiple
+                of Q at or above (K-1) src); split (layer 0): src and K (Q-1)^2; single: src, plus Q - 1 with
+                an addend (extra = 1) or (Q-1)^2 with an extra product (extra = 2)
+      seams     a scatter or split output below 2^62 (p2_fixup adds head and tail with LazyReducer)."""
+    if arith == "IFMA52":
+        if not A * Q * Q < 1 << 52:
+            return False
+    elif arith in ("U32", "SCALAR"):
+        if not A * Q <= 1 << 32:
+            return False
+    else:
+        raise ValueError(f"unknown MAC arithmetic {arith!r}")
+    src = (Q - 1) ** 2 + (D - 1) * (A * Q - 1) * (Q - 1)
+    if kind == "scatter":
+        if derived:
+            kc = (K - 1) * D * A * Q * Q
+            if not (kc < 1 << 62 and kc >= (K - 1) * src):
+                return False
+            out = Q - 1 + kc + (K - 1) * src
+        else:
+            out = K * src
+        sums = (out,)
+    elif kind == "split":
+        out = K * (Q - 1) ** 2
+        sums = (src, out)
+    elif kind == "single":
+        out = src + (Q - 1 if extra == 1 else (Q - 1) ** 2 if extra == 2 else 0)
+        sums = (out,)
+    else:
+        raise ValueError(f"unknown block kind {kind!r}")
+    if any(s >= 1 << sum_bits for s in sums):
+        return False
+    return not (seams and kind != "single" and out >= 1 << 62)
+
+
+def fwd_modes(Q: int, backend: str) -> tuple[tuple[str, int], ...]:
+    """Forward output modes the back end's decomposition gives at Q, laziest first, with the digit rows' bound
+    A in units of Q.  An NTT engine (ifma: IFMA52, avx512: U32; it needs 21 Q < 2^beta, beta = 52 / 32) gives
+    RAW (21), TWO_Q (2) and CANON (1); HEXL's NTT (scalar, or an engine refused at Q) gives RAW = its output
+    factor 4, and CANON."""
+    beta = _BACKEND_NTT_BETA.get(backend)
+    if beta and ENGINE_RAW_BOUND * Q < 1 << beta:
+        return (("RAW", ENGINE_RAW_BOUND), ("TWO_Q", 2), ("CANON", 1))
+    return (("RAW", 4), ("CANON", 1))
+
+
+def mac_plan(p: Params, backend: str = "ifma", *, k0_derived: bool = False) -> dict[str, tuple[str, str]]:
+    """(MAC path, forward output mode) per P2 layer type, chosen as the R4-2b plan does (kern::plan_mac; spec
+    B1, B2): the first (block set, forward mode) whose every bound holds (block_bounds_ok), block sets in the
+    back end's order (ifma: IFMA52, then U32, both with Split52; avx512: U32 with DoubleMullo; scalar: SCALAR)
+    and modes from the laziest (fwd_modes).  HELPER (the reference body, canonical digit rows) when none holds,
+    and for every layer type under hexl.  The layer types and their blocks:
+        first   layer 0: split block, K = 4, D = L_Q
+        middle  the 2-bit layers m >= 1: scatter block, K = 4, D = L_Q, K_0 stored or derived
+        odd     an odd last 1-bit layer: single block with an addend
+        aut     its ksk_aut steps: single block without an extra term
+    Single blocks are checked at the longest gadget, D = max(L_Q, L_aut); the 2-bit layers with their seams
+    (any of them may run split pieces).  NttTables::aut_is_reversal is assumed (the [ntt] test checks it)."""
+    if backend == "hexl":
+        return {t: ("HELPER", "CANON") for t in LAYER_TYPES}
+    if backend not in _BACKEND_MACS:
+        raise ValueError(f"unknown kernel back end {backend!r} (one of {', '.join(BACKENDS)})")
+    Ds = max(p.L_Q, p.L_aut)
+    shapes = {"first": dict(kind="split", D=p.L_Q), "middle": dict(kind="scatter", D=p.L_Q, derived=k0_derived),
+              "odd": dict(kind="single", D=Ds, extra=1), "aut": dict(kind="single", D=Ds, extra=0)}
+    modes = fwd_modes(p.Q, backend)
+    return {t: next(((arith, m) for arith, bits in _BACKEND_MACS[backend] for m, A in modes
+                     if block_bounds_ok(arith, p.Q, A=A, sum_bits=bits, **shape)), ("HELPER", "CANON"))
+            for t, shape in shapes.items()}
+
+
+def plan_layer_types(p: Params) -> tuple[str, ...]:
+    """The P2 layer types a configuration runs: first (a >= 1), middle (a >= 2), odd and aut (b = 1)."""
+    a, b = p.layers
+    return tuple(t for t, on in (("first", a >= 1), ("middle", a >= 2), ("odd", b), ("aut", b)) if on)
+
+
+# Unit costs of the segment model, us per unit on the machine a set was measured on.  The keys are those of
+# design_stacka 4.4, shared with Stack A (item 3), which extends cost_segments() to k = 3 / 4 layers:
+#   c_tr    one N-point transform of the blind rotation (inverse or forward; L per source and layer)
+#   c_mac   one length-N key-digit product of a 2-bit layer (one-hot or merged key row times one operand row,
+#           its share of the reductions included)
+#   c_dec   one gadget decomposition (per source and layer, and per ksk_aut step)
+#   c_move  the moves of one source in a 2-bit layer (rotations, automorphism rows, monomial pairs, copies)
+#   c_mono  one monomial product of layer 0 (K per source)
+#   c_mac1  one key-digit product of a single-key step (the odd 1-bit layer and its ksk_aut steps)
+#   c_move1 the moves of one source in the odd 1-bit layer (the difference acc_{j-rot} - acc_j)
+#   c_fixed per message, by n: what runs outside the layers (the final inverse transforms, the modulus switch,
+#           the conversion, untimed loops), without the external key switch's digits
+#   c_ks    per message and external key-switch digit, by n
+# c_tr may be given per forward mode of the layer type's digit rows (RAW, TWO_Q, CANON), c_mac / c_mono / c_mac1
+# per MAC path (IFMA52, U32, SCALAR, HELPER), c_fixed and c_ks per n; mac_plan() under the set's back end picks
+# the variant of each layer type.
+UNIT_COST_KEYS = ("c_tr", "c_mac", "c_dec", "c_move", "c_mono", "c_mac1", "c_move1", "c_fixed", "c_ks")
+UNIT_COST_VARIANTS = {"c_tr": FWD_MODES, "c_mac": MAC_PATHS, "c_mono": MAC_PATHS, "c_mac1": MAC_PATHS}
+UNIT_COST_BY_N = ("c_fixed", "c_ks")
+COST_SEGMENTS = ("transforms", "MAC", "decomposition", "move", "fixed", "external KS")
+
+# Round 1 (design_stacka 4.4 'hexl-vm', the values of its prototype; design_kernels 12) [M-prev]: the P2-VAR8
+# profiles of round 1 on the dev VM, before the R4-5 64-byte alignment of the workspaces (pre-alignment: the
+# aligned code runs about x1.15 faster on the VM).  Per unit at n = 2048: 8.317 us of transforms per layer step
+# of L = 4 transforms, 5.079 us of MAC per layer step of 17 key-digit products (0.2988 us each; the monomial
+# products at the same cost), 0.822 us decomposition, 0.309 us moves; the odd 1-bit layer 0.40 us per product
+# and 1.25 us of moves per source (n = 8192); per n, the part outside the layers measured at that n's default
+# external KS (l_q0 = 7 / 8 / 4 digits) with 2.0 / 2.0 / 3.5 us per digit: c_fixed below leaves those digits out
+# (design_stacka's c_fixed(n) - l_q0 c_ks(n)), so that c_fixed + l_q c_ks = its c_fixed(n) + (l_q - l_q0) c_ks.
+_ROUND1_VM = dict(c_tr=8.317 / 4, c_mac=0.2988, c_dec=0.822, c_move=0.309, c_mono=0.2988, c_mac1=0.40, c_move1=1.25,
+                  c_fixed={2048: 88.457 - 7 * 2.0, 4096: 89.565 - 8 * 2.0, 8192: 102.014 - 4 * 3.5},
+                  c_ks={2048: 2.0, 4096: 2.0, 8192: 3.5})
+# kernels-vm = round 1 x factors of the ifma back end (auto on an IFMA host):
+#   transforms CANON 0.97, TWO_Q 0.95, RAW 0.91 [M]: in situ, the IFMA52 engine in the P2 layer sequence and in the
+#     bootstrap (docs/IMPROVEMENTS.md, R4-2 part a, "VM timing"), not the design's hot micro-benchmark x0.87-0.91
+#   MAC of the 2-bit layers IFMA52 0.235, U32 0.305; single key IFMA52 0.45, U32 0.51 [Mod]: midpoints of
+#     design_kernels 9.1 (0.22-0.25 / 0.28-0.33; 0.43-0.47 / 0.50-0.52), hot micro-benchmark figures (in situ the
+#     blocks of the middle layers measured x0.275 / x0.402 of the reference MAC: R4-2 part b, "in situ MAC")
+#   monomial products 0.45 / 0.51 (the single-key factors) and moves 0.9 (design_stacka 4.4) [A]; HELPER (the
+#     reference body, where every block's bounds fail) 1.0; decomposition, c_move1, c_fixed, c_ks 1.0.
+# The R4-2b Timing phase replaces both presets with that step's ABAB profile (per count).
+_KERNELS_VM_TR = {"RAW": 0.91, "TWO_Q": 0.95, "CANON": 0.97}
+_KERNELS_VM_MAC = {"IFMA52": 0.235, "U32": 0.305, "HELPER": 1.0}
+_KERNELS_VM_SINGLE = {"IFMA52": 0.45, "U32": 0.51, "HELPER": 1.0}
+UNIT_COSTS = {
+    "hexl-vm": dict(name="hexl-vm", backend="hexl",
+                    label="dev VM, hexl back end: round-1 P2-VAR8 profiles, pre-alignment [M-prev] (design_stacka 4.4)",
+                    **_ROUND1_VM),
+    "kernels-vm": dict(
+        name="kernels-vm", backend="ifma",
+        label="dev VM, ifma back end [Mod]: round 1 x transforms 0.91/0.95/0.97 (RAW/TWO_Q/CANON, in situ [M], R4-2a), "
+              "MAC 0.235 (IFMA52) / 0.305 (U32) and single key 0.45 / 0.51 (hot micro-benchmark, design_kernels 9.1), "
+              "monomials as single key, moves 0.9 [A]",
+        c_tr={m: _ROUND1_VM["c_tr"] * f for m, f in _KERNELS_VM_TR.items()},
+        c_mac={x: _ROUND1_VM["c_mac"] * f for x, f in _KERNELS_VM_MAC.items()},
+        c_dec=_ROUND1_VM["c_dec"], c_move=_ROUND1_VM["c_move"] * 0.9,
+        c_mono={x: _ROUND1_VM["c_mono"] * f for x, f in _KERNELS_VM_SINGLE.items()},
+        c_mac1={x: _ROUND1_VM["c_mac1"] * f for x, f in _KERNELS_VM_SINGLE.items()},
+        c_move1=_ROUND1_VM["c_move1"], c_fixed=_ROUND1_VM["c_fixed"], c_ks=_ROUND1_VM["c_ks"]),
+}
+DEFAULT_COST_SETS = ("hexl-vm", "kernels-vm")
+
+
+def unit_cost_set(spec) -> dict:
+    """A checked unit-cost set: a preset name (UNIT_COSTS), a dict, or the path of a JSON file
+    (eval --unit-costs FILE.json) holding one object, us per unit, e.g.
+        {"name": "c8a-auto", "label": "c8a.xlarge, NTRU_KERNELS=auto, profile of <commit> [M]", "backend": "ifma",
+         "c_tr": {"TWO_Q": 1.1, "CANON": 1.15}, "c_mac": {"IFMA52": 0.08}, "c_dec": 0.6, "c_move": 0.2,
+         "c_mono": 0.1, "c_mac1": 0.15, "c_move1": 0.9, "c_fixed": {"2048": 50.0}, "c_ks": {"2048": 5.0}}
+    Every key of UNIT_COST_KEYS is needed, unless "base" names a preset that supplies the missing ones.
+    "backend" (hexl, scalar, avx512 or ifma; default hexl) is the kernel back end the costs were measured
+    under: mac_plan() then picks the variant of c_tr / c_mac / c_mono / c_mac1 per layer type.  Keys starting
+    with "_" are comments; "name" defaults to the file name, "label" to the file's path."""
+    preset = isinstance(spec, str) and spec in UNIT_COSTS
+    if isinstance(spec, dict):
+        raw, origin = spec, str(spec.get("name", "unit costs"))
+    elif preset:
+        raw, origin = UNIT_COSTS[spec], spec
+    else:
+        try:
+            with open(spec, encoding="utf-8") as f:
+                raw = json.load(f)
+        except OSError as e:
+            raise InputError(f"unit costs {spec!r}: neither a preset ({', '.join(UNIT_COSTS)}) nor a readable JSON "
+                             f"file ({e.strerror or e})") from None
+        except ValueError as e:
+            raise InputError(f"unit costs {spec}: invalid JSON ({e})") from None
+        origin = str(spec)
+    if not isinstance(raw, dict):
+        raise InputError(f"unit costs {origin}: the JSON must hold one object")
+    meta = ("name", "label", "backend", "base")
+    unknown = [k for k in raw if k not in UNIT_COST_KEYS + meta and not str(k).startswith("_")]
+    if unknown:
+        raise InputError(f"unit costs {origin}: unknown key(s) {', '.join(map(repr, unknown))} (keys: "
+                         f"{', '.join(UNIT_COST_KEYS + meta)}; keys starting with '_' are comments)")
+    merged = {}
+    if "base" in raw:
+        if raw["base"] not in UNIT_COSTS:
+            raise InputError(f"unit costs {origin}: base {raw['base']!r} is not a preset ({', '.join(UNIT_COSTS)})")
+        merged.update(UNIT_COSTS[raw["base"]])
+    for k, v in raw.items():
+        if k == "base" or str(k).startswith("_"):
+            continue
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = {**merged[k], **v}   # the base's variants or n, then this object's (n compared as numbers below)
+        else:
+            merged[k] = v
+    name = str(raw.get("name") or (spec if preset else Path(origin).stem))
+    if raw.get("label"):
+        label = str(raw["label"])
+    else:
+        label = origin + (f" (the keys it leaves out from {raw['base']})" if "base" in raw else "")
+    backend = merged.get("backend", "hexl")
+    if backend not in BACKENDS:
+        raise InputError(f"unit costs {name}: backend {backend!r} is not one of {', '.join(BACKENDS)}")
+    missing = [k for k in UNIT_COST_KEYS if k not in merged]
+    if missing:
+        raise InputError(f"unit costs {name}: missing {', '.join(missing)} (or give \"base\": a preset)")
+
+    def number(key, v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise InputError(f"unit costs {name}: {key} must be a number >= 0 (us), not {v!r}")
+        return float(v)
+    out = dict(name=name, label=label, backend=backend)
+    for k in UNIT_COST_KEYS:
+        v = merged[k]
+        if not isinstance(v, dict):
+            out[k] = number(k, v)
+            continue
+        if not v:
+            raise InputError(f"unit costs {name}: {k} is an empty object")
+        if k in UNIT_COST_BY_N:
+            d = {}
+            for x, y in v.items():
+                try:
+                    nn = int(x)
+                except (TypeError, ValueError):
+                    nn = 0
+                if nn < 1:
+                    raise InputError(f"unit costs {name}: {k} is given per n: {x!r} is not a ring dimension")
+                d[nn] = number(f"{k}[{x}]", y)
+            out[k] = d
+        elif k in UNIT_COST_VARIANTS:
+            bad = [x for x in v if x not in UNIT_COST_VARIANTS[k]]
+            if bad:
+                raise InputError(f"unit costs {name}: {k} variant(s) {', '.join(map(repr, bad))}: "
+                                 f"allowed {', '.join(UNIT_COST_VARIANTS[k])}")
+            out[k] = {x: number(f"{k}[{x}]", y) for x, y in v.items()}
+        else:
+            raise InputError(f"unit costs {name}: {k} must be a number (variants: {', '.join(UNIT_COST_VARIANTS)}; "
+                             f"per n: {', '.join(UNIT_COST_BY_N)})")
+    return out
+
+
+def _unit(C: dict, key: str, variant) -> float:
+    """The unit cost `key` of set C for a variant (a forward mode, a MAC path, or n)."""
+    v = C[key]
+    if not isinstance(v, dict):
+        return v
+    if variant not in v:
+        what = f"n = {variant}" if key in UNIT_COST_BY_N else str(variant)
+        raise InputError(f"unit costs {C['name']}: {key} has no value for {what} (given: {', '.join(map(str, v))})")
+    return v[variant]
+
+
+def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_derived: bool = False) -> dict[str, float]:
+    """Cost per message in us, split into segments (design_stacka 4.4; the shared function of design_kernels 12
+    and plan 3.10).  Per key coefficient and source:
+        2-bit layer (K = 4 keys, L = L_Q rows)   L c_tr + c_dec + c_move + K' L c_mac, plus K c_mono in layer 0
+                                                 (K' = 3 with K_0 derived, as macs_per_msg)
+        odd 1-bit layer                          L c_tr + c_dec + c_move1 + L c_mac1
+    per message: h times their sum, plus the odd layer's ksk_aut steps (h 2^(l_pos-1) / n per message, each
+    L_aut c_tr + c_dec + c_move + L_aut c_mac1), c_fixed(n) and l_q c_ks(n) (the external key switch; at Q' in
+    raised mode).  c_tr is taken for the forward mode and c_mac / c_mono / c_mac1 for the MAC path that mac_plan()
+    gives each layer type under the set's back end.  Like macs_per_msg, it leaves out the merged-key products of
+    layer 0's wrapped sources (2 L per key coefficient).  Constant per-unit costs are an assumption [A].
+    unit_costs: a preset name, a dict or a JSON path (unit_cost_set).  Returns the segments of COST_SEGMENTS
+    and their "total".  Defined for the P2 blind rotation at N = 1024 (Stack A extends it to k = 3 / 4)."""
+    if scheme != "p2":
+        raise ValueError(f"the segment cost model is defined for the P2 blind rotation ('p2'), not {scheme!r}")
+    C = unit_cost_set(unit_costs)
+    if p.N != N_ACC:
+        raise InputError(f"the unit costs are per N = {N_ACC} transform and product; N = {p.N} has none")
+    plan = mac_plan(p, C["backend"], k0_derived=k0_derived)
+    a, b = p.layers
+    L, La, K = p.L_Q, p.L_aut, 4
+    Kp = K - 1 if k0_derived else K
+    tr = mac = dec = move = 0.0           # per key coefficient and source
+    for m in range(a):
+        path, fwd = plan["first" if m == 0 else "middle"]
+        tr += L * _unit(C, "c_tr", fwd)
+        mac += Kp * L * _unit(C, "c_mac", path) + (K * _unit(C, "c_mono", path) if m == 0 else 0.0)
+        dec += C["c_dec"]
+        move += C["c_move"]
+    if b:
+        path, fwd = plan["odd"]
+        tr += L * _unit(C, "c_tr", fwd)
+        mac += L * _unit(C, "c_mac1", path)
+        dec += C["c_dec"]
+        move += C["c_move1"]
+    seg = {"transforms": p.h * tr, "MAC": p.h * mac, "decomposition": p.h * dec, "move": p.h * move}
+    if b:                                 # the odd layer's ksk_aut steps: 2^(l_pos-1) wraps per key coefficient
+        w = p.h * 2 ** (p.l_pos - 1) / p.n
+        path, fwd = plan["aut"]
+        seg["transforms"] += w * La * _unit(C, "c_tr", fwd)
+        seg["MAC"] += w * La * _unit(C, "c_mac1", path)
+        seg["decomposition"] += w * C["c_dec"]
+        seg["move"] += w * C["c_move"]
+    seg["fixed"] = _unit(C, "c_fixed", p.n)
+    seg["external KS"] = p.l_q * _unit(C, "c_ks", p.n)
+    seg["total"] = sum(seg[s] for s in COST_SEGMENTS)
+    return seg
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +1917,21 @@ def _without(d: dict, keys) -> dict:
     return {k: v for k, v in d.items() if k not in keys}
 
 
-def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
+def eval_cost_segments(p: Params, sets, k0_derived: bool) -> list[dict]:
+    """eval --cost segments: per unit-cost set its segments (cost_segments), back end, plan and label."""
+    types = plan_layer_types(p)
+    out = []
+    for C in sets:
+        plan = mac_plan(p, C["backend"], k0_derived=k0_derived)
+        out.append(dict(name=C["name"], backend=C["backend"], label=C["label"],
+                        plan={t: list(plan[t]) for t in types},
+                        segments_us=cost_segments(p, "p2", C, k0_derived=k0_derived)))
+    return out
+
+
+def eval_dict(p: Params, show_p2: bool, kw: dict, kernels: str = "hexl", cost_segs: list | None = None) -> dict:
+    """The JSON of eval.  kernels (R4-2b, --kernels panel32) adds "kernels" and sizes_mib.bsk_stored, cost_segs
+    (--cost segments) adds "cost_segments"; with their defaults the JSON is the one of earlier rounds."""
     def kd(s):
         return s == "p2" and kw.get("k0_derived", False)
     models = ["paper", "corrected"] + (["p2"] if show_p2 else [])
@@ -1597,7 +1943,11 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
     def floor(r):   # R4-1: p_fail with the two-key switch at the floor sigma_e = 1
         f = replace(r, V_2k=two_key_variance(p.n, p.q, 1.0))
         return {"log2_pfail_sigma_e_1": f.log2_pfail, "log2_pfail_lut_sigma_e_1": f.log2_pfail_lut(1.0)}
-    return dict(
+    sizes = {"bsk": {s: bsk_bytes(p, s, kd(s)) / MIB for s in schemes}}
+    if kernels == "panel32":   # R4-2b: the BSK as the kernels store it (32-bit panels; P0-path keys, p2_last: rows)
+        sizes["bsk_stored"] = {s: bsk_bytes(p, s, kd(s), word_bytes=4) / MIB for s in schemes}
+    sizes |= {"ksk_aut": ksk_aut_bytes(p) / MIB, "ksk": ksk_bytes(p) / MIB}
+    d = dict(
         params=(asdict(p) if raised else _without(asdict(p), RAISED_PARAM_KEYS))
         | {"l_q": p.l_q, "L_Q": p.L_Q, "L_aut": p.L_aut, "R_pos": p.R} | ({"ks_mod": p.ks_mod} if raised else {}),
         warnings=p.warnings(),
@@ -1612,13 +1962,17 @@ def eval_dict(p: Params, show_p2: bool, kw: dict) -> dict:
                 "transforms": {s: transforms_per_msg(p, s) for s in schemes},
                 "macs": {s: macs_per_msg(p, s, kd(s)) for s in schemes},
                 "encv_per_coeff": {s: encv_per_coeff(p, s, kd(s)) for s in schemes}},
-        sizes_mib={"bsk": {s: bsk_bytes(p, s, kd(s)) / MIB for s in schemes}, "ksk_aut": ksk_aut_bytes(p) / MIB,
-                   "ksk": ksk_bytes(p) / MIB},
+        sizes_mib=sizes,
         cost_per_msg_CN={s: cost_per_msg(p, s, **({"odd_ksaut": kw.get("odd_ksaut", False)} if s == "p2" else {}))
                          for s in schemes if s != "legacy"},
         rejection={"p_acc": acc / tot, "delta": delta_bits(acc, tot),
                    "delta_without_last_term": delta_bits(acc_nl, tot)},
     )
+    if kernels != "hexl":
+        d["kernels"] = kernels
+    if cost_segs is not None:
+        d["cost_segments"] = cost_segs
+    return d
 
 
 def eval_claim(a, p: Params, res: dict) -> dict | None:
@@ -1637,10 +1991,17 @@ def eval_claim(a, p: Params, res: dict) -> dict | None:
 
 def cmd_eval(a) -> int:
     eval_build_model(a)              # validates --p-fail-claim before any output
+    if a.unit_costs and a.cost != "segments":
+        raise InputError("--unit-costs gives the unit costs of --cost segments")
+    if a.cost == "segments" and not a.p2:
+        raise InputError("--cost segments models the P2 blind rotation: add --p2")
     p = params_from_args(a)
     kw = dict(odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived)
+    segs = None                      # R4-2b: computed before any output (a bad unit-cost set exits 2 first)
+    if a.cost == "segments":
+        segs = eval_cost_segments(p, [unit_cost_set(x) for x in (a.unit_costs or DEFAULT_COST_SETS)], a.p2_k0_derived)
     if a.json:
-        d = eval_dict(p, a.p2, kw)
+        d = eval_dict(p, a.p2, kw, a.kernels, segs)
         claim = eval_claim(a, p, {m: noise(p, m, **(kw if m == "p2" else {})) for m in d["noise"]})
         json.dump(d | ({"claim": claim} if claim else {}), sys.stdout, indent=1)
         print()
@@ -1747,18 +2108,41 @@ def cmd_eval(a) -> int:
         ["length-N pointwise MACs", *[f"{macs_per_msg(p, s, kd(s)):,}" for s in schemes]],
         ["EncV per nonzero key coefficient", *[f"{encv_per_coeff(p, s, kd(s))}" for s in schemes]],
         ["BSK MiB (raw words)", *[f"{bsk_bytes(p, s, kd(s)) / MIB:.2f}" for s in schemes]],
+        *([["BSK MiB as stored (--kernels panel32)", *[f"{bsk_bytes(p, s, kd(s), word_bytes=4) / MIB:.2f}"
+                                                       for s in schemes]]] if a.kernels == "panel32" else []),
     ])
     print(f"ksk_aut: {ksk_aut_bytes(p) / 1024:.1f} KiB (L_aut={p.L_aut})   "
           + (f"KSK: {ksk_bytes(p) / MIB:.2f} MiB (N l_q n 4-byte words, l_q={p.l_q})" if not p.ks_qbits else
              f"KSK at Q': {ksk_bytes(p) / MIB:.2f} MiB (N l' n 4-byte words, l'={p.l_q})"))
+    if a.kernels == "panel32":       # R4-2b (spec A5, C4)
+        print("kernels panel32 (R4-2b): the P2 one-hot and merged keys are 32-bit panels (4-byte words); the keys of an "
+              "odd 1-bit layer (p2_last) and the P0-path keys (legacy, p0a) stay 8-byte Poly rows; the C++ BITID "
+              "size.bsk_bytes stays the raw 8-byte size under every back end")
+        if a.p2:
+            raw, st = bsk_bytes(p, "p2", a.p2_k0_derived), bsk_bytes(p, "p2", a.p2_k0_derived, word_bytes=4)
+            print(f"  P2 BSK as stored: {st:,} bytes = {st / MIB:.2f} MiB (raw 8-byte words: {raw:,} bytes = "
+                  f"{raw / MIB:.2f} MiB" + ("; the odd layer's EncV of each key coefficient as rows" if b2 else "")
+                  + ")")
 
-    print("\n-- cost model per message, units of C_N = N log2 N --")
-    rows = []
-    for s in [x for x in schemes if x != "legacy"]:
-        t = {k: v / p.n / ntt_cost(p.N) for k, v in
-             cost_terms(p, s, **({"odd_ksaut": a.p2_odd_ksaut} if s == "p2" else {})).items()}
-        rows.append([s] + [f"{x:,.2f}" for x in t.values()] + [f"{sum(t.values()):,.2f}"])
-    print_table(["scheme", *cost_terms(p).keys(), "total"], rows)
+    if segs is not None:             # R4-2b: --cost segments
+        print(f"\n-- segment cost model per message, us (P2: {a2} two-bit + {b2} one-bit layers, L_Q={p.L_Q}, "
+              f"l_q={p.l_q} KS digits" + (", K_0 derived" if a.p2_k0_derived else "") + "; design_stacka 4.4) --")
+        t0 = segs[0]["segments_us"]["total"]
+        rows = [[s] + [f"{x['segments_us'][s]:,.2f}" for x in segs] for s in COST_SEGMENTS + ("total",)]
+        rows.append([f"ratio to {segs[0]['name']}"]
+                    + [f"{x['segments_us']['total'] / t0:.3f}" if t0 > 0 else "-" for x in segs])
+        print_table(["segment", *[x["name"] for x in segs]], rows)
+        for x in segs:
+            print(f"{x['name']}: back end {x['backend']}; MAC path and forward mode per layer type: "
+                  + ", ".join(f"{t} {path} {mode}" for t, (path, mode) in x["plan"].items()) + f" | {x['label']}")
+    else:
+        print("\n-- cost model per message, units of C_N = N log2 N --")
+        rows = []
+        for s in [x for x in schemes if x != "legacy"]:
+            t = {k: v / p.n / ntt_cost(p.N) for k, v in
+                 cost_terms(p, s, **({"odd_ksaut": a.p2_odd_ksaut} if s == "p2" else {})).items()}
+            rows.append([s] + [f"{x:,.2f}" for x in t.values()] + [f"{sum(t.values()):,.2f}"])
+        print_table(["scheme", *cost_terms(p).keys(), "total"], rows)
 
     acc, acc_nl, tot = pacc(p.n, p.h, p.R)
     print(f"\n-- rejection sampling (exact) --\np_acc = {acc / tot:.6g}  delta = {delta_bits(acc, tot):.4f} bits  "
@@ -2558,6 +2942,7 @@ def cmd_selftest(a) -> int:
         expect(abs(c["main loop"] / n / ntt_cost(1024) - transforms_per_msg(paper_params(n), "p0a")) < 1e-9,
                f"n={n} cost-model main loop / (n C_N) == P0-A transforms per message")
     selftest_raised(expect)
+    selftest_kernels(expect)
     print(f"\n{len(fails)} failure(s)")
     return 1 if fails else 0
 
@@ -2663,6 +3048,158 @@ def selftest_raised(expect) -> None:
            "check(): the raised key switch needs two keys, a b of the table and q < Q' (n=8192, b=22 refused)")
 
 
+# R4-2b C++ cross-check values: BITID size.bsk_bytes of four configurations of the S3a bitid.sh golden (6acfae1,
+# FIXED_SEED=7; the parameter-derived 8-byte size, the same under every back end: spec C4), and the size of the same
+# BSK as the kernels store it (32-bit panels, the odd layer's p2_last as 8-byte rows: spec A5)
+BSK_CPP_CHECKS = {   # bitid.sh configuration: (n, accumulator widths (None: VAR8's), K_0 derived, bytes, panel bytes)
+    "2048_parity": (2048, (5, 5, 5, 5, 5), False, 50_872_320, 25_436_160),
+    "8192_parity": (8192, None, False, 29_818_880, 15_335_424),
+    "2048_var8_p2_k0": (2048, None, True, 34_668_544, 17_334_272),
+    "8192_var8_p2_k0": (8192, None, True, 25_559_040, 13_205_504),
+}
+
+
+def parity_point(n: int) -> Params:
+    """docs/COMPARISON.md's 2-bit parity configurations (bitid.sh's <n>_parity rows): VAR8, P2, p = 4;
+    n=2048 L5 + KS(4,8,4), n=4096 L5 + KS(8,5,6), n=8192 L4 + KS(8,6,5)."""
+    widths, (B, drop) = {2048: ((5,) * 5, (4, 4)), 4096: ((5,) * 5, SHORT_KS[4096]), 8192: (None, (8, 5))}[n]
+    return replace(p1_params(n, 8.0, widths=widths), name=f"parity n={n}", Bq=B, drop_q=drop, msg_bits=2)
+
+
+def selftest_kernels(expect) -> None:
+    """R4-2b checks of selftest: the BSK with 32-bit panels against the C++ golden, the MAC plan's choices and
+    its boundaries (spec B2), and the segment cost model against design_stacka 4.4."""
+    def raises(fn):
+        try:
+            fn()
+        except ValueError:          # InputError included
+            return True
+        return False
+
+    def rel(x, y):
+        return abs(x - y) / abs(y)
+    # D1: BSK sizes
+    for cfg, (n, widths, kd, want8, want4) in BSK_CPP_CHECKS.items():
+        p = p1_params(n, 8.0, widths=widths)
+        got8, got4 = bsk_bytes(p, "p2", kd), bsk_bytes(p, "p2", kd, word_bytes=4)
+        expect(got8 == want8 and got4 == want4,
+               f"{cfg}: BSK {got8:,} B (== C++ BITID size.bsk_bytes of the S3a golden) = {got8 / MIB:.2f} MiB, "
+               f"as 32-bit panels {got4:,} B = {got4 / MIB:.3f} MiB")
+    p2048, p8192 = parity_point(2048), parity_point(8192)
+    s2048 = (bsk_bytes(p2048, "p2") / MIB, bsk_bytes(p2048, "p2", word_bytes=4) / MIB)
+    s8192 = (bsk_bytes(p8192, "p2") / MIB, bsk_bytes(p8192, "p2", word_bytes=4) / MIB)
+    expect((p2048.l_q, f"{s2048[0]:.2f}", f"{s2048[1]:.2f}") == (8, "48.52", "24.26"),
+           "n=2048 parity point (L5 + KS(4,8,4)): BSK 48.52 -> 24.26 MiB with 32-bit panels")
+    expect((p8192.l_q, f"{s8192[0]:.2f}", s8192[1], f"{s8192[1]:.2f}") == (6, "28.44", 14.625, "14.62"),
+           "n=8192 parity point (L4 + KS(8,6,5)): BSK 28.44 -> 14.625 MiB with panels (p2_last stays 8-byte rows; "
+           "printed 14.62 by %.2f in Python and C, 14.63 rounded half up), not the design's 14.22")
+    same = all(bsk_bytes(p, s, kd, word_bytes=4) == bsk_bytes(p, s, kd) for p in (p2048, p8192)
+               for s in ("legacy", "p0a") for kd in (False, True))
+    expect(same and 2 * bsk_bytes(p2048, "p2", word_bytes=4) == bsk_bytes(p2048, "p2")
+           and raises(lambda: bsk_bytes(p2048, "p2", word_bytes=2)) and raises(lambda: bsk_bytes(p2048, "p3")),
+           "word_bytes: the P0-path keys (legacy, p0a) stay 8-byte rows; without an odd layer panels halve the P2 BSK; "
+           "word_bytes 2 and an unknown scheme refused")
+    # B2: the MAC plan (block set, forward mode) per layer type
+    paper = replace(paper_params(2048), msg_bits=2)
+    f3 = replace(p1_params(2048, 8.0), Q=108_986_369, acc_widths=(7, 7, 7, 6), aut_widths=(7, 7, 7, 6))
+    u32e = replace(f3, Q=203_274_241, acc_widths=(7, 7, 7, 7), aut_widths=(7, 7, 7, 7))
+    l7 = replace(paper, acc_widths=(3, 3, 3, 3, 3, 3, 2), aut_widths=(3, 3, 3, 3, 3, 3, 2))
+    cases = (("n=2048 parity point (VAR8 L5)", p2048, "ifma", False, dict(first=("IFMA52", "TWO_Q"),
+                                                                           middle=("IFMA52", "TWO_Q"))),
+             ("n=8192 parity point (VAR8 L4, odd layer)", p8192, "ifma", False,
+              {t: ("IFMA52", "TWO_Q") for t in LAYER_TYPES}),
+             ("VAR8, K_0 derived", p2048, "ifma", True, dict(middle=("IFMA52", "TWO_Q"))),
+             ("paper Q (L5)", paper, "ifma", False, dict(first=("IFMA52", "RAW"), middle=("IFMA52", "RAW"))),
+             ("L7 row (paper Q, 3,3,3,3,3,3,2)", l7, "ifma", False, dict(middle=("IFMA52", "RAW"))),
+             ("F3 (Q = 108,986,369, 7,7,7,6)", f3, "ifma", False, dict(first=("U32", "RAW"), middle=("U32", "RAW"),
+                                                                       odd=("U32", "RAW"))),
+             ("F3, K_0 derived (RAW: output >= 2^62)", f3, "ifma", True, dict(middle=("U32", "TWO_Q"))),
+             ("U32 edge (Q = 203,274,241, 7,7,7,7; RAW scatter >= 2^63)", u32e, "ifma", False,
+              dict(first=("U32", "RAW"), middle=("U32", "TWO_Q"))),
+             ("VAR8 under avx512 (U32 + DoubleMullo)", p2048, "avx512", False, dict(middle=("U32", "RAW"))),
+             ("Q = 300,000,001 under avx512 (21 Q >= 2^32: HEXL's NTT, RAW = its factor 4; scatter 52 Q^2 >= 2^62)",
+              replace(u32e, Q=300_000_001), "avx512", False, dict(first=("U32", "RAW"), middle=("U32", "CANON"))),
+             ("hexl", p2048, "hexl", False, {t: ("HELPER", "CANON") for t in LAYER_TYPES}))
+    for label, p, be, kd, want in cases:
+        got = mac_plan(p, be, k0_derived=kd)
+        expect(all(got[t] == w for t, w in want.items()),
+               f"MAC plan, {label}, {be}: " + ", ".join(f"{t} {got[t][0]} {got[t][1]}" for t in want))
+    # B2 boundaries: IFMA52 RAW below 2^23.8 (21 Q^2 < 2^52), TWO_Q below 2^25.5 (2 Q^2 < 2^52), CANON below 2^26;
+    # U32 operands A Q <= 2^32 (RAW up to 204,522,252)
+    edges = []
+    for A, here, nxt in ((21, "RAW", "TWO_Q"), (2, "TWO_Q", "CANON"), (1, "CANON", None)):
+        Qb = math.isqrt(((1 << 52) - 1) // A)
+        at, above = mac_plan(replace(p2048, Q=Qb))["middle"], mac_plan(replace(p2048, Q=Qb + 1))["middle"]
+        edges.append(A * Qb * Qb < 1 << 52 <= A * (Qb + 1) ** 2 and at == ("IFMA52", here)
+                     and (above[0] == "U32" if nxt is None else above == ("IFMA52", nxt)))
+    Qu = (1 << 32) // 21
+    edges.append(block_bounds_ok("U32", Qu, "single", 2, 21) and not block_bounds_ok("U32", Qu + 1, "single", 2, 21))
+    q21, q2 = math.isqrt(((1 << 52) - 1) // 21), math.isqrt(((1 << 52) - 1) // 2)
+    expect(all(edges), f"MAC plan boundaries: IFMA52 RAW up to Q = {q21:,} (2^23.8), TWO_Q up to {q2:,} (2^25.5), "
+                       f"CANON up to 2^26 - 1, then U32; U32 RAW operands up to Q = {Qu:,}")
+    # D2: the segment cost model
+    R1, lq0 = _ROUND1_VM, {2048: (88.457, 7), 4096: (89.565, 8), 8192: (102.014, 4)}
+
+    def stacka(p):   # design_stacka 4.4 written out (its prototype's layer_cost, aut_cost, msg_cost), round-1 units
+        a, b = p.layers
+        one = p.L_Q * R1["c_tr"] + R1["c_dec"] + R1["c_move"] + 4 * p.L_Q * R1["c_mac"]
+        tail = p.L_Q * R1["c_tr"] + R1["c_dec"] + R1["c_move1"] + p.L_Q * R1["c_mac1"]
+        aut = p.h * 2 ** (p.l_pos - 1) / p.n * (p.L_aut * R1["c_tr"] + R1["c_dec"] + R1["c_move"]
+                                                + p.L_aut * R1["c_mac1"]) if b else 0.0
+        return p.h * (a * one + 4 * R1["c_mono"] + b * tail) + aut + lq0[p.n][0] + (p.l_q - lq0[p.n][1]) * R1["c_ks"][p.n]
+    pts = [p1_params(n, 8.0, L=L) for n in NS_DOC for L in (4, 5)] + [parity_point(n) for n in NS_DOC]
+    try:
+        pts += [raised_preset(n) for n in NS_DOC]
+    except (OSError, ValueError):
+        pass                        # Param.h unreadable: selftest_raised reports it
+    worst = max(rel(cost_segments(p, "p2", "hexl-vm")["total"], stacka(p)) for p in pts)
+    expect(worst < 1e-12, f"cost_segments(hexl-vm) == design_stacka 4.4's formula at {len(pts)} points (VAR8 L4/L5, the "
+                          f"parity points and the raised presets; max rel. diff {worst:.1e})")
+    t = cost_segments(p1_params(2048, 8.0), "p2", "hexl-vm")["total"]
+    expect(abs(t - 2761.6) < 0.5, f"hexl-vm reproduces the round-1 profile of n=2048 P2-VAR8 L4: {t:.1f} us per message "
+                                  "(measured 2761.6 [M-prev]; c_fixed was derived from it)")
+    ok = True
+    for p in (p2048, p8192, p1_params(4096, 8.0)):
+        for kd in (False, True):
+            s, a, b = cost_segments(p, "p2", "hexl-vm", k0_derived=kd), *p.layers
+            w = p.h * 2 ** (p.l_pos - 1) / p.n if b else 0.0
+            ok &= (rel(s["transforms"], (transforms_per_msg(p, "p2") + w * p.L_aut) * R1["c_tr"]) < 1e-12
+                   and rel(s["MAC"], (macs_per_msg(p, "p2", kd) - b * p.h * p.L_Q) * R1["c_mac"] + 4 * p.h * R1["c_mono"]
+                           + (b * p.h * p.L_Q + w * p.L_aut) * R1["c_mac1"]) < 1e-12
+                   and rel(s["total"], sum(s[x] for x in COST_SEGMENTS)) < 1e-12)
+    expect(ok, "segments: transforms = (transforms_per_msg + ksk_aut steps) c_tr, MAC = (macs_per_msg's products) c_mac "
+               "+ 4 h c_mono (+ single-key products c_mac1), total = their sum (K_0 stored and derived)")
+    ratios = []
+    for p in (p2048, p8192):
+        h, k = cost_segments(p, "p2", "hexl-vm"), cost_segments(p, "p2", "kernels-vm")
+        ratios.append((rel(k["transforms"], 0.95 * h["transforms"]) < 1e-12, k["total"] / h["total"]))
+    expect(all(r[0] and r[1] < 1 for r in ratios),
+           f"kernels-vm at the parity points: IFMA52 TWO_Q, transforms x0.95, total x{ratios[0][1]:.3f} (n=2048) / "
+           f"x{ratios[1][1]:.3f} (n=8192) of hexl-vm [Mod]")
+    same = all(cost_segments(p2048, "p2", unit_cost_set(json.loads(json.dumps(UNIT_COSTS[x]))))
+               == cost_segments(p2048, "p2", x) for x in UNIT_COSTS)
+    kv = UNIT_COSTS["kernels-vm"]
+    base = unit_cost_set({"name": "t", "base": "kernels-vm", "c_mac": {"IFMA52": 0.1}, "c_fixed": {"2048": 50.0}})
+    expect(same and base["backend"] == "ifma" and base["c_dec"] == kv["c_dec"]
+           and base["c_mac"] == dict(kv["c_mac"], IFMA52=0.1) and base["c_fixed"] == {**kv["c_fixed"], 2048: 50.0}
+           and rel(cost_segments(p2048, "p2", base)["MAC"], p2048.h * (16 * 5 * 0.1 + 4 * _unit(base, "c_mono", "IFMA52")))
+           < 1e-12,
+           "unit-cost sets: every preset through JSON (keys per n as strings) gives the same costs; \"base\" supplies "
+           "the keys, variants and n an object leaves out")
+    refused = [lambda: cost_segments(p2048, "p0a"), lambda: cost_segments(replace(p2048, N=2048), "p2"),
+               lambda: cost_segments(paper_params(1024), "p2"),
+               lambda: unit_cost_set({"c_tr": 1.0}), lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], c_tx=1.0)),
+               lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], backend="avx2")),
+               lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], c_dec={"CANON": 1.0})),
+               lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], c_tr={"LAZY": 1.0})),
+               lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], c_mac=-1.0)),
+               lambda: unit_cost_set(dict(UNIT_COSTS["hexl-vm"], c_ks={"x": 1.0})),
+               lambda: cost_segments(f3, "p2", dict(UNIT_COSTS["kernels-vm"], c_mac={"IFMA52": 0.07}))]
+    expect(all(raises(f) for f in refused),
+           "refused: a scheme other than p2, N != 1024, n without c_fixed, missing, unknown and invalid keys or "
+           "variants, a back end not known, a variant the plan needs (U32 at Q >= 2^26) missing")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -2716,6 +3253,15 @@ def build_parser() -> argparse.ArgumentParser:
                                                 "b = 22..30) under F; needs two keys; --Bq/--drop are then the gadget "
                                                 "at Q' (default: Param.h's default gadget)")
     e.add_argument("--v-F", type=float, help="R4-1: variance of the dense user key F (default 0.5)")
+    e.add_argument("--kernels", choices=KERNEL_LAYOUTS, default="hexl",
+                   help="R4-2b: the BSK as stored: hexl (8-byte Poly rows, default) or panel32 (the kernels' 32-bit "
+                        "key panels for the P2 one-hot and merged keys; p2_last and the P0-path keys stay rows)")
+    e.add_argument("--cost", choices=("transforms", "segments"), default="transforms",
+                   help="cost model: transforms (default: transforms in units of C_N) or segments (R4-2b: us per "
+                        "message per segment from unit costs, P2 only, needs --p2)")
+    e.add_argument("--unit-costs", action="append", metavar="NAME|FILE",
+                   help="unit-cost set of --cost segments (repeatable; ratios to the first): a preset ("
+                        + ", ".join(UNIT_COSTS) + ") or a JSON file; default " + " and ".join(DEFAULT_COST_SETS))
     e.add_argument("--json", action="store_true")
     e.set_defaults(func=cmd_eval)
 

@@ -9,6 +9,7 @@
 - P3-C 多位元 LUT：訊息在 Z_p（p = 2^k）時的雜訊、p_fail，以及各參數組需要的 external KS gadget（`lut`）
 - P3-A two-key：F → f_s 這次 key switch 的雜訊、它在 p_fail 裡的位置，以及各參數組能用的最大 σ_e（`twokey`）
 - R4-1 升高模數的 external key switch：accumulator 從 Q 換到 Q′、在 Q′ 用 F 做 key switch、再換到 q 的雜訊（`eval`／`lut`／`twokey` 的 `--ks-qbits`），以及新實例 S4 的 estimator 輸入（`estimator-inputs` 第 5 節）
+- R4-2 b 部分（kernel 的乘加）：kernel 實際存的 BSK 大小（32-bit 金鑰 panel，`eval --kernels panel32`）、kernel 的 MAC plan（每種層型用哪一組 block、哪個 forward 輸出模式），以及和 Stack A 共用的分段成本模型與單位成本（`eval --cost segments --unit-costs ...`）
 
 只用 Python 3 標準函式庫（3.13 測過），不需安裝套件。**本程式不估任何安全度**：β 和 λ0 一律要用原版 Sage script 跑。
 
@@ -40,7 +41,12 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
         -D KS_QBITS_OVERRIDE=27 --p2 --p2-odd-ksaut --msg-bits 2 --two-key --p-fail-claim -120   # n=8192 preset，Param.h 的預設 gadget
 python3 scripts/noise_model.py twokey --n 2048 --msg-bits 2 --ks-qbits 26 --Bq 64 --drop 8 --targets=-122,-120   # Q′ 上的 σ_e 上限
 python3 scripts/noise_model.py lut --msg-bits 2 --ks-qbits 27 --targets=-122   # Q′ 上需要的 gadget（two keys，σ_e = 1）
-python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉、R4-1 對 C++ 報表）
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
+        --widths 5,5,5,5,5 --Bq 4 --drop 4 --p2 --msg-bits 2 --kernels panel32   # R4-2b：BSK 存成 32-bit panel，48.52 → 24.26 MiB
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
+        --widths 5,5,5,5,5 --Bq 4 --drop 4 --p2 --msg-bits 2 --cost segments     # 分段成本模型：hexl-vm 和 kernels-vm
+python3 scripts/noise_model.py eval ... --p2 --cost segments --unit-costs hexl-vm --unit-costs c8a_auto.json   # 自己量的單位成本
+python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉、R4-1 對 C++ 報表、R4-2b 的大小與成本）
 ```
 
 `eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut；C++ 的 `include/NoiseModel.h` 一律這樣算，所以 n=8192 要加這個旗標才和程式的報表一致）和 `--p2-k0-derived`（K_0 不儲存、用到時推出：每層 6 個單位，每個 2-bit 層少存 1 個 EncV、少 L 個乘加）是文件沒有預設的選項；`lut`、`twokey` 也接受 `--p2-k0-derived`。
@@ -118,6 +124,85 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - 三個 preset 的 σ、σ_e（2^-122）、σ_e = 1 時的 p_fail、E_ms1、E_ms2 和兩個 E_ks 項，和 C++ 報表的 `BITID` 值相對誤差 < 10^-9（實際 ≤ 2·10^-16）。印出的位數：σ 4496.4／8736.2／25644.8，σ_e 4.97／15.40／43.82（2^-122）和 7.15／16.96／46.25（2^-120），KSK 的位元組數。
   - `-D KS_QBITS_OVERRIDE` 的讀法（補上預設 gadget），以及 `check()` 的三種拒絕。
 
+## R4-2 b 部分：kernel 存的金鑰大小、MAC plan、分段成本模型（`--kernels`、`--cost segments`、`--unit-costs`）
+
+對應 C++ 的 kernel back end（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 b 部分；design_kernels 12、design_stacka 4.4）。沒有這三個旗標時，`eval`（含 `--json`）、`tables`、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 f6a6426 逐字相同；`selftest` 多了本節最後列的檢查。
+
+**`--kernels hexl|panel32`：BSK 實際存的大小。**
+- `hexl`（預設）：每個金鑰都是 8-byte 的 `Poly` 列，就是原本的「BSK MiB (raw words)」，也是 C++ 的 `BITID size.bsk_bytes`。後者由參數算出，每個 back end 都相同，所以 R4-2 b 部分沒有新增也沒有改動任何 `BITID` 行。
+- `panel32`：kernel 的 back end（ifma、avx512、scalar）把 P2 的 one-hot 和合併金鑰打包成 32-bit 的 panel（`kern::KeyPanel`，每個值都 < Q < 2^32），這一部分減半。奇數 1-bit 層的金鑰（`p2_last`）和 P0 路徑的金鑰（`bsk_sgn`、`bsk_pos`，也就是 legacy、p0a 兩欄；`ksk_aut`）在每個 back end 都還是 8-byte 列（single block 直接讀 `Poly` 列），所以有奇數層時不是剛好一半。
+- 輸出：counts 表多一列 `BSK MiB as stored (--kernels panel32)`，表下多一行說明，加 `--p2` 時再印 P2 BSK 的位元組數；`--json` 多 `"kernels": "panel32"` 和 `sizes_mib.bsk_stored`。
+- 程式：`bsk_bytes(p, scheme, k0_derived=False, word_bytes=8)`；`word_bytes=4` 是 panel 的大小，只改 2-bit 層那一部分。
+- 數字：n=2048 對等設定（VAR8 L5 + KS(4,8,4)）48.52 → 24.26 MiB（50,872,320 → 25,436,160 byte）；n=8192 對等設定（L4 + KS(8,6,5)）28.44 → 14.625 MiB（29,818,880 → 15,335,424 byte）。14.625 剛好在兩個百分位的中間，`%.2f` 在 Python 和 C 都印 14.62（取偶數）；設計文件的 14.22 假設 `p2_last` 也打包。
+- 這是模型算的大小；C++ 報表的 sizes 行和 `measure_amortized` 印實際存的位元組數，兩邊要一致。
+
+**MAC plan：`mac_plan(p, backend, k0_derived=False)`。** 每種 P2 層型用哪一組 block、讀的 digit 列用哪個 forward 輸出模式。規則和 C++ 的 `kern::plan_mac` 相同：依 back end 的順序找 block 組（ifma：IFMA52，再 U32，都配 Split52；avx512：U32 配 DoubleMullo；scalar：SCALAR），每一組從最寬鬆的模式（RAW、TWO_Q、CANON）試起，取第一個讓每個乘積和每個和都在上限內的組合（`block_bounds_ok`：和 `include/kernels/Bounds.h`、`kern::block_verdicts` 相同的整數不等式）。都不成立時用參照的程式（HELPER，digit 列 CANON）；`hexl` 每種層型都是 HELPER。
+- 層型：`first`（第一層，split block，K = 4、D = L_Q）、`middle`（m ≥ 1 的 2-bit 層，scatter，K_0 存的或推出的）、`odd`（奇數 1-bit 層，single 加加數）、`aut`（奇數層的 ksk_aut 步驟，single）。single 用最長的 gadget D = max(L_Q, L_aut) 檢查；2-bit 層另外檢查 seam（fix-up 用 `LazyReducer` 加 head 和 tail：輸出 < 2^62）。
+- digit 列的上限 A（以 Q 為單位）：NTT engine（ifma 的 IFMA52、avx512 的 U32；要 21Q < 2^β，β = 52／32）給 RAW 21、TWO_Q 2、CANON 1；HEXL 的 NTT（scalar，或 engine 在這個 Q 被拒絕）給 RAW 4（HEXL 的 output factor 4）和 CANON。
+- 結果（`selftest` 檢查）：
+
+| Q | 設定 | ifma | avx512 |
+| --- | --- | --- | --- |
+| 925,697（論文），L5；L7 列 3,3,3,3,3,3,2 | | IFMA52 RAW | |
+| 25,417,729（VAR8，2^24.6），L4／L5 | 對等設定、preset | 每種層型 IFMA52 TWO_Q（K_0 推出時也是） | U32 RAW |
+| 108,986,369（2^26.7），7,7,7,6 | critique F3 | U32 RAW；K_0 推出時 middle U32 TWO_Q（RAW 的輸出 ≥ 2^62） | |
+| 203,274,241，7,7,7,7 | U32 的邊界 | first U32 RAW、middle U32 TWO_Q（RAW 的 scatter ≥ 2^63） | |
+| 300,000,001，7,7,7,7 | | | 21Q ≥ 2^32：HEXL 的 NTT；first U32 RAW（A = 4）、middle U32 CANON |
+
+- 邊界：IFMA52 的 RAW 到 Q = 14,644,354（2^23.8）、TWO_Q 到 47,453,132（2^25.5）、CANON 到 2^26 − 1，之後是 U32；U32 RAW 的運算元到 204,522,252（21Q ≤ 2^32）。
+- 這是模型。C++ 的 plan 印在報表的 `kernels:` 行，兩邊應該一致；不一致時以 C++ 為準，這裡跟著改。
+
+**分段成本模型：`cost_segments(p, scheme, unit_costs, k0_derived=False)`。** 每個 message 的時間（µs），拆成 profile 報表的段：transforms、MAC、decomposition、move、fixed、external KS，以及 total。這是和 Stack A（item 3）共用的函式（design_stacka 4.4；Stack A 會把它擴到 k = 3／4 的層）；現在只定義 P2（`scheme="p2"`）、N = 1024。只算 transform、以 C_N 為單位的 `cost_terms`（`tables` 用它）不變。
+
+```
+每個金鑰係數、每個 source：
+  2-bit 層（K = 4、L = L_Q 列）：L c_tr + c_dec + c_move  + K′ L c_mac，第一層再加 K c_mono   （K′ = 3：K_0 推出）
+  奇數 1-bit 層：               L c_tr + c_dec + c_move1 + L c_mac1
+每個 message：h × 上面的和
+  + 奇數層的 ksk_aut 步驟：每個 message h 2^(ℓ_pos−1)/n 次，每次 L_aut c_tr + c_dec + c_move + L_aut c_mac1
+  + c_fixed(n) + ℓ_q c_ks(n)          （升高模式的 ℓ_q 是 Q′ 上的 ℓ′）
+```
+
+- c_tr 依那種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑取值（上面的 plan，用這組單位成本的 back end）。和 `macs_per_msg` 一樣，不算第一層繞回的 source 的合併金鑰乘積（每個金鑰係數 2L 個）。每個單位的成本固定不變是假設 [A]；D 不在 2..8 時 block 跑通用的 body（較慢），模型不反映。
+- 單位成本的鍵（design_stacka 4.4 的鍵；µs）：
+
+| 鍵 | 一個單位 | 可以分開給的值 | profile 報表裡的段 |
+| --- | --- | --- | --- |
+| `c_tr` | 一次 N 點 transform（forward 或 inverse） | forward 模式：`RAW`、`TWO_Q`、`CANON` | transform |
+| `c_mac` | 2-bit 層一個長度 N 的金鑰列 × 運算元列（含它分攤的取模） | MAC 路徑：`IFMA52`、`U32`、`SCALAR`、`HELPER` | pointwise mult-acc |
+| `c_dec` | 一次 gadget 分解 | — | digit decomposition |
+| `c_move` | 2-bit 層一個 source 的移動（旋轉、automorphism、單項式、複製） | — | rotation / move |
+| `c_mono` | 第一層的一個單項式乘積（每個 source K 個） | MAC 路徑 | pointwise mult-acc |
+| `c_mac1` | single key 的一個乘積（奇數層和它的 ksk_aut 步驟） | MAC 路徑 | pointwise mult-acc |
+| `c_move1` | 奇數層一個 source 的移動（acc_{j−rot} − acc_j） | — | rotation / move |
+| `c_fixed` | 每個 message 在各層之外的時間（最後的 inverse、modulus switch、轉換、迴圈），不含 external KS 的 digit | n | 其餘 |
+| `c_ks` | external KS 的一個 digit（每個 message） | n | extKS（by stage） |
+
+- Preset（`UNIT_COSTS`）：
+  - `hexl-vm`（back end hexl）：design_stacka 4.4 的值，第一輪 P2-VAR8 的 profile（開發 VM），在 R4-5 把工作區對齊到 64 byte 之前量的（pre-alignment；對齊之後 VM 上快約 ×1.15）[M-prev]：c_tr 2.079、c_mac = c_mono 0.2988、c_dec 0.822、c_move 0.309、c_mac1 0.40、c_move1 1.25；c_ks 2.0／2.0／3.5，c_fixed 74.457／73.565／88.014（n = 2048／4096／8192）。design_stacka 的 c_fixed(n) 是在 ℓ_q0 = 7／8／4 量的 88.457／89.565／102.014，這裡扣掉 ℓ_q0·c_ks，總和相同。n=2048 P2-VAR8 L4 算出 2761.5 µs，第一輪量到 2761.6（c_fixed 就是用它推出的）。
+  - `kernels-vm`（back end ifma）[Mod]：第一輪的值乘上係數。transform：CANON ×0.97、TWO_Q ×0.95、RAW ×0.91（in situ 量的，`docs/IMPROVEMENTS.md` R4-2 第一部分的「VM 計時」[M]；不是設計熱微基準的 ×0.87–0.91）。乘加：2-bit 層 IFMA52 ×0.235、U32 ×0.305，single key 和單項式 ×0.45／×0.51，都是 design_kernels 9.1 範圍的中點，熱的微基準（R4-2 b 部分「In situ 的乘加」：中間層的 block 在 in situ 是參照的 ×0.275／×0.402）。move ×0.9（design_stacka 4.4 [A]）。HELPER、分解、c_move1、c_fixed、c_ks ×1。結果：三個對等設定 ×0.711／×0.712／×0.747，三個 preset ×0.715／×0.717／×0.746（n = 2048／4096／8192）[Mod]。
+  - R4-2 b 部分的計時階段會用它自己的 ABAB profile 換掉這兩組（依次數推出每個單位的成本）。
+- `eval --p2 --cost segments [--unit-costs X ...]`：取代原本以 C_N 為單位的成本表。印一張每段一列、每組單位成本一欄的表，最後一列是和第一組的比值；表下每組一行，寫出 back end、每種層型的 MAC 路徑和 forward 模式、這組的來源說明。`--unit-costs` 可以重複，預設 `hexl-vm` 和 `kernels-vm`；只能和 `--cost segments` 一起用，`--cost segments` 要 `--p2`。`--json` 多一個 `cost_segments` 陣列（每組：`name`、`backend`、`label`、`plan`、`segments_us`）。
+- `--unit-costs FILE.json`：一個 JSON 物件，例如
+
+```json
+{"_comment": "c8a.xlarge, NTRU_KERNELS=auto, profile build at commit X, n=2048 parity row",
+ "name": "c8a-auto", "label": "c8a.xlarge, auto (ifma), profile [M]", "backend": "ifma",
+ "c_tr": {"TWO_Q": 1.1}, "c_mac": {"IFMA52": 0.08}, "c_mono": {"IFMA52": 0.08}, "c_dec": 0.6, "c_move": 0.2,
+ "base": "kernels-vm", "c_fixed": {"2048": 50.0}, "c_ks": {"2048": 5.0}}
+```
+
+  - 每個鍵都要給，或用 `"base"` 指定一個 preset 補上沒給的鍵（上例的 c_mac1、c_move1 和其他模式、其他 n 的值）。`"backend"`（hexl、scalar、avx512、ifma；預設 hexl，用 `"base"` 時是那個 preset 的）是量的時候的 back end，決定每種層型取哪個變體；`"name"` 預設檔名，`"label"` 預設路徑；`_` 開頭的鍵是註解；依 n 給的鍵用字串（`"2048"`）。
+  - 鍵、值或變體名稱不對，plan 需要的變體沒給（例如 Q ≥ 2^26 要 `U32`），這個 n 沒有 c_fixed，N ≠ 1024 時：印一行錯誤，exit 2。
+- 從 profile 報表推出單位成本（給 c8a 的 JSON；`ENABLE_PROFILE` 的 n=2048 對等設定 build，同一個 binary 分別在 `NTRU_KERNELS=hexl` 和 `auto` 下跑）：
+  - 「one main-loop external product (sign or cmux), timed part」那幾行是每個 source、每一層的平均：c_tr = 它的 transform ÷ 每個 external product 的 transform 數（L_Q）；c_dec = decomposition；c_move = move；c_mac = mult-acc ÷ 每個 external product 的乘積數（acc 的 sign 和 cmux 兩列的 mult-acc ÷ external product 數；c_mono 取同一個值）。
+  - c_ks = by stage 的 extKS ÷ ℓ_q；c_fixed = total − timed part × 每個 message 的 external product 數 − extKS。
+  - c_mac1、c_move1 只有有奇數層的設定（n=8192）才量得到，其他時候用 preset 的值（`"base"`）。forward 模式看 `kernels:` 行；只量到一種模式時，`c_tr` 只給那一個（或直接給一個數）。
+- **`selftest` 新增的檢查：**
+  - `bsk_bytes`：6acfae1 的 bitid golden（`S3a_6acfae1.txt`）裡 `2048_parity`、`8192_parity`、`2048_var8_p2_k0`、`8192_var8_p2_k0` 的 `BITID size.bsk_bytes` 和 8-byte 的大小逐 byte 相同，panel 的大小 25,436,160、15,335,424、17,334,272、13,205,504 byte；48.52 → 24.26 MiB、28.44 → 14.625 MiB；P0 路徑的金鑰不受 `word_bytes` 影響；拒絕 `word_bytes` 2 和不認得的 scheme。
+  - `mac_plan`：上表每一格；IFMA52 的三個模式和 U32 運算元的邊界（邊界上成立、外一步不成立）。
+  - `cost_segments`：`hexl-vm` 和 design_stacka 4.4 的式子（照它的原型逐項寫出來）在 12 個設定上相同（相對差 < 10^-12）；n=2048 P2-VAR8 L4 的 2761.5 對第一輪的 2761.6；每段和次數一致（transforms = 主迴圈 transform 數 × c_tr 等，K_0 存的和推出的）；`kernels-vm` 在對等設定的 transform 是 ×0.95；每個 preset 經過 JSON 之後算出相同的成本，`"base"` 有效；不合法的輸入都被拒絕。
+
 ## `experiments/`
 
 第二輪報告引用的兩個研究用小程式，不在 CMake build 裡：
@@ -182,7 +267,7 @@ sh scripts/experiments/kernels/build_and_run.sh --hexl /opt/hexl > results_c8a.t
 
 ## 其他約定
 
-- 金鑰大小不含容器開銷。BSK 和 ksk_aut 用 8-byte word 計；external KSK 從 P3-B 起用 4-byte word 計（`tables` 和論文對照的那幾格仍用 8-byte）。論文的「MB」是 MiB，而且量測時含 `sizeof(Poly)` 與 vector 開銷，約多 1%。P2 表的 BSK（約 39／34／29）等於論文實測 BSK × EncV 比 × 4/5；原始字數是 38.81／34.00／28.44 MiB。
+- 金鑰大小不含容器開銷。BSK 和 ksk_aut 用 8-byte word 計（`eval --kernels panel32` 另外印 kernel 存的 32-bit panel 大小，見「R4-2 b 部分」）；external KSK 從 P3-B 起用 4-byte word 計（`tables` 和論文對照的那幾格仍用 8-byte）。論文的「MB」是 MiB，而且量測時含 `sizeof(Poly)` 與 vector 開銷，約多 1%。P2 表的 BSK（約 39／34／29）等於論文實測 BSK × EncV 比 × 4/5；原始字數是 38.81／34.00／28.44 MiB。
 - P2 的逐點乘加取 h(4·L_Q·a + L_Q·b)。L_Q = 4 時就是文件的 h(16a + L_Q·b)。
 - P1/P2 的 automorphism gadget 預設等於 accumulator gadget。例外是 `tables` 的 P1 表中現況那組（ς²=0.5），用論文的 aut gadget（見上一節）。
 - δ = −log2 p_acc 由大整數計算。p_acc > 1/2 時，用整數算出 (total − count)/total，再取 −log1p(−x)/ln 2，所以 p_acc 很接近 1 時也不會因相消而失準。
