@@ -208,17 +208,32 @@ inline void test_gadget_kinds(AmortizedScheme& scheme)
     check(!throws_with([&]{ helper::gadget_decomposition(dec, Poly(n, q), ks); }, ""),
           "gadget_decomposition takes the APPROX_KS gadget");
 
-    Gadget acc = gQ;   // no APPROX_ACC gadget is built yet: relabel a copy to check the refusals
-    acc.kind = Gadget::APPROX_ACC;
+    // R4-3: a copy of gadget_Q relabelled APPROX_ACC keeps drop 0 and would decompose with W = 0 (wrong digits, no
+    // error): gadget_decompose_raw's field check refuses it. A real APPROX_ACC gadget (init_gadget_widths with W > 0,
+    // here A4 = gadget_tag('A', 4, Q)) is decomposed from j0 = 0 only.
+    Gadget relabelled = gQ;
+    relabelled.kind = Gadget::APPROX_ACC;
+    const Gadget acc = helper::gadget_tag('A', 4, Q);
     std::vector<Poly> vec = create_poly_vector(acc.L, N, Q);
-    std::vector<uint64_t> raw_acc(acc.L*N), tmp_acc(N), src_acc(N, 1);
+    std::vector<uint64_t> raw_acc(std::max(gQ.L, acc.L)*N), tmp_acc(N), src_acc(N, 1);
+    const std::string relabelled_msg = "APPROX_ACC gadget " + helper::gadget_str(relabelled) + ": not an approximate "
+                                       "accumulator gadget as init_gadget_widths(widths, mod, W) builds it";
+    const std::string j0_msg = "APPROX_ACC gadget " + helper::gadget_str(acc) + ": an approximate accumulator gadget "
+                               "decomposes from digit j0 = 0";
+    check(throws_with([&]{ helper::gadget_decompose_raw_check(relabelled); }, relabelled_msg.c_str())
+          && throws_with([&]{ helper::gadget_decompose_raw(raw_acc.data(), src_acc.data(), N, Q, relabelled, 0, tmp_acc.data()); },
+                         relabelled_msg.c_str()),
+          "a copy of gadget_Q relabelled APPROX_ACC (drop 0) is refused by gadget_decompose_raw's field check, which names it");
+    check(!throws_with([&]{ helper::gadget_decompose_raw_check(acc); }, "")
+          && !throws_with([&]{ helper::gadget_decompose_raw(raw_acc.data(), src_acc.data(), N, Q, acc, 0, tmp_acc.data()); }, "")
+          && throws_with([&]{ helper::gadget_decompose_raw(raw_acc.data(), src_acc.data(), N, Q, acc, 1, tmp_acc.data()); },
+                         j0_msg.c_str())
+          && acc.kind==Gadget::APPROX_ACC && acc.rows()==acc.L && acc.j0()==0 && acc.fwd()==acc.L,
+          "APPROX_ACC (init_gadget_widths with W > 0): gadget_decompose_raw takes it with j0 = 0 and refuses j0 = 1; all "
+          "kept digits forward-transformed");
     check(throws_with([&]{ helper::gadget_decomposition(vec, Poly(N, Q), acc); }, "APPROX_ACC gadget")
-          && throws_with([&]{ AmortizedScheme::fold_key(vec, acc, Q, true); }, "APPROX_ACC gadget")
-          && throws_with([&]{ helper::gadget_decompose_raw(raw_acc.data(), src_acc.data(), N, Q, acc, 0, tmp_acc.data()); },
-                         "APPROX_ACC gadget")
-          && acc.j0()==0 && acc.fwd()==acc.L,
-          "APPROX_ACC: refused by gadget_decomposition and fold_key, and by gadget_decompose_raw until its mean-zero "
-          "rounding exists; all L digits forward-transformed");
+          && throws_with([&]{ AmortizedScheme::fold_key(vec, acc, Q, true); }, "APPROX_ACC gadget"),
+          "APPROX_ACC: refused by gadget_decomposition and fold_key, which name it");
 
     // widths that do not cover log2 Q: the error names the CMake option
     AmortizedScheme t;
@@ -4370,6 +4385,245 @@ inline void test_seed()
 #endif
 }
 
+//---------------------------
+//   R4-3 (Stack A): the approximate accumulator gadget
+//---------------------------
+
+namespace approx {
+
+// every field of two gadgets equal
+inline bool same_gadget(const helper::Gadget& a, const helper::Gadget& b) {
+    return a.mat==b.mat && a.base==b.base && a.L==b.L && a.logb==b.logb && a.mask==b.mask && a.thres==b.thres
+        && a.offmod==b.offmod && a.drop==b.drop && a.width==b.width && a.shift==b.shift && a.kind==b.kind;
+}
+
+// the offset O = 2^(W-1) + sum_j 2^(w_j-1) 2^s_j mod `mod` and the shifts s_j = W + sum_{i<j} w_i of an APPROX_ACC
+// gadget, from its dropped bits and kept widths only (design_stacka 2.1), not from its offmod / shift fields
+inline uint64_t offset_mod(const helper::Gadget& g, uint64_t mod, std::vector<uint32_t>* shifts = nullptr) {
+    uint64_t O = uint64_t(1) << (g.drop-1), pos = g.drop;
+    if( shifts ) shifts->clear();
+    for( uint32_t w : g.width ) {
+        if( shifts ) shifts->push_back(static_cast<uint32_t>(pos));
+        O += (uint64_t(1) << (w-1)) << pos;
+        pos += w;
+    }
+    return O % mod;
+}
+
+// what check_digits() found for one gadget
+struct DigitStats {
+    size_t values = 0, ties = 0;      // residues checked; ties among them (x + O = 0 mod 2^W)
+    bool range = true;                // every digit a residue in [-2^(w_j-1), 2^(w_j-1))
+    bool bound = true;                // |eps| <= 2^(W-1)
+    bool tie_iff = true;              // |eps| = 2^(W-1) for the ties and only for them
+    bool tie_even = true;             // a tie leaves an even kept part
+    bool kept = true;                 // the kept part is floor(t / 2^W) (minus one for a tie with it odd)
+    double s1 = 0, s2 = 0;            // sum eps and eps^2 over the uniform sample
+    size_t count = 0;
+};
+
+// T1: the L kept digits d_j of the residues xs by gadget_decompose_raw (APPROX_ACC gadget g, modulus mod, j0 = 0),
+// against design_stacka 2.1 with O and s_j recomputed here: x = sum_j 2^s_j d_j + eps (mod mod) with |eps| <=
+// 2^(W-1); the kept part T = sum_j (d_j + 2^(w_j-1)) 2^(s_j-W) is floor(t / 2^W) for t = (x + O) mod `mod`, minus
+// one for a tie (t = 0 mod 2^W) with floor(t / 2^W) odd, so a tie ends at an even T and |eps| = 2^(W-1), and no
+// other residue reaches |eps| = 2^(W-1). The first n_stat residues are the uniform sample of the moments of eps.
+inline void check_digits(const helper::Gadget& g, uint64_t mod, const std::vector<uint64_t>& xs, size_t n_stat, DigitStats& st)
+{
+    const size_t L = g.L;
+    const uint64_t W = g.drop, low = (uint64_t(1) << W) - 1;
+    const int64_t M = int64_t(1) << (W-1), smod = static_cast<int64_t>(mod);
+    std::vector<uint32_t> s;
+    const uint64_t Om = offset_mod(g, mod, &s);
+    const size_t chunk = size_t(1) << 15;
+    std::vector<uint64_t> out(L*chunk), tmp(chunk);
+    for( size_t i0=0; i0<xs.size(); i0+=chunk ) {
+        const size_t len = std::min(chunk, xs.size()-i0);
+        helper::gadget_decompose_raw(out.data(), xs.data()+i0, len, mod, g, 0, tmp.data());
+        for( size_t k=0; k<len; k++ ) {
+            const uint64_t x = xs[i0+k];
+            bool in_range = true;
+            int64_t sum = 0;   // sum_j 2^s_j d_j: below 2^62 in magnitude for digits in range
+            uint64_t T = 0;
+            for( size_t j=0; j<L; j++ ) {
+                const uint64_t r = out[j*len+k];
+                const int64_t d = (r>mod/2) ? static_cast<int64_t>(r)-smod : static_cast<int64_t>(r);
+                const int64_t h = int64_t(1) << (g.width[j]-1);
+                in_range = r<mod && d>=-h && d<h;
+                if( !in_range ) break;
+                sum += d*(int64_t(1) << s[j]);
+                T += static_cast<uint64_t>(d+h) << (s[j]-W);
+            }
+            st.range &= in_range;
+            if( !in_range ) continue;
+            int64_t e = (static_cast<int64_t>(x) - sum) % smod;   // eps, centred
+            if( e<0 ) e += smod;
+            if( e>smod/2 ) e -= smod;
+            uint64_t t = x + Om;
+            t -= (t>=mod) ? mod : 0;
+            const bool tie = (t & low)==0;
+            st.bound    &= (e>=-M && e<=M);
+            st.tie_iff  &= (tie==(e==M || e==-M));
+            st.tie_even &= (!tie || (T & 1)==0);
+            st.kept     &= (T==(t >> W) - (tie ? ((t >> W) & 1) : 0));
+            st.ties     += tie ? 1 : 0;
+            if( i0+k<n_stat ) { st.s1 += static_cast<double>(e); st.s2 += static_cast<double>(e)*static_cast<double>(e); st.count++; }
+        }
+        st.values += len;
+    }
+}
+
+}  // namespace approx
+
+// T1 [approx] (spec S4 3.A, 4.1): APPROX_ACC gadgets A3..A6 at the build's Q and at 108,986,369 / 203,274,241 (the F3
+// and U32 edge moduli), ACC_DROP_BITS's form of gadget_Q and the most kept digits (15): 4M uniform residues, the edge
+// values (0, 1, 2, Q-1, Q-2, Q/2, the rounding boundaries x = k 2^W - O + {-1, 0, 1} and x = k 2^W + {-1, 0, 1}) and
+// every tie (all t = k 2^W < Q): digits in range, x = sum_j g_j d_j + eps (mod Q) with |eps| <= 2^(W-1), the ties (and
+// only they) at |eps| = 2^(W-1) with an even kept part; |mean eps| < 4 sigma / sqrt(count) and E[eps^2] / gamma2(W) in
+// [0.99, 1.01]. Then the construction errors (W = 0 is the exact gadget, W >= bit_width(Q-1), w = 0, coverage, 62
+// bits, D + 1 > kMaxTerms), balanced_widths and gadget_tag, and the consumers that refuse APPROX_ACC.
+inline void test_approx_decomposition(const AmortizedScheme& scheme)
+{
+    printf("  [approx] T1: approximate accumulator gadgets: mean-zero rounding (ties to even), digits, construction errors, "
+           "refusals\n");
+    using helper::Gadget;
+    char msg[512];
+
+    // balanced widths (the twin of noise_model.balanced_widths) at the three moduli of the test matrix
+    struct Bal { uint64_t mod; size_t L; std::vector<uint32_t> w; };
+    const Bal bal[] = { {25417729, 3, {9,8,8}},    {25417729, 4, {7,6,6,6}},    {25417729, 5, {5,5,5,5,5}},    {25417729, 6, {5,4,4,4,4,4}},
+                        {108986369, 3, {9,9,9}},   {108986369, 4, {7,7,7,6}},   {108986369, 5, {6,6,5,5,5}},   {108986369, 6, {5,5,5,4,4,4}},
+                        {203274241, 3, {10,9,9}},  {203274241, 4, {7,7,7,7}},   {203274241, 5, {6,6,6,5,5}},   {203274241, 6, {5,5,5,5,4,4}} };
+    bool bal_ok = true;
+    for( const auto& b : bal ) bal_ok &= (helper::balanced_widths(b.mod, b.L)==b.w);
+    check(bal_ok, "balanced_widths: L = 3..6 at Q = 25,417,729 / 108,986,369 / 203,274,241 (e.g. 7,6,6,6 at VAR8, L = 4)");
+
+    // the fields of A4 and E4 at VAR8's Q
+    {
+        const uint64_t Q8 = 25417729;
+        const Gadget a = helper::gadget_tag('A', 4, Q8), e = helper::gadget_tag('E', 4, Q8);
+        const bool a_ok = a.kind==Gadget::APPROX_ACC && a.drop==7 && a.L==3 && a.width==std::vector<uint32_t>{6,6,6}
+            && a.shift==std::vector<uint32_t>{7,13,19} && a.mat==std::vector<uint64_t>{1ULL<<7, 1ULL<<13, 1ULL<<19}
+            && a.offmod==((1ULL<<6) + (32ULL<<7) + (32ULL<<13) + (32ULL<<19)) % Q8
+            && a.base==0 && a.logb==0 && a.mask==0 && a.thres==0 && a.rows()==3 && a.j0()==0 && a.fwd()==3
+            && helper::gadget_str(a)=="{~7|6,6,6}" && helper::gadget_name(a)=="APPROX_ACC gadget {~7|6,6,6}";
+        const bool e_ok = approx::same_gadget(e, helper::init_gadget_widths({7,6,6,6}, Q8)) && e.kind==Gadget::EXACT
+            && helper::gadget_str(e)=="{7,6,6,6}" && e.rows()==4 && e.j0()==1 && e.fwd()==3;
+        check(a_ok && e_ok, "VAR8: A4 = {~7|6,6,6} (drop 7, shifts 7,13,19, offset 2^6 + sum_j 2^(w_j-1) 2^s_j, base 0; 3 rows, "
+              "3 forward NTTs; named \"APPROX_ACC gadget {~7|6,6,6}\"); E4 = init_gadget_widths({7,6,6,6}) (EXACT, \"{7,6,6,6}\")");
+    }
+
+    // the gadgets whose digits are checked
+    struct Case { std::string name; Gadget g; uint64_t mod; size_t n_stat; };
+    std::vector<Case> cases;
+    std::vector<uint64_t> mods = { Q };
+    for( uint64_t m : { uint64_t(108986369), uint64_t(203274241) } ) if( m!=Q ) mods.push_back(m);
+    for( uint64_t m : mods ) {
+        for( size_t L=3; L<=6; L++ ) cases.push_back({ "A" + std::to_string(L), helper::gadget_tag('A', L, m), m, size_t(1) << 22 });
+    }
+    const Gadget& gQ = scheme.gadget_Q;
+    if( gQ.L>=2 ) {
+        cases.push_back({ "ACC_DROP_BITS=" + std::to_string(gQ.width[0]) + " form of gadget_Q " + helper::gadget_str(gQ),
+                          helper::init_gadget_widths(std::vector<uint32_t>(gQ.width.begin()+1, gQ.width.end()), Q, gQ.width[0]),
+                          Q, size_t(1) << 22 });
+    } else {
+        printf("    skip: gadget_Q %s has one digit: ACC_DROP_BITS has no form at this build's gadget\n", helper::gadget_str(gQ).c_str());
+    }
+    const uint32_t B = static_cast<uint32_t>(std::bit_width(Q-1));
+    if( B>=16 ) {
+        cases.push_back({ "15 kept digits of 1 bit", helper::init_gadget_widths(std::vector<uint32_t>(15, 1), Q, B-15), Q, size_t(1) << 20 });
+    }
+
+    std::mt19937_64 gen(29);
+    for( const auto& c : cases ) {
+        const Gadget& g = c.g;
+        const uint64_t m = c.mod, W = g.drop, top = (m-1) >> W;   // the ties t = k 2^W < m: k = 0..top
+        std::vector<uint32_t> s;
+        const uint64_t Om = approx::offset_mod(g, m, &s);
+        bool fields = g.kind==Gadget::APPROX_ACC && g.offmod==Om && g.shift==s && g.rows()==g.L && g.j0()==0 && g.fwd()==g.L;
+        for( size_t j=0; j<g.L && fields; j++ ) fields &= (g.mat[j]==(uint64_t(1) << s[j]));
+        std::vector<uint64_t> xs(c.n_stat);
+        for( auto& x : xs ) x = gen() % m;
+        for( uint64_t x : { uint64_t(0), uint64_t(1), uint64_t(2), m-1, m-2, m/2, m/2+1 } ) xs.push_back(x);
+        std::vector<uint64_t> ks = { 0, 1, 2, 3, top/2, top-1, top };
+        for( int i=0; i<57; i++ ) ks.push_back(gen() % (top+1));
+        for( uint64_t k : ks ) {
+            for( uint64_t d : { m-1, uint64_t(0), uint64_t(1) } ) {   // -1, 0, +1
+                const uint64_t t = ((k << W) + d) % m;
+                xs.push_back((t + m - Om) % m);   // (x + O) mod m = t: next to a rounding boundary
+                xs.push_back(t);                  // x = k 2^W + d
+            }
+        }
+        const size_t n_edges = xs.size() - c.n_stat;
+        for( uint64_t k=0; k<=top; k++ ) xs.push_back(((k << W) + m - Om) % m);   // every tie
+        approx::DigitStats st;
+        approx::check_digits(g, m, xs, c.n_stat, st);
+
+        snprintf(msg, sizeof(msg), "%s %s at Q=%lu: %zu residues (%zu uniform, %zu edge values, all %lu ties): fields, digits "
+                 "in range, |eps| <= 2^%lu, |eps| = 2^%lu exactly at the ties, ties to an even kept part",
+                 c.name.c_str(), helper::gadget_str(g).c_str(), m, st.values, c.n_stat, n_edges, top+1, W-1, W-1);
+        check(fields && st.range && st.bound && st.tie_iff && st.tie_even && st.kept && st.ties>=top+1 && st.values==xs.size(), msg);
+        const double n_s = static_cast<double>(st.count), mean = st.s1/n_s, ex2 = st.s2/n_s;
+        const double sd = std::sqrt(std::max(0.0, ex2 - mean*mean)), lim = 4.0*sd/std::sqrt(n_s), ratio = ex2/noise::gamma2(static_cast<uint32_t>(W));
+        snprintf(msg, sizeof(msg), "%s at Q=%lu, %zu uniform residues: mean eps %.4f (|mean| < 4 sigma/sqrt(n) = %.4f), "
+                 "E[eps^2]/gamma2(%lu) = %.5f (in [0.99, 1.01])", c.name.c_str(), m, st.count, mean, lim, W, ratio);
+        check(st.count==c.n_stat && std::fabs(mean)<lim && ratio>=0.99 && ratio<=1.01, msg);
+    }
+
+    // construction errors at the build's Q: each names the gadget (spec S4 3.A)
+    const std::vector<uint32_t> b4 = helper::balanced_widths(Q, 4);
+    check(approx::same_gadget(helper::init_gadget_widths(b4, Q, 0), helper::init_gadget_widths(b4, Q))
+          && helper::init_gadget_widths(b4, Q, 0).kind==Gadget::EXACT,
+          "W = 0: init_gadget_widths(widths, Q, 0) is today's exact gadget (every field equal), never an APPROX_ACC one");
+    auto refused = [&](const std::vector<uint32_t>& w, uint32_t drop, const char* why) {
+        const std::string name = "APPROX_ACC gadget " + helper::approx_acc_str(drop, w);
+        return throws_with([&]{ helper::init_gadget_widths(w, Q, drop); }, name.c_str())
+            && throws_with([&]{ helper::init_gadget_widths(w, Q, drop); }, why);
+    };
+    check(refused({1}, B, "must be in 1..") && !throws_with([&]{ helper::init_gadget_widths({1}, Q, B-1); }, ""),
+          "W >= bit_width(Q-1) refused (it would drop every bit); W = bit_width(Q-1) - 1 with one 1-bit digit accepted");
+    check(refused({0, 30}, 1, "digit width must be in [1,30] (got 0)") && refused({31}, 1, "digit width must be in [1,30] (got 31)"),
+          "a kept digit of 0 or 31 bits refused");
+    check(refused({B-2}, 1, "must cover log2(mod)") && refused({}, 5, "no kept digit"),
+          "W + sum w < bit_width(Q-1) refused (the gadget would not cover Q); no kept digit refused");
+    check(refused({30, 30}, 3, "too large"), "W + sum w > 62 refused");
+    if( B>=17 ) {
+        check(refused(std::vector<uint32_t>(16, 1), B-16, "too many gadget digits"),
+              "16 kept digits refused (D + 1 > kMaxTerms = 16); 15 are accepted (checked above)");
+    }
+    check(throws_with([&]{ helper::balanced_widths(Q, 0); }, "must be >= 1")
+          && throws_with([&]{ helper::balanced_widths(Q, B+1); }, "cannot split")
+          && helper::balanced_widths(Q, B)==std::vector<uint32_t>(B, 1),
+          "balanced_widths: L = 0 and L > bit_width(Q-1) refused; L = bit_width(Q-1) gives 1-bit digits");
+    check(throws_with([&]{ helper::gadget_tag('A', 1, Q); }, "A1: an approximate gadget needs L >= 2")
+          && throws_with([&]{ helper::gadget_tag('Z', 4, Q); }, "unknown gadget kind 'Z'")
+          && throws_with([&]{ helper::gadget_tag('E', 16, Q); }, "too many gadget digits")
+          && approx::same_gadget(helper::gadget_tag('E', 4, Q), helper::init_gadget_widths(b4, Q))
+          && approx::same_gadget(helper::gadget_tag('A', 4, Q), helper::init_gadget_widths({b4[1], b4[2], b4[3]}, Q, b4[0])),
+          "gadget_tag: E<L> = the balanced exact gadget, A<L> = it without its lowest digit; A1, an unknown kind and E16 refused");
+
+    // the consumers: fold_key and gadget_decomposition refuse APPROX_ACC; gadget_decompose_raw takes j0 = 0 only; its
+    // check accepts the fields init_gadget_widths builds and nothing else
+    const Gadget a4 = helper::gadget_tag('A', 4, Q);
+    std::vector<Poly> vec = create_poly_vector(a4.L, N, Q);
+    std::vector<uint64_t> raw(std::max(gQ.L, a4.L)*N), tmp(N), src(N, 1);
+    check(throws_with([&]{ helper::gadget_decomposition(vec, Poly(N, Q), a4); }, "APPROX_ACC gadget")
+          && throws_with([&]{ AmortizedScheme::fold_key(vec, a4, Q, true); }, "APPROX_ACC gadget"),
+          "gadget_decomposition and fold_key refuse an APPROX_ACC gadget and name it");
+    check(throws_with([&]{ helper::gadget_decompose_raw(raw.data(), src.data(), N, Q, a4, 1, tmp.data()); }, "got j0 = 1")
+          && throws_with([&]{ helper::gadget_decompose_raw(raw.data(), src.data(), N, Q, a4, 2, tmp.data()); }, "got j0 = 2"),
+          "gadget_decompose_raw throws for j0 != 0 with an APPROX_ACC gadget");
+    Gadget relabelled = gQ, moved = a4, based = a4;
+    relabelled.kind = Gadget::APPROX_ACC;   // drop 0
+    moved.shift[0] = 0;                     // shift[0] != drop
+    based.base = 8;
+    check(!throws_with([&]{ helper::gadget_decompose_raw_check(a4); }, "")
+          && throws_with([&]{ helper::gadget_decompose_raw_check(relabelled); }, "relabelled APPROX_ACC with drop 0")
+          && throws_with([&]{ helper::gadget_decompose_raw_check(moved); }, "not an approximate accumulator gadget")
+          && throws_with([&]{ helper::gadget_decompose_raw_check(based); }, "not an approximate accumulator gadget"),
+          "gadget_decompose_raw_check accepts a built APPROX_ACC gadget, refuses a relabelled drop-0 copy of gadget_Q and "
+          "copies with shift[0] != W or a base");
+}
+
 // Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
 // those groups; without it every group runs.
 inline int run_all()
@@ -4406,6 +4660,7 @@ inline int run_all()
         { "kern-boot", [&]{ test_kern_boot(); } },
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
+        { "approx", [&]{ test_approx_decomposition(scheme); } },   // R4-3, after the existing groups (their key draws stay)
     };
 
     auto lower = [](std::string t) {

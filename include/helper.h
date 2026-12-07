@@ -246,9 +246,12 @@ inline void reduce_row(uint64_t* out, const uint64_t* acc, size_t len, const Laz
 //               Accepted everywhere; the only kind fold_key() accepts.
 //   APPROX_KS   the external key switch's gadget: drop > 0 low bits dropped, rounded half up,
 //               uniform base. Built by init_gadget(B, mod, drop > 0). Only gadget_decomposition().
-//   APPROX_ACC  an approximate accumulator gadget (mean-zero rounding; not built yet). Refused by
-//               fold_key() and gadget_decomposition(). Its consumer is gadget_decompose_raw() with
-//               j0 = 0, which refuses it too until the mean-zero rounding is implemented there.
+//   APPROX_ACC  R4-3 (Stack A): an approximate accumulator gadget. The lowest W = drop bits are rounded
+//               away with mean-zero rounding (ties to even) and only the L kept digits are stored and
+//               multiplied: x = sum_j g_j d_j + eps (mod Q), |eps| <= 2^(W-1). Built by
+//               init_gadget_widths(widths, mod, W > 0) and gadget_tag('A', L, mod). Refused by fold_key()
+//               and gadget_decomposition(); decomposed by gadget_decompose_raw() with j0 = 0 (every kept
+//               digit is forward-transformed: L transforms per source, like the exact L+1-digit gadget).
 // Default member initialisers: a default-constructed gadget is empty (L = 0), never garbage.
 struct Gadget {
     enum Kind : uint8_t { EXACT = 0, APPROX_KS = 1, APPROX_ACC = 2 };
@@ -261,7 +264,9 @@ struct Gadget {
     uint64_t offmod = 0;
     uint64_t drop = 0;
     std::vector<uint32_t> width;   // bits of digit j (low to high)
-    std::vector<uint32_t> shift;   // bit position of digit j above the dropped bits
+    // bit position of digit j, per kind: EXACT and APPROX_ACC: the absolute position (mat[j] = 2^shift[j];
+    // APPROX_ACC: shift[0] = drop); APPROX_KS: the position above the dropped bits (mat[j] = 2^(drop + shift[j]))
+    std::vector<uint32_t> shift;
     Kind kind = EXACT;
 
     size_t rows() const { return L; }                          // operand rows of one MAC
@@ -304,9 +309,63 @@ inline Gadget init_gadget(uint64_t base, uint64_t mod, uint64_t drop) {
     return {matrix, base, l, logb, mask, thres, offmod, drop, width, shift, drop ? Gadget::APPROX_KS : Gadget::EXACT};
 }
 
+// R4-3: "{~W|w0,w1,...}", the name of an approximate accumulator gadget in error messages (gadget_str's format)
+inline std::string approx_acc_str(uint64_t drop, const std::vector<uint32_t>& widths) {
+    std::string s = "{~" + std::to_string(drop) + "|";
+    for( size_t j=0; j<widths.size(); j++ ) s += (j ? "," : "") + std::to_string(widths[j]);
+    return s + "}";
+}
+
+// R4-3 (Stack A): the APPROX_ACC gadget of init_gadget_widths(widths, mod, drop = W > 0) (design_stacka 2.1): the
+// lowest W bits are dropped, the kept digits `widths` (low to high) sit above them: shift[j] = W + sum_{i<j} w_i,
+// mat[j] = 2^shift[j], offmod = (2^(W-1) + sum_j 2^(w_j-1) 2^shift[j]) mod `mod` (2^(W-1) rounds to the nearest
+// multiple of 2^W), drop = W, base = logb = mask = thres = 0 (no uniform-base path can take it).
+inline Gadget init_gadget_approx_acc(const std::vector<uint32_t>& widths, uint64_t mod, uint32_t drop) {
+    const std::string at = "init_gadget_widths: APPROX_ACC gadget " + approx_acc_str(drop, widths) + " at Q = "
+                         + std::to_string(mod) + ": ";
+    const uint64_t bits = std::bit_width(mod-1);
+    if( widths.empty() ) throw std::runtime_error(at + "no kept digit (an approximate gadget keeps at least one digit)");
+    // W >= bit_width(mod-1) would drop every bit: |eps| <= 2^(W-1) >= Q/2, no decomposition at all
+    if( drop<1 || drop>=bits ) {
+        throw std::runtime_error(at + "the dropped bits W = " + std::to_string(drop) + " must be in 1.." + std::to_string(bits-1)
+                                 + " (bit_width(Q-1) - 1: W >= bit_width(Q-1) would drop every bit)");
+    }
+    uint64_t total = drop;
+    for( auto w : widths ) {
+        if( w<1 || w>30 ) throw std::runtime_error(at + "gadget digit width must be in [1,30] (got " + std::to_string(w) + ")");
+        total += w;
+    }
+    // the inner-product kernels hold the digits plus one extra term in arrays of kMaxTerms
+    if( widths.size()>kMaxTerms-1 ) {
+        throw std::runtime_error(at + "too many gadget digits (at most " + std::to_string(kMaxTerms-1) + " kept digits)");
+    }
+    if( total<bits ) {
+        throw std::runtime_error(at + "the dropped and kept bits W + sum w = " + std::to_string(total)
+                                 + " must cover log2(mod) = bit_width(Q-1) = " + std::to_string(bits));
+    }
+    if( total>62 ) throw std::runtime_error(at + "gadget widths too large (W + sum w = " + std::to_string(total) + " > 62)");
+
+    const size_t L = widths.size();
+    std::vector<uint64_t> matrix(L);
+    std::vector<uint32_t> shift(L);
+    uint64_t s = drop, offset = uint64_t(1) << (drop-1);   // W + sum w <= 62: no term or sum overflows
+    for( size_t j=0; j<L; j++ ) {
+        shift[j]  = static_cast<uint32_t>(s);
+        matrix[j] = uint64_t(1) << s;
+        offset   += (uint64_t(1) << (widths[j]-1)) << s;
+        s += widths[j];
+    }
+    return {matrix, 0, L, 0, 0, 0, offset % mod, drop, widths, shift, Gadget::APPROX_ACC};
+}
+
 // P1: exact gadget with per-digit widths (low to high), e.g. {7,6,6,6} for Q < 2^25.
 // g_j = 2^{w_0+...+w_{j-1}}; digits are balanced, d_j in [-2^{w_j-1}, 2^{w_j-1}).
-inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t mod) {
+// R4-3: drop = 0 is that exact gadget (the code below, unchanged). drop = W > 0 builds the APPROX_ACC gadget
+// that drops W bits and keeps the digits `widths` (init_gadget_approx_acc above; its checks: 1 <= W <=
+// bit_width(mod-1) - 1, every w in 1..30, at most kMaxTerms - 1 kept digits, W + sum w >= bit_width(mod-1) and
+// <= 62; each error names the gadget).
+inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t mod, uint32_t drop = 0) {
+    if( drop ) return init_gadget_approx_acc(widths, mod, drop);
     if( widths.empty() ) throw std::runtime_error("gadget widths must not be empty");
     const uint64_t bits = std::bit_width(mod-1);
     uint64_t total = 0;
@@ -335,11 +394,42 @@ inline Gadget init_gadget_widths(const std::vector<uint32_t>& widths, uint64_t m
     return {matrix, base, L, logb, uniform ? base-1 : 0, uniform ? base>>1 : 0, offset % mod, 0, widths, shift, Gadget::EXACT};
 }
 
+// R4-3: L digits covering bit_width(mod-1) bits as equal as possible, wider digits first (low to high); the twin
+// of noise_model.balanced_widths (Q = 25,417,729, L = 4: 7,6,6,6). Throws for L < 1 or a width below 1.
+inline std::vector<uint32_t> balanced_widths(uint64_t mod, size_t L) {
+    const uint64_t bits = std::bit_width(mod-1);
+    if( L<1 ) throw std::runtime_error("balanced_widths: the number of digits must be >= 1 (got " + std::to_string(L) + ")");
+    const uint64_t w = bits / L, r = bits % L;
+    if( w<1 ) {
+        throw std::runtime_error("balanced_widths: cannot split " + std::to_string(bits) + " bits into " + std::to_string(L)
+                                 + " digits");
+    }
+    std::vector<uint32_t> out(L, static_cast<uint32_t>(w));
+    for( size_t j=0; j<r; j++ ) out[j] = static_cast<uint32_t>(w+1);
+    return out;
+}
+
+// R4-3: the gadget of a schedule tag at modulus mod: 'E' -> E<L>, the balanced exact L-digit gadget; 'A' -> A<L>,
+// the same with its lowest digit dropped (W = b[0], kept b[1..L-1] for b = balanced_widths(mod, L); L >= 2). Both
+// cost L transforms per source; E<L> has L rows, A<L> L - 1. E.g. at Q = 25,417,729: E4 = {7,6,6,6}, A4 = {~7|6,6,6}.
+inline Gadget gadget_tag(char kind, size_t L, uint64_t mod) {
+    if( kind=='E' ) return init_gadget_widths(balanced_widths(mod, L), mod);
+    if( kind=='A' ) {
+        if( L<2 ) {
+            throw std::runtime_error("gadget_tag: A" + std::to_string(L) + ": an approximate gadget needs L >= 2 (it drops "
+                                     "the lowest of L balanced digits and keeps L - 1)");
+        }
+        const std::vector<uint32_t> b = balanced_widths(mod, L);
+        return init_gadget_widths(std::vector<uint32_t>(b.begin()+1, b.end()), mod, b[0]);
+    }
+    throw std::runtime_error(std::string("gadget_tag: unknown gadget kind '") + kind + "' (E: exact, A: approximate)");
+}
+
+// "{7,6,6,6}"; R4-3: an APPROX_ACC gadget prints its dropped bits first, "{~7|6,6,6}"
 inline std::string gadget_str(const Gadget& g) {
-    if( g.L==0 ) return "{}";
-    std::string s = "{";
-    for( size_t j=0; j<g.L; j++ ) s += std::to_string(g.width[j]) + (j+1<g.L ? "," : "}");
-    return s;
+    std::string s = g.kind==Gadget::APPROX_ACC ? "{~" + std::to_string(g.drop) + "|" : "{";
+    for( size_t j=0; j<g.L && j<g.width.size(); j++ ) s += (j ? "," : "") + std::to_string(g.width[j]);
+    return s + "}";
 }
 
 inline const char* gadget_kind_name(Gadget::Kind k) {
@@ -351,10 +441,11 @@ inline const char* gadget_kind_name(Gadget::Kind k) {
     return "unknown kind";
 }
 
-// for error messages, e.g. "APPROX_KS gadget {2,2,2,2,2,2,2} (drop 6)"
+// for error messages, e.g. "APPROX_KS gadget {2,2,2,2,2,2,2} (drop 6)", "APPROX_ACC gadget {~7|6,6,6}" (gadget_str
+// already shows an APPROX_ACC gadget's dropped bits)
 inline std::string gadget_name(const Gadget& g) {
     std::string s = std::string(gadget_kind_name(g.kind)) + " gadget " + gadget_str(g);
-    if( g.drop ) s += " (drop " + std::to_string(g.drop) + ")";
+    if( g.drop && g.kind!=Gadget::APPROX_ACC ) s += " (drop " + std::to_string(g.drop) + ")";
     return s;
 }
 
@@ -484,7 +575,25 @@ inline double naf_weight_mean(uint64_t mod)
     return w;
 }
 
-// the gadgets gadget_decompose_raw() refuses (R4-5: also checked once before a stage starts)
+// R4-3: an APPROX_ACC gadget has the fields init_gadget_widths(widths, mod, W > 0) builds: drop = W >= 1, L >= 1
+// kept digits of 1..30 bits, shift[0] = W and shift[j] = shift[j-1] + width[j-1], mat[j] = 2^shift[j], W + sum w <=
+// 62, base = logb = mask = thres = 0. A gadget merely relabelled APPROX_ACC (drop 0) would decompose with W = 0:
+// wrong digits and no error, so it is refused.
+inline bool approx_acc_fields_ok(const Gadget& g)
+{
+    if( g.kind!=Gadget::APPROX_ACC || g.drop<1 || g.L<1 || g.L>kMaxTerms-1 || g.width.size()!=g.L || g.shift.size()!=g.L
+        || g.mat.size()!=g.L || g.base!=0 || g.logb!=0 || g.mask!=0 || g.thres!=0 ) return false;
+    uint64_t s = g.drop;
+    for( size_t j=0; j<g.L; j++ ) {
+        if( g.width[j]<1 || g.width[j]>30 || g.shift[j]!=s || s+g.width[j]>62 || g.mat[j]!=(uint64_t(1) << s) ) return false;
+        s += g.width[j];
+    }
+    return true;
+}
+
+// the gadgets gadget_decompose_raw() refuses (R4-5: also checked once before a stage starts).
+// R4-3: EXACT (drop 0) as before; APPROX_ACC accepted with the fields init_gadget_widths(widths, mod, W) builds
+// (approx_acc_fields_ok); APPROX_KS refused. The kind and fields only: j0 is checked by gadget_decompose_raw().
 inline void gadget_decompose_raw_check(const Gadget& g)
 {
     if( g.kind==Gadget::APPROX_KS ) {
@@ -492,21 +601,66 @@ inline void gadget_decompose_raw_check(const Gadget& g)
                                  "approximate gadget (dropped bits, rounded half up): use gadget_decomposition()");
     }
     if( g.kind==Gadget::APPROX_ACC ) {
-        throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": the mean-zero rounding of approximate "
-                                 "accumulator gadgets is not implemented yet; only exact gadgets are decomposed here");
+        if( !approx_acc_fields_ok(g) ) {
+            throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": not an approximate accumulator gadget as "
+                                     "init_gadget_widths(widths, mod, W) builds it (W >= 1 dropped bits, shift[0] = W, base 0; "
+                                     "a gadget relabelled APPROX_ACC with drop 0 would decompose with W = 0)");
+        }
+        return;
     }
     if( g.kind!=Gadget::EXACT || g.drop ) {
         throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": only exact gadgets are decomposed here");
     }
 }
 
+// R4-3 (design_stacka 2.1): the L kept digits of an APPROX_ACC gadget (j0 = 0) written to out + j*len. t = (x +
+// offmod) mod `mod`, whose offset holds 2^(W-1), so floor(t / 2^W) is x rounded to the nearest multiple of 2^W; a
+// tie (t mod 2^W = 0: x exactly halfway) with floor(t / 2^W) odd steps down by 2^W, i.e. rounds half to even (E[eps]
+// = 0; branch-free: compare, mask, subtract). The step clears bit W of t, so it never borrows past digit 0. Then
+// digit j = ((t >> shift[j]) mod 2^w_j) - 2^(w_j-1) as for exact gadgets, stored as a residue mod `mod`; x = sum_j
+// g_j d_j + eps (mod Q), eps in [-2^(W-1), 2^(W-1)]. `tmp` holds len words (it may be src).
+inline void gadget_decompose_raw_approx_acc(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
+                                            const Gadget& g, uint64_t* tmp)
+{
+    const uint64_t offmod = g.offmod;
+    const uint64_t W      = g.drop;
+    const uint64_t low    = (uint64_t(1) << W) - 1;
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t t = src[k] + offmod;
+        t -= mod & -static_cast<uint64_t>(t>=mod);
+        const uint64_t tie = static_cast<uint64_t>((t & low)==0) & (t >> W) & 1;
+        tmp[k] = t - (tie << W);
+    }
+    for( size_t j=0; j<g.L; j++ ) {
+        const uint64_t sh    = g.shift[j];
+        const uint64_t mask  = (uint64_t(1) << g.width[j]) - 1;
+        const uint64_t thres = uint64_t(1) << (g.width[j]-1);
+        uint64_t* o = out + j*len;
+        for( size_t k=0; k<len; k++ ) {
+            const uint64_t digit = (tmp[k] >> sh) & mask;
+            o[k] = digit - thres + (mod & -static_cast<uint64_t>(digit<thres));
+        }
+    }
+}
+
 // Digits j0..L-1 of an exact gadget (drop==0) written to out + (j-j0)*len, as values
 // mod `mod`. Produces the same digits as gadget_decomposition(); `tmp` holds len words.
 // Digit j0 is usually 1: the lowest digit is never needed in the NTT domain (P0-A).
+// R4-3: an APPROX_ACC gadget takes j0 = 0 only (g.j0(): every kept digit is forward-transformed) and is decomposed
+// by gadget_decompose_raw_approx_acc(); the exact loops below are unchanged.
 inline void gadget_decompose_raw(uint64_t* out, const uint64_t* src, size_t len, uint64_t mod,
                                  const Gadget& g, size_t j0, uint64_t* tmp)
 {
     gadget_decompose_raw_check(g);
+    if( g.kind==Gadget::APPROX_ACC ) {
+        if( j0!=0 ) {
+            throw std::runtime_error("gadget_decompose_raw: " + gadget_name(g) + ": an approximate accumulator gadget "
+                                     "decomposes from digit j0 = 0 (all its kept digits are forward-transformed), got j0 = "
+                                     + std::to_string(j0));
+        }
+        gadget_decompose_raw_approx_acc(out, src, len, mod, g, tmp);
+        return;
+    }
 
     const uint64_t offmod = g.offmod;
     for( size_t k=0; k<len; k++ ) {
