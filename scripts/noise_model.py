@@ -27,6 +27,10 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   eval --kernels panel32), the kernels' MAC plan (block set and forward output mode per layer type, from the
   bounds of include/kernels/Bounds.h) and the segment cost model with unit-cost sets shared with Stack A
   (eval --cost segments --unit-costs hexl-vm|kernels-vm|FILE.json)
+* R4-4 (item 4 without Stack A): 4b, the accumulator noise may be as wide as the key f_Q = 1 + 2p f'
+  (s2 <= Var(f_Q) = 2p^2, Params.check()), with the 4b candidates s2 = 16 / 32 / 64 / 128 (P4B_CANDIDATES: Q
+  extrapolated from a fit to the DvW boundary of the P1 presets, instance S5, NOT estimated; eval/lut --acc,
+  eval --acc-q S2=Q, `accvar`)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -39,6 +43,7 @@ Subcommands (run `noise_model.py <cmd> -h` for the options):
     estimator-inputs  ready-to-paste Sage snippets and a record template
     lut               P3-C: noise and p_fail of 2^k-message lookup tables, and the KS gadget they need
     twokey            P3-A: largest switching-key noise sigma_e per set, q/sigma_e, smaller h
+    accvar            R4-4 4b: the DvW fit, candidate Q per noise variance s2 > 8 and their kernel limits
     selftest          internal consistency checks of this script
 """
 
@@ -354,6 +359,13 @@ class Params:
             raise InputError(f"the variance v_F of F must be >= 0 (got {self.v_F:g})")
         if not 1 <= self.msg_bits or self.p_msg > self.N // 2:
             raise InputError(f"need 1 <= msg_bits and p = 2^msg_bits <= N/2 (got msg_bits={self.msg_bits})")
+        cap = 2 * self.p_msg * self.p_msg     # R4-4 (4b): Var(f_Q) = 4p^2 Var(f') with f' ternary (0.5), as C++
+        if self.s2 > cap:
+            k = msg_bits_for_noise(self.s2)
+            hint = (f"use --msg-bits >= {k}" if k is not None and 1 << k <= self.N // 2 else
+                    f"no message modulus p <= N/2 = {self.N // 2} admits it")
+            raise InputError(f"s2 = {self.s2:g} exceeds Var(f_Q) = 2p^2 = {cap} at msg_bits={self.msg_bits} (p={self.p_msg}): "
+                             f"the noise must not be wider than the key f_Q = 1 + 2p f' (design_presets 3.1); {hint}")
         for what, ws in (("accumulator", self.acc_widths), ("automorphism", self.aut_widths)):
             if not ws or min(ws) < 1:
                 raise InputError(f"{what} gadget needs at least one digit, every width >= 1 (got {ws})")
@@ -382,13 +394,13 @@ class Params:
 
 @dataclass(frozen=True)
 class AccCandidate:
-    """A P1 accumulator candidate (doc table 候選的組合)."""
+    """An accumulator candidate: P1 (doc table 候選的組合) or R4-4 4b (P4B_CANDIDATES)."""
 
     s2: float
     sampler: str
     Q: int
     widths: tuple[int, ...]
-    beta_doc: float        # beta from the doc (Python port of the DvW estimator), not computed here
+    beta_doc: float | None  # beta from the doc (Python port of the DvW estimator), not computed here; None: never estimated
 
 
 P1_CANDIDATES = (
@@ -396,6 +408,19 @@ P1_CANDIDATES = (
     AccCandidate(2.0, "uniform {-2..2}", 5_308_417, (6, 6, 6, 5), 335.1),
     AccCandidate(4.0, "uniform {-3..3}", 11_778_049, (6, 6, 6, 6), 335.6),
     AccCandidate(8.0, "centered binomial, 16 pairs", 25_417_729, (7, 6, 6, 6), 335.1),
+)
+
+# R4-4 (4b; design_presets 3.2, 3.4; plan C1): noise CBD(2 s2), allowed when s2 <= Var(f_Q) = 2p^2 (msg_bits >= 2 / 2 /
+# 3 / 3). Q extrapolated from the DvW fit (instance S5), NOT estimated: the largest prime = 1 mod 2048 below the fit
+# boundary dvw_log2Q(s2), except VAR64, the largest below 2^27.599 (21 Q < 2^32, plan C1; the fit prime 209,651,713 is
+# above it). VAR128 is experimental: its Q is the fit prime, outside the decision rule "the largest passing candidate
+# <= 2^27.6" (plan C1), whose s2 = 128 candidate would be 201,564,161. Kept apart from P1_CANDIDATES (tables unchanged);
+# include/Param.h ACC_PARAM_VAR16..VAR128 hold the same values (selftest).
+P4B_CANDIDATES = (
+    AccCandidate(16.0, "centered binomial, 32 pairs", 52_746_241, (7, 7, 6, 6), None),
+    AccCandidate(32.0, "centered binomial, 64 pairs", 106_524_673, (7, 7, 7, 6), None),
+    AccCandidate(64.0, "centered binomial, 128 pairs", 203_274_241, (7, 7, 7, 7), None),     # < 2^27.6 (C1)
+    AccCandidate(128.0, "centered binomial, 256 pairs (experimental)", 403_150_849, (8, 7, 7, 7), None),
 )
 
 Q_PAPER = 925_697
@@ -420,10 +445,61 @@ SHORT_KS = {2048: (8, 5), 4096: (8, 6), 8192: (32, 8)}
 
 
 def acc_candidate(s2: float) -> AccCandidate:
-    for c in P1_CANDIDATES:
+    """The accumulator candidate with noise variance s2: P1 first, then the R4-4 4b candidates."""
+    for c in P1_CANDIDATES + P4B_CANDIDATES:
         if c.s2 == s2:
             return c
-    raise ValueError(f"no P1 candidate with s2 = {s2} (have {[c.s2 for c in P1_CANDIDATES]})")
+    raise ValueError(f"no accumulator candidate with s2 = {s2:g} (P1: {', '.join(f'{c.s2:g}' for c in P1_CANDIDATES)}; "
+                     f"R4-4 4b: {', '.join(f'{c.s2:g}' for c in P4B_CANDIDATES)})")
+
+
+def msg_bits_for_noise(s2: float) -> int | None:
+    """R4-4 (design_presets 3.1): the smallest message bits k >= 1 whose key f_Q = 1 + 2p f' (p = 2^k) is at least as
+    wide as noise of variance s2, i.e. 2 4^k >= s2 (None for a non-finite s2)."""
+    if not math.isfinite(s2):
+        return None
+    k = 1
+    while 2 * 4 ** k < s2:
+        k += 1
+    return k
+
+
+@lru_cache(maxsize=None)
+def acc_fit() -> tuple[float, float]:
+    """R4-4 (design_presets 3.2): (A, B) of the least-squares fit (ln Q)^2 = A + B ln s2 over the four P1 presets,
+    whose Q sit at the DvW boundary beta = 335 (N = 1024; the doc's Python port).  Computed here, never the design's
+    rounded 214.23 / 36.77 (they move three fit primes)."""
+    xs = [math.log(c.s2) for c in P1_CANDIDATES]
+    ys = [math.log(c.Q) ** 2 for c in P1_CANDIDATES]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    B = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    return my - B * mx, B
+
+
+def dvw_log2Q(s2: float) -> float:
+    """log2 Q of the fit's DvW boundary at noise variance s2: sqrt(A + B ln s2) / ln 2 (above s2 = 8 an
+    extrapolation [Inf], not an estimate)."""
+    A, B = acc_fit()
+    return math.sqrt(A + B * math.log(s2)) / math.log(2)
+
+
+def dvw_log2Q_linear(s2: float) -> float:
+    """The second extrapolation form of design_presets 3.2: log2 Q linear in log2 s2 through the last two P1 presets
+    (VAR4, VAR8: +1.1097 bit per doubling); it gives more than the fit above s2 = 8, and the design takes the fit."""
+    (s_a, Q_a), (s_b, Q_b) = ((c.s2, c.Q) for c in P1_CANDIDATES[-2:])
+    slope = (math.log2(Q_b) - math.log2(Q_a)) / (math.log2(s_b) - math.log2(s_a))
+    return math.log2(Q_b) + slope * math.log2(s2 / s_b)
+
+
+def prime_below(x_bits: float, m: int = 2 * N_ACC) -> int:
+    """The largest prime = 1 (mod m) below 2^x_bits (design_presets' model4.py)."""
+    c = int(2 ** x_bits)
+    c = (c - 1) // m * m + 1
+    while c > m:
+        if is_prime(c):
+            return c
+        c -= m
+    raise ValueError(f"no prime = 1 mod {m} below 2^{x_bits:g}")
 
 
 def paper_params(n: int) -> Params:
@@ -1834,6 +1910,26 @@ def cmd_tables(a) -> int:
 # eval
 # ---------------------------------------------------------------------------
 
+def parse_acc_q(items) -> dict[float, int]:
+    """R4-4 eval --acc-q S2=Q (repeatable): the Q an estimator run gives for a candidate noise variance s2, e.g.
+    64=209651713 -> {64.0: 209651713}. s2 must be a candidate's (P1 or 4b); each s2 at most once."""
+    known = {c.s2 for c in P1_CANDIDATES + P4B_CANDIDATES}
+    out: dict[float, int] = {}
+    for it in items:
+        s, sep, q = it.partition("=")
+        try:
+            s2, Q = float(s), int(q.strip().replace(",", "").replace("_", ""))
+        except ValueError:
+            raise InputError(f"invalid --acc-q {it!r} (expected S2=Q, e.g. 64=209651713)") from None
+        if not sep or s2 not in known:
+            raise InputError(f"invalid --acc-q {it!r}: S2 must be the noise variance of a candidate "
+                             f"({', '.join(f'{c:g}' for c in sorted(known))})")
+        if s2 in out:
+            raise InputError(f"--acc-q gives s2 = {s2:g} twice")
+        out[s2] = Q
+    return out
+
+
 def params_from_args(a) -> Params:
     """Preset (paper-<n> or a Param.h config), then --acc, then explicit overrides.
     When the accumulator changes and no automorphism gadget is given, aut widths = acc widths."""
@@ -1856,6 +1952,19 @@ def params_from_args(a) -> Params:
         c = acc_candidate(a.acc)
         p = replace(p, Q=c.Q, s2=c.s2, acc_widths=c.widths)
         mods.append(f"acc s2={c.s2:g}")
+    if getattr(a, "acc_q", None):    # R4-4: the estimator's Q for this s2 replaces the candidate's (or the preset's)
+        if a.Q is not None:
+            raise InputError("--acc-q and --Q both set Q: give one of them")
+        table = parse_acc_q(a.acc_q)
+        if p.s2 not in table:
+            raise InputError(f"--acc-q gives Q for s2 = {', '.join(f'{s:g}' for s in table)}, not for this configuration's "
+                             f"s2 = {p.s2:g}")
+        Q, N = table[p.s2], a.N or p.N
+        if not ntt_friendly(Q, N):
+            raise InputError(f"--acc-q {p.s2:g}={Q}: Q is not a prime = 1 mod 2N = {2 * N}")
+        widths = p.acc_widths if sum(p.acc_widths) >= (Q - 1).bit_length() else balanced_widths(Q, len(p.acc_widths))
+        p = replace(p, Q=Q, acc_widths=widths)
+        mods.append(f"Q={Q:,} for s2={p.s2:g} (--acc-q)")
     for field, val in (("n", a.n), ("q", a.q), ("h", a.h), ("l_pos", a.lpos), ("N", a.N), ("v", a.v),
                        ("sigma2", a.sigma2), ("s2", a.s2), ("Q", a.Q)):
         if val is not None and val != getattr(p, field):
@@ -2015,6 +2124,25 @@ def eval_claim(a, p: Params, res: dict) -> dict | None:
             "two_key_target": target if getattr(a, "two_key", False) and not getattr(a, "two_key_sigma", None) else None}
 
 
+def acc_rule_dict(p: Params) -> dict:
+    """R4-4 (4b) eval --json "acc_rule" (only for s2 > 8): the rule s2 <= Var(f_Q) = 2p^2 (Params.check() enforces
+    it) and the DvW input min(Var(f_Q), s2) = s2; s5: the (Q, s2) pair belongs to instance S5, never estimated."""
+    var_fq = 2 * p.p_msg * p.p_msg
+    return {"s2": p.s2, "var_fQ": var_fq, "dvw_input": min(var_fq, p.s2), "s5": True}
+
+
+def acc_s5_text(p: Params) -> str:
+    """R4-4 (4b) eval line for s2 > 8, the counterpart of the C++ report's S5 tag (line R1): a 4b candidate's Q is
+    extrapolated from the DvW fit; any other (Q, s2) pair is not covered by any estimate."""
+    c = next((c for c in P4B_CANDIDATES if c.s2 == p.s2), None)
+    head = f"S5: accumulator noise variance s2 = {p.s2:g} > 8 at Q = {p.Q:,} (2^{math.log2(p.Q):.3f}): "
+    if c is None or c.Q != p.Q:
+        return head + "this (Q, s2) pair is not covered by any estimate (S5), not estimated (estimator-inputs section 6)"
+    return (head + "Q is extrapolated from the DvW fit, not estimated (estimator-inputs section 6)"
+            + ("; VAR128 is experimental: the LWE view of f' is at the edge at this Q (design_presets 3.2)"
+               if c is P4B_CANDIDATES[-1] else ""))
+
+
 def cmd_eval(a) -> int:
     eval_build_model(a)              # validates --p-fail-claim before any output
     if a.unit_costs and a.cost != "segments":
@@ -2029,7 +2157,8 @@ def cmd_eval(a) -> int:
     if a.json:
         d = eval_dict(p, a.p2, kw, a.kernels, segs)
         claim = eval_claim(a, p, {m: noise(p, m, **(kw if m == "p2" else {})) for m in d["noise"]})
-        json.dump(d | ({"claim": claim} if claim else {}), sys.stdout, indent=1)
+        extra = {"acc_rule": acc_rule_dict(p)} if p.s2 > 8 else {}   # R4-4 (4b): only for noise wider than VAR8's
+        json.dump(d | ({"claim": claim} if claim else {}) | extra, sys.stdout, indent=1)
         print()
         return 0
     print(f"== eval: {p.name} ==\n{p.describe()}")
@@ -2038,6 +2167,10 @@ def cmd_eval(a) -> int:
     if p.ks_qbits and getattr(a, "two_key", False) and not a.two_key_sigma and getattr(a, "p_fail_claim", None) is None:
         print("WARNING: KS_QBITS without a claim: sigma_e targets 2^-64 and uses up the gain of the raised key switch "
               "(as CMake warns); give --p-fail-claim c (target c - 2) or --two-key-sigma")
+    if p.s2 > 8:                     # R4-4 (4b): instance S5, and the noise rule (as the C++ report line R1)
+        print(acc_s5_text(p))
+        r = acc_rule_dict(p)
+        print(f"accumulator noise rule: s2 = {p.s2:g} <= Var(f_Q) = 2p^2 = {r['var_fQ']} (p = {p.p_msg}); DvW input = s2")
     models = ["paper", "corrected"] + (["p2"] if a.p2 else [])
     res = {m: noise(p, m, **(kw if m == "p2" else {})) for m in models}
     a2, b2 = p.layers
@@ -2244,6 +2377,11 @@ def search_acc_options(a, N: int) -> tuple[list[AccOption], list[str]]:
     prime = 1 mod 2N (N != 1024), and every Q with bit_width(Q - 1) > sum(--aut-widths); widths
     that do not cover bit_width(Q - 1) are dropped silently.  Returns (options, notes)."""
     known = [c.s2 for c in P1_CANDIDATES]
+    wide = sorted(set(a.acc or ()) & {c.s2 for c in P4B_CANDIDATES})
+    if wide:                         # R4-4: the 4b candidates are wider than the binary key f_Q = 1 + 4 f'
+        raise InputError(f"search models the binary scheme (p = 2): s2 = {', '.join(f'{s:g}' for s in wide)} "
+                         f"{'exceeds' if len(wide) == 1 else 'exceed'} Var(f_Q) = 8; the 4b candidates need msg_bits >= 2 "
+                         "(design_presets 3.1)")
     bad = sorted(set(a.acc or ()) - set(known))
     if bad:
         raise InputError(f"no P1 candidate with s2 = {', '.join(f'{s:g}' for s in bad)} "
@@ -2726,6 +2864,23 @@ def estimator_inputs_s4(tab: KsTable, dvw: str, hdr) -> None:
 LUT_ACCS = (("paper", None), ("VAR2", 2.0), ("VAR4", 4.0), ("VAR8", 8.0))
 
 
+def lut_accs(spec: str | None) -> list[tuple[str, float | None]]:
+    """lut --acc '8,64': the accumulators to tabulate, as (row name, s2; None = the paper set); default LUT_ACCS.
+    R4-4: 16..128 are the 4b candidates (P4B_CANDIDATES)."""
+    if spec is None:
+        return list(LUT_ACCS)
+    known = {0.5: ("paper", None)} | {c.s2: (f"VAR{c.s2:g}", c.s2) for c in P1_CANDIDATES[1:] + P4B_CANDIDATES}
+    try:
+        vals = [float(t) for t in spec.split(",") if t.strip()]
+    except ValueError:
+        raise InputError(f"invalid --acc {spec!r} (expected a comma list of s2, e.g. 8,64)") from None
+    bad = [v for v in vals if v not in known]
+    if not vals or bad:
+        raise InputError(f"invalid --acc {spec!r}: every s2 must be an accumulator candidate "
+                         f"({', '.join(f'{s:g}' for s in known)}; 0.5 = the paper set)")
+    return [known[v] for v in dict.fromkeys(vals)]
+
+
 def parse_targets(s: str | None) -> tuple[float, ...]:
     """--targets '-64,-100' -> (-64.0, -100.0): log2 p_fail targets, each < 0."""
     if s is None:
@@ -2796,16 +2951,30 @@ def cmd_lut(a) -> int:
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
     lname = "l'" if raised else "l_q"
+    accs = lut_accs(getattr(a, "acc", None))
+
+    def too_wide(k, s2):             # R4-4 (4b): the noise rule s2 <= 2p^2 refuses message width k
+        return s2 is not None and k >= 1 and 2 * 4 ** k < s2
+    for acc_name, s2 in accs:        # one note per accumulator
+        skipped = [k for k in bits if too_wide(k, s2)]
+        if skipped:
+            notes.append(f"{acc_name} (s2 = {s2:g}) needs msg_bits >= {msg_bits_for_noise(s2)}: "
+                         f"k = {', '.join(map(str, skipped))} skipped")
     rows = []
     for n in ns:
-        for acc_name, s2 in LUT_ACCS:
+        for acc_name, s2 in accs:
+            ks = [k for k in bits if not too_wide(k, s2)]
+            if not ks:
+                continue
             base = paper_params(n) if s2 is None else p1_params(n, s2)
+            if s2 is not None and s2 > 8:    # checked at an admitted message width (the cost does not depend on it)
+                base = replace(base, msg_bits=msg_bits_for_noise(s2))
             base = ks_base_params(replace(base, tk_sigma=1.0) if raised else base, a)
             p2kw = {"odd_ksaut": True, "k0_derived": a.p2_k0_derived}
             for label, model, scheme, kw in (("P0", "corrected", "p0a", {}), ("P2", "p2", "p2", p2kw)):
                 ckw = {"odd_ksaut": True} if scheme == "p2" else {}
                 ref_cost = cost_per_msg(base, scheme, **ckw)
-                for k in bits:
+                for k in ks:
                     p = replace(base, msg_bits=k)
                     p.check()
                     r = noise(p, model, **kw)
@@ -2825,7 +2994,10 @@ def cmd_lut(a) -> int:
     print(f"P3-C lookup tables (kappa={a.kappa:g}; k=1 rows: binary NAND formula). Cost: the model of the appendix "
           f"per message, relative to the binary scheme with the preset KS gadget on the same set."
           + ks_header(a, ns) + (" Two keys at the floor sigma_e = 1 (p_fail with the switch); searched gadgets at Q': "
-                                f"bases 2..1024, l' <= {KS_MAX_L_RAISED}." if raised else ""))
+                                f"bases 2..1024, l' <= {KS_MAX_L_RAISED}." if raised else "")
+          + (" R4-4 4b rows (s2 > 8): Q extrapolated from the DvW fit (S5), not estimated; their cost reference is the "
+             "same set at msg_bits = 1, which the noise rule s2 <= 2p^2 refuses (a cost reference only)."
+             if any(s2 is not None and s2 > 8 for _, s2 in accs) else ""))
     for note in notes:
         print(note)
     print_table(["n", "acc", "BR", "p", "sigma", "threshold",
@@ -2887,6 +3059,128 @@ def cmd_twokey(a) -> int:
         print(note)
     print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", *(f"sigma_e @2^{t:g}" for t in targets),
                  "rule V=2E_out", *(["p_fail @sigma_e=1"] if raised else [])], rows)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# accvar (R4-4, 4b)
+# ---------------------------------------------------------------------------
+
+ACC_ALT_Q = {32.0: (108_986_369, "alt. (item 2's VAR32 test modulus)")}   # also listed by design_presets 3.2
+
+
+def kernel_limits(Q: int) -> dict:
+    """R4-4 (accvar, design_presets 3.5): the exact limits of include/kernels/Bounds.h at Q [Exact]:
+    max_terms = floor((2^62 - 1 - Q)/(Q - 1)^2), the products inner_product_lazy sums per reduction;
+    the largest L with src_per_reduce(L, Q) = floor((2^62 - 1 - Q)/(L (Q - 1)^2)) >= 4 (a 2-bit layer's K = 4
+    sources stored, no in-place reduction) and >= 8 (a 3-bit layer, Stack A); the largest L of the unreduced derived
+    K_0 (derived_k0_unreduced_ok: 3 L Q^2 + 3 L (Q - 1)^2 + Q < 2^62); the U32 NTT engine (21 Q < 2^32)."""
+    x, d = (1 << 62) - 1 - Q, (Q - 1) ** 2
+    return {"max_terms": x // d, "L_2bit_stored": x // (4 * d), "L_3bit_stored": x // (8 * d),
+            "L_derived_k0": ((1 << 62) - 1 - Q) // (3 * Q * Q + 3 * d), "u32_ntt": 21 * Q < 1 << 32}
+
+
+def fmt_plan(plan: dict) -> str:
+    """mac_plan() as 'U32 RAW: first, odd, aut; U32 TWO_Q: middle' (or '... (every type)')."""
+    groups: dict = {}
+    for t in LAYER_TYPES:
+        groups.setdefault(tuple(plan[t]), []).append(t)
+    if len(groups) == 1:
+        return " ".join(next(iter(groups))) + " (every type)"
+    return "; ".join(f"{path} {mode}: {', '.join(ts)}" for (path, mode), ts in groups.items())
+
+
+def accvar_rows(s2: float) -> tuple[AccCandidate, list[tuple[int, str]]]:
+    """The candidate Q of accvar for s2 with their roles: a P1 s2 its preset; a 4b s2 the fit prime, the alternative
+    and the Param.h preset where they differ from it, and the primes 0.5 and 1 bit below the fit."""
+    c = acc_candidate(s2)
+    if c in P1_CANDIDATES:
+        return c, [(c.Q, "P1 preset")]
+    fit = dvw_log2Q(s2)
+    qf = prime_below(fit)
+    out = [(qf, "fit, Param.h preset" if qf == c.Q else "fit")]
+    if s2 in ACC_ALT_Q:
+        out.append(ACC_ALT_Q[s2])
+    if c.Q != qf:
+        out.append((c.Q, "Param.h preset (plan C1: 21 Q < 2^32)"))
+    q1 = prime_below(fit - 1.0)
+    out += [(prime_below(fit - 0.5), "-0.5 bit"),
+            (q1, "-1 bit" + (" (plan C1's s2 = 128 candidate, <= 2^27.6)" if s2 == 128 and q1 < 2 ** 27.6 else ""))]
+    return c, out
+
+
+def cmd_accvar(a) -> int:
+    """R4-4 (4b, design_presets 3.2-3.5): the DvW fit over the P1 presets, the candidate Q per noise variance s2 with
+    their kernel limits and the kernels' MAC plan.  Nothing here is a security estimate."""
+    known = {c.s2 for c in P1_CANDIDATES + P4B_CANDIDATES}
+    try:
+        s2s = [float(t) for t in a.s2.split(",") if t.strip()]
+    except ValueError:
+        raise InputError(f"invalid --s2 {a.s2!r} (expected a comma list, e.g. 16,32,64,128)") from None
+    bad = [s for s in s2s if s not in known]
+    if not s2s or bad:
+        raise InputError(f"invalid --s2 {a.s2!r}: every s2 must be an accumulator candidate "
+                         f"({', '.join(f'{s:g}' for s in sorted(known))})")
+    A, B = acc_fit()
+    (s_a, Q_a), (s_b, Q_b) = ((c.s2, c.Q) for c in P1_CANDIDATES[-2:])
+    slope = (math.log2(Q_b) - math.log2(Q_a)) / (math.log2(s_b) - math.log2(s_a))
+    points = [dict(s2=c.s2, sampler=c.sampler, Q=c.Q, log2_Q=math.log2(c.Q), fit_log2_Q=dvw_log2Q(c.s2),
+                   residual=dvw_log2Q(c.s2) - math.log2(c.Q)) for c in P1_CANDIDATES]
+    rows = []
+    for s2 in dict.fromkeys(s2s):
+        c, cands = accvar_rows(s2)
+        k = msg_bits_for_noise(s2)
+        cq = []
+        for Q, role in cands:
+            w = balanced_widths(Q, 4)
+            p = replace(paper_params(2048), Q=Q, s2=s2, acc_widths=w, aut_widths=w)
+            cq.append(dict(Q=Q, role=role, log2_Q=math.log2(Q), prime_1_mod_2048=ntt_friendly(Q, N_ACC),
+                           widths_L4=list(w), **kernel_limits(Q),
+                           mac_plan={be: {t: list(v) for t, v in mac_plan(p, be).items()} for be in ("ifma", "avx512")}))
+        rows.append(dict(s2=s2, sampler=c.sampler, min_msg_bits=k, var_fQ=2 * 4 ** k, fit_log2_Q=dvw_log2Q(s2),
+                         linear_log2_Q=dvw_log2Q_linear(s2), preset_Q=c.Q, candidates=cq))
+    note = ("Every Q here must be confirmed with the original DvW estimator (beta >= 335) and the Lattice Estimator "
+            "(LWE view of f', lambda >= 128) before any security claim: estimator-inputs section 6. Plan C1's rule: "
+            "per s2 the largest passing candidate <= 2^27.6 becomes the preset Q.")
+    if a.json:
+        json.dump(dict(label="R4-4 4b accvar: NOT a security estimate; Q extrapolated from the DvW fit [Mod], kernel "
+                             "limits and MAC plan exact [Exact]",
+                       fit=dict(A=A, B=B, points=points, linear_bits_per_doubling=slope), s2=rows, note=note),
+                  sys.stdout, indent=1)
+        print()
+        return 0
+    print("== accvar: R4-4 4b, accumulator noise wider than 8 (instance S5) ==")
+    print("NOT a security estimate. Q above s2 = 8 is extrapolated from a fit to the DvW boundary (beta = 335, N = 1024) "
+          "of the four P1 presets [Mod]; primality, the kernel limits of include/kernels/Bounds.h and the kernels' MAC "
+          "plan are exact integer conditions [Exact].")
+    print("\n-- DvW fit (ln Q)^2 = A + B ln s2, least squares over the P1 presets [Mod] --")
+    print(f"A = {A:.5f}, B = {B:.5f}")
+    print_table(["s2", "noise", "Q", "log2 Q", "fit log2 Q", "fit - log2 Q (bit)"],
+                [[f"{x['s2']:g}", x["sampler"], f"{x['Q']:,}", f"{x['log2_Q']:.4f}", f"{x['fit_log2_Q']:.4f}",
+                  f"{x['residual']:+.4f}"] for x in points])
+    print(f"second form (design_presets 3.2): log2 Q linear in log2 s2 through VAR{s_a:g} and VAR{s_b:g}, "
+          f"{slope:+.6f} bit per doubling; the design takes the fit, the lower of the two")
+    print("\n-- noise variances: the rule s2 <= Var(f_Q) = 2p^2 and the extrapolated boundary [Mod] --")
+    print_table(["s2", "noise", "admitted from", "fit log2 Q", "linear log2 Q", "Param.h preset Q"],
+                [[f"{r['s2']:g}", r["sampler"], f"msg_bits {r['min_msg_bits']} (2p^2 = {r['var_fQ']})",
+                  f"{r['fit_log2_Q']:.3f}", f"{r['linear_log2_Q']:.3f} ({r['linear_log2_Q'] - r['fit_log2_Q']:+.3f})",
+                  f"{r['preset_Q']:,} (2^{math.log2(r['preset_Q']):.3f})"] for r in rows])
+    print("\n-- candidate Q: kernel limits [Exact] and the kernels' MAC plan at L = 4 (balanced widths) --")
+    print_table(["s2", "Q", "role", "log2 Q", "max_terms", "2-bit stored L", "3-bit stored L", "derived K_0 L",
+                 "U32 NTT", "MAC plan ifma (auto)", "MAC plan avx512"],
+                [[f"{r['s2']:g}", f"{x['Q']:,}", x["role"], f"{x['log2_Q']:.3f}", f"{x['max_terms']:,}",
+                  f"{x['L_2bit_stored']:,}", f"{x['L_3bit_stored']:,}", f"{x['L_derived_k0']:,}",
+                  "yes" if x["u32_ntt"] else "no", fmt_plan(x["mac_plan"]["ifma"]), fmt_plan(x["mac_plan"]["avx512"])]
+                 for r in rows for x in r["candidates"]])
+    bad = [f"{x['Q']:,}" for r in rows for x in r["candidates"] if not x["prime_1_mod_2048"]]
+    print("Every Q above is a prime = 1 mod 2048." if not bad else f"NOT a prime = 1 mod 2048: {', '.join(bad)}")
+    print("max_terms = floor((2^62 - 1 - Q)/(Q - 1)^2): products inner_product_lazy sums before a reduction (chunked "
+          "beyond). 2-bit / 3-bit stored L: the largest L with src_per_reduce >= 4 / >= 8 (no in-place reduction in a "
+          "P2 2-bit layer / a Stack A 3-bit layer). derived K_0 L: the largest L of the unreduced derivation (3 L Q^2 + "
+          "3 L (Q - 1)^2 + Q < 2^62), else the reduced one runs. U32 NTT: 21 Q < 2^32. MAC plan: mac_plan() under the "
+          "ifma and avx512 back ends (block set and forward mode per layer type, as the kernels choose them). The "
+          "presets use L = 4: inside every limit; VAR128's 3-bit layers (Stack A) would need the chunked path (L <= 3).")
+    print(note)
     return 0
 
 
@@ -2969,8 +3263,88 @@ def cmd_selftest(a) -> int:
                f"n={n} cost-model main loop / (n C_N) == P0-A transforms per message")
     selftest_raised(expect)
     selftest_kernels(expect)
+    selftest_r4_4(expect)
     print(f"\n{len(fails)} failure(s)")
     return 1 if fails else 0
+
+
+# R4-4 selftest constants (spec S5a 5.4 and appendix A.2) [Exact]
+P1_CANDIDATES_P0C = (   # the P1 candidates as the P0-C model (1a7ac1c) wrote them: R4-4 must leave them unchanged
+    (0.5, "ternary (current)", 925_697, (4, 4, 4, 4, 4), 335.3),
+    (2.0, "uniform {-2..2}", 5_308_417, (6, 6, 6, 5), 335.1),
+    (4.0, "uniform {-3..3}", 11_778_049, (6, 6, 6, 6), 335.6),
+    (8.0, "centered binomial, 16 pairs", 25_417_729, (7, 6, 6, 6), 335.1),
+)
+R4_4_FIT = ("214.2311", "36.7675")    # A, B of acc_fit() to four decimals
+# kernel_limits(): max_terms, 2-bit / 3-bit stored L, derived K_0 L (= S3a's [p4b-bounds] thresholds at 106M / 203M / 403M)
+R4_4_LIMITS = {25_417_729: (7138, 1784, 892, 1189), 52_746_241: (1657, 414, 207, 276), 106_524_673: (406, 101, 50, 67),
+               209_651_713: (104, 26, 13, 17), 203_274_241: (111, 27, 13, 18), 403_150_849: (28, 7, 3, 4)}
+
+
+def selftest_r4_4(expect) -> None:
+    """R4-4 checks of selftest (spec S5a 5.4): 4b (the DvW fit, the candidates, their kernel limits, the noise rule
+    s2 <= 2p^2, the P1 candidates unchanged, include/Param.h's ACC_PARAM_VAR16..VAR128 blocks, eval --acc-q)."""
+    def refused(fn):
+        try:
+            fn()
+        except ValueError:          # InputError included
+            return True
+        return False
+    A, B = acc_fit()
+    res = [dvw_log2Q(c.s2) - math.log2(c.Q) for c in P1_CANDIDATES]
+    expect((f"{A:.4f}", f"{B:.4f}") == R4_4_FIT and max(map(abs, res)) < 0.005,
+           f"R4-4 fit (ln Q)^2 = A + B ln s2 over the P1 presets (least squares): A = {A:.4f}, B = {B:.4f}; fit - log2 Q "
+           + " / ".join(f"{r:+.4f}" for r in res) + " bit, each within 0.005")
+    ok = True
+    for c, bits in zip(P4B_CANDIDATES, (26, 27, 28, 29)):
+        m = re.search(r"(\d+) pairs", c.sampler)
+        ok &= (ntt_friendly(c.Q, N_ACC) and (c.Q - 1).bit_length() == bits == sum(c.widths)
+               and c.widths == balanced_widths(c.Q, 4) and m is not None and int(m.group(1)) == 2 * c.s2
+               and c.beta_doc is None and acc_candidate(c.s2) is c)
+    expect(ok, "R4-4 4b candidates s2 = 16/32/64/128: Q prime = 1 mod 2048, bit_width(Q-1) = 26/27/28/29 = the sum of "
+               "the balanced L = 4 widths, CBD eta = 2 s2 pairs, never estimated (beta None), found by acc_candidate()")
+    q21 = -(-(1 << 32) // 21)
+    v64 = acc_candidate(64.0).Q
+    expect(all(c.Q == prime_below(dvw_log2Q(c.s2)) for c in P4B_CANDIDATES if c.s2 != 64.0)
+           and prime_below(dvw_log2Q(64.0)) == 209_651_713 and v64 == prime_below(27.599) == 203_274_241
+           and 1 << 26 <= v64 < q21,
+           f"R4-4 Q of VAR16/32/128 = prime_below(fit); VAR64 = prime_below(27.599) = 203,274,241 in [2^26, "
+           f"ceil(2^32/21) = {q21:,}), below the fit prime 209,651,713 (plan C1)")
+    lim = {Q: tuple(kernel_limits(Q)[k] for k in ("max_terms", "L_2bit_stored", "L_3bit_stored", "L_derived_k0"))
+           for Q in R4_4_LIMITS}
+    expect(lim == R4_4_LIMITS and all(v[0] == ((1 << 62) - 1) // (Q - 1) ** 2 for Q, v in lim.items()),
+           "R4-4 kernel limits (Bounds.h): max_terms 1657 / 406 / 104 / 28 at the fit primes, 111 at 203,274,241 (= "
+           "floor((2^62-1)/(Q-1)^2)); 2-bit / 3-bit stored L and derived K_0 L as design_presets 3.5 and A.2")
+
+    def chk(s2, k):
+        return lambda: replace(p1_params(2048, s2), msg_bits=k).check()
+    expect(refused(chk(32.0, 1)) and not refused(chk(32.0, 2)) and refused(chk(64.0, 2)) and not refused(chk(64.0, 3))
+           and not refused(chk(8.0, 1)) and refused(lambda: replace(paper_params(2048), s2=8.5).check())
+           and not refused(lambda: replace(paper_params(2048), s2=512.0, msg_bits=4).check())
+           and refused(lambda: replace(paper_params(2048), s2=513.0, msg_bits=4).check()),
+           "R4-4 Params.check(): s2 <= Var(f_Q) = 2p^2: s2 = 32 refused at msg_bits 1, accepted at 2; 64 refused at 2, "
+           "accepted at 3; 8 at 1 and 512 at 4 accepted (equality), 8.5 at 1 and 513 at 4 refused")
+    expect(tuple((c.s2, c.sampler, c.Q, c.widths, c.beta_doc) for c in P1_CANDIDATES) == P1_CANDIDATES_P0C,
+           "R4-4 P1_CANDIDATES unchanged (the literal tuple of the P0-C model; tables keeps its checks)")
+    try:
+        got = {c.s2: params_from_param_h(_param_h_path, "CONFIG_AMORTIZED_2048", (f"ACC_PARAM_VAR{c.s2:g}",))
+               for c in P4B_CANDIDATES}
+        same = all((g.Q, g.s2, g.acc_widths, g.aut_widths) == (c.Q, c.s2, c.widths, c.widths)
+                   for c, g in zip(P4B_CANDIDATES, got.values()))
+        detail = ""
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        same, detail = False, f" ({e})"
+    expect(same, f"R4-4 {Path(_param_h_path).name} ACC_PARAM_VAR16..VAR128 (read as CMake's -D): Q, noise variance "
+                 f"(CBD eta/2) and accumulator / automorphism widths == P4B_CANDIDATES" + detail)
+    v64p = replace(p1_params(2048, 64.0), msg_bits=3)
+    expect(parse_acc_q(["64=209651713", "32 = 108,986,369"]) == {64.0: 209_651_713, 32.0: 108_986_369}
+           and all(refused(lambda x=x: parse_acc_q(x)) for x in (["3=5"], ["64:209651713"], ["64=x"], ["64=1", "64=2"]))
+           and "extrapolated from the DvW fit" in acc_s5_text(v64p)
+           and "not covered by any estimate" in acc_s5_text(replace(v64p, Q=209_651_713))
+           and "not covered by any estimate" in acc_s5_text(replace(v64p, s2=20.0))
+           and acc_rule_dict(v64p) == {"s2": 64.0, "var_fQ": 128, "dvw_input": 64.0, "s5": True},
+           "R4-4 eval --acc-q S2=Q parsing (candidate s2 only, each once) and the S5 text: 'extrapolated' at a 4b "
+           "candidate's Q, 'not covered by any estimate' for any other (Q, s2) pair; acc_rule s2 / 2p^2 / DvW input")
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
@@ -3256,7 +3630,12 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--config", help="Param.h config name, e.g. CONFIG_AMORTIZED_2048")
     e.add_argument("-D", "--define", action="append", help="extra -D flag for --param-h (repeatable), "
                                                           "e.g. -D ACC_PARAM_VAR8 -D KS_PARAM_SHORT")
-    e.add_argument("--acc", type=float, help="P1 accumulator candidate by s2: 0.5, 2, 4 or 8 (sets Q, s2, widths)")
+    e.add_argument("--acc", type=float, help="accumulator candidate by s2 (sets Q, s2, widths): P1 0.5, 2, 4 or 8; "
+                                             "R4-4 16, 32, 64 or 128 (4b, Q extrapolated: S5; msg_bits >= 2, 2, 3, 3)")
+    e.add_argument("--acc-q", action="append", metavar="S2=Q",
+                   help="R4-4: Q for noise variance S2 (repeatable, e.g. 64=209651713, an estimator's answer): replaces "
+                        "the Q of the candidate or preset with that s2; its widths stay if they cover Q, else balanced "
+                        "with the same number of digits")
     e.add_argument("--n", type=int)
     e.add_argument("--q", type=int)
     e.add_argument("--h", type=int)
@@ -3354,6 +3733,9 @@ def build_parser() -> argparse.ArgumentParser:
     lt.add_argument("--kappa", type=float, default=1.0,
                     help="outputs summed at the next bootstrap's input (default 1: an output read alone)")
     lt.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
+    lt.add_argument("--acc", help="comma list of accumulator noise variances s2 (default 0.5,2,4,8: paper, VAR2, VAR4, "
+                                  "VAR8); R4-4 4b 16,32,64,128 (Q extrapolated: S5): message widths with s2 > 2p^2 are "
+                                  "skipped with a note")
     ks_options(lt)
     lt.set_defaults(func=cmd_lut)
 
@@ -3363,6 +3745,13 @@ def build_parser() -> argparse.ArgumentParser:
     tk.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
     ks_options(tk)
     tk.set_defaults(func=cmd_twokey)
+
+    av = sub.add_parser("accvar", help="R4-4 4b: DvW fit, candidate Q per noise variance s2 > 8 and their kernel "
+                                       "limits (not a security estimate)")
+    av.add_argument("--s2", default="16,32,64,128",
+                    help="comma list of noise variances, each a candidate's (default 16,32,64,128; 0.5..8: P1 presets)")
+    av.add_argument("--json", action="store_true", help="machine-readable output")
+    av.set_defaults(func=cmd_accvar)
 
     st = sub.add_parser("selftest", help="internal consistency checks")
     st.add_argument("--param-h", help="check the R4-1 Q' table of this Param.h (default include/Param.h)")
