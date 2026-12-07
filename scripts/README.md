@@ -10,7 +10,7 @@
 - P3-A two-key：F → f_s 這次 key switch 的雜訊、它在 p_fail 裡的位置，以及各參數組能用的最大 σ_e（`twokey`）
 - R4-1 升高模數的 external key switch：accumulator 從 Q 換到 Q′、在 Q′ 用 F 做 key switch、再換到 q 的雜訊（`eval`／`lut`／`twokey` 的 `--ks-qbits`），以及新實例 S4 的 estimator 輸入（`estimator-inputs` 第 5 節）
 - R4-2 b 部分（kernel 的乘加）：kernel 實際存的 BSK 大小（32-bit 金鑰 panel，`eval --kernels panel32`）、kernel 的 MAC plan（每種層型用哪一組 block、哪個 forward 輸出模式），以及和 Stack A 共用的分段成本模型與單位成本（`eval --cost segments --unit-costs ...`）
-- R4-3 Stack A（item 3）：P2 schedule（每層 2／3 bit、每層自己的 gadget，`E<L>` 精確或 `A<L>` 捨去最低位）的每層雜訊模型、計數、MAC plan 和分段成本（`eval`／`lut` 的 `--schedule`、`--acc-drop-bits`）
+- R4-3 Stack A（item 3）：P2 schedule（每層 2／3 bit、每層自己的 gadget，`E<L>` 精確或 `A<L>` 捨去最低位）的每層雜訊模型、計數、MAC plan 和分段成本（`eval`／`lut` 的 `--schedule`、`--acc-drop-bits`），以及 schedule 的搜尋引擎（`schedule`）
 
 只用 Python 3 標準函式庫（3.13 測過），不需安裝套件。**本程式不估任何安全度**：β 和 λ0 一律要用原版 Sage script 跑。
 
@@ -49,7 +49,9 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 python3 scripts/noise_model.py eval ... --p2 --cost segments --unit-costs hexl-vm --unit-costs c8a_auto.json   # 自己量的單位成本
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
         --Bq 4 --drop 4 --p2 --msg-bits 2 --schedule 2/A5,3/A4,3/A5   # R4-3：n=2048 2^-100 點的每層模型，2^-110.08
-python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉、R4-1 對 C++ 報表、R4-2b 的大小與成本、R4-3 的模型）
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # R4-3：搜尋 schedule（design_stacka 4.6）
+python3 scripts/noise_model.py schedule --n 2048 --claim -120 --two-key --ks-qbits 26    # R4-3：plan 7.1 的 preset（兩把鑰匙、KS 在 Q′）
+python3 scripts/noise_model.py selftest            # 內部一致性（含 p_acc 對暴力枚舉、R4-1 對 C++ 報表、R4-2b 的大小與成本、R4-3 的模型與引擎）
 ```
 
 `eval` 的旗標會覆寫 preset；換了 accumulator（`--acc`、`--Q`、`--widths`、`--acc-base`、`--L`）而沒指定 automorphism gadget 時，aut 寬度等於 accumulator 寬度。`--p2-odd-ksaut`（P2 奇數層仍走 ksk_aut，多算一次 E_ksaut；C++ 的 `include/NoiseModel.h` 一律這樣算，所以 n=8192 要加這個旗標才和程式的報表一致）和 `--p2-k0-derived`（K_0 不儲存、用到時推出：每層 6 個單位，每個 2-bit 層少存 1 個 EncV、少 L 個乘加）是文件沒有預設的選項；`lut`、`twokey` 也接受 `--p2-k0-derived`。
@@ -206,9 +208,9 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - `mac_plan`：上表每一格；IFMA52 的三個模式和 U32 運算元的邊界（邊界上成立、外一步不成立）。
   - `cost_segments`：`hexl-vm` 和 design_stacka 4.4 的式子（照它的原型逐項寫出來）在 12 個設定上相同（相對差 < 10^-12）；n=2048 P2-VAR8 L4 的 2761.5 對第一輪的 2761.6；每段和次數一致（transforms = 主迴圈 transform 數 × c_tr 等，K_0 存的和推出的）；`kernels-vm` 在對等設定的 transform 是 ×0.95；每個 preset 經過 JSON 之後算出相同的成本，`"base"` 有效；不合法的輸入都被拒絕。
 
-## R4-3 Stack A：P2 schedule 的模型、計數與成本（`--schedule`、`--acc-drop-bits`、`--blocks`）
+## R4-3 Stack A：P2 schedule 的模型、計數、成本與搜尋（`--schedule`、`--acc-drop-bits`、`--blocks`、`schedule`）
 
-對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 8ffdd3a 逐字相同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項。
+對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 8ffdd3a 逐字相同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項和子指令。
 
 **Schedule 的寫法**（和 C++ 的 `p2::Schedule::parse`、CMake 相同）：
 - `layer = k[/(A|E)L]`，逗號分隔，從第一層寫到最後一層；k ∈ {1, 2, 3}，L ∈ 2..15，不能有空白。
@@ -264,6 +266,24 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 
 **`lut --schedule S [--acc-drop-bits W]`**：P2 那幾列用這個 schedule（每層模型，有尾層時 E_ksaut 算一次）。沒給 `--n` 時只列 ℓ_pos + 1 等於 schedule 位元數的 n；加 `--acc-drop-bits W` 時只列最低位是 W 位的 accumulator 組，其他的印一行原因。成本欄是同一個 schedule 下，相對二元版本（預設 KS gadget）的比值。
 
+**`schedule`：schedule 的搜尋（`search_schedules`；S5b 的 `lutpresets` 也包裝它）。**
+
+```sh
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.781
+python3 scripts/noise_model.py schedule --n 4096 --claim -120 --two-key --ks-qbits 27    # plan 7.1：2/A4,3/A4,3/A4,2/A4 + (256,2,11)
+python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --target -64 --max-ksk-mib today --json
+python3 scripts/noise_model.py schedule --n 2048 --claim -120 --two-key --ks-qbits 26 --uniform --L 4,5   # 只看 item 1 的列
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl-vm --unit-costs c8a.json --rank c8a
+```
+
+- 輸入只取參數本身：n、q、h、ℓ_pos、Q、ς²、`--msg-bits`（預設 2）、預設 gadget（`--widths`：只改 `gadget_Q`，它的 L 決定 `current` 下哪些精確 K = 4 層跑 block）、aut gadget（preset 的，或 `--aut-widths`；critique F4）。基準是 `--acc s2`（預設 8，VAR8）或 `--param-h`／`--config`／`-D`；`--Q`、`--s2` 可以給任意的 (Q, ς²)（沒給寬度時兩個 gadget 都改成新 Q 的平衡寬度，位數照 preset）；`--h`、`--lpos` 對應 CMake 的 `HAMMING`、`L_POS`。
+- 目標：`--target T`，或 `--claim C [--margin 2]`（目標 C − margin）。`--two-key`：兩把鑰匙，在 σ_e = `--sigma-floor`（預設 1）要達到目標，並列出 σ_e 上限；`--two-key-sigma s`：固定的 σ_e。`--ks-qbits b`：external KS 在 Q′（要兩把鑰匙）。LUT（p ≥ 4）用 κ E_out + E_round + V_2k（`--kappa`），NAND 用 E_out + V_2k/4。
+- 演算法：每組單位成本（`--unit-costs`，可重複，預設 hexl-vm 和 kernels-vm）各跑一次 Pareto DP（design_stacka §4.5）。中間層的順序不影響成本和雜訊，所以對多重集合做 DP（選項一個一個加入，每個多重集合只產生一次），第一層（k = 2）和尾層之後再加。選項是 L ∈ `--L`（預設 3..7）的 E<L>、A<L>，中間層 k ≤ `--max-k`（3 或 2；K = 16 不支援）。對每個 external KS gadget（在 q：base 2–32、每個 drop；在 Q′：base 2–1024、ℓ′ ≤ 4，也就是 CMake 和 `init_gadget` 接受的），前緣上能讓 p_fail ≤ 目標的點都是可行的。每個 schedule 取能讓它可行的最短 gadget（同長度取 p_fail 最低的），所以每個 schedule 只有一列，在每組成本下都相同；`--max-ksk-mib today|X` 限制 KSK。
+- 輸出：先印每組成本「今天的列」：今天的排法、精確的 E4 或 E5（`ACC_WIDTHS=E<L>`，沒有 `P2_SCHEDULE`）、一把鑰匙、KS 在 q、達到目標最便宜的 KS gadget。再印各組最便宜的 `--top`（預設 10）列的聯集，每列有：schedule、KS gadget（q 或 Q′）、log2 p_fail（兩把鑰匙時在 σ_e = floor）、σ_e 上限、transform／MAC（profile 算法，括號是 wrap）、EncV／列、BSK MiB（括號是 panel）、KSK、每組的 µs 和相對那組今天的列的比值，以及它是哪幾組的 winner（`winner_of`）。依 `--rank`（預設第一組）的成本排序。每組 winner 印一行 cmake，`--cmake` 每列都印；`--json` 輸出全部欄位。
+- cmake 參數：`-DPARAM`、`-DACC_PARAM`（沒有符合的 preset 時改用 `-DACC_Q`／`-DACC_NOISE`）、`-DENABLE_P2=ON`、`-DMSG_BITS`、和 config 不同時的 `-DHAMMING`／`-DL_POS`、和 preset 不同時的 `-DACC_WIDTHS`／`-DAUT_WIDTHS`、兩把鑰匙（`-DTWO_KEY=ON`；`--claim C` 時 `-DP_FAIL_CLAIM=C`，σ_e 自動取 C − 2；目標不是 C − 2 時再加 `-DTWO_KEY_SIGMA`＝σ_e 上限取到小數兩位，`--two-key-sigma s` 時就是 s）、KS（`-DKS_QBITS`；不是預設 gadget 時加 `-DKS_BQ`／`-DKS_DROP`）、`-DP2_SCHEDULE`（`--uniform` 的列沒有）、`-DSELECTED_FUNC=BOOTSTRAP`。
+- **S4a 的 `kernels-vm` winner。** `--blocks current` 下 K = 8 和近似層用參照的乘加計價，所以 `kernels-vm` 的 winner 是精確的 K = 4 排法，或只混一兩個參照層 [Mod，目前的 preset]：兩把鑰匙、claim −120 的點，n=2048／4096 是今天的 2/E4 排法（S1 的 preset），n=8192 是 `2/E4,3/A4,2/E4,2/E4,2/E4`（×0.916）；2^-100（KS 在 q、KSK 上限）n=4096 是今天的排法，n=2048 的 `2/E4,3/A5,3/A5` 還比今天在 auto 下的列慢（×1.040），n=8192 的 `2/E4,3/A5,2/E4,2/E4,2/E4` 是 ×0.990。這對 S4a 的程式是對的：Stack A 的設定在 S4b 之前是 hexl 的設定（S4 spec §1.4）。`--blocks all`（S4b）下兩組成本都選 Stack A 的 preset：對今天的對等設定在 kernels-vm 下是 ×0.644／×0.677／×0.692（K = 8 用 K = 4 的係數）[Mod]。
+- 整數的計數、大小和 noise 都由這個檔案的函式重算（`noise`、`cost_segments`、`macs_per_msg`、`bsk_bytes`……），引擎的 DP 只用來挑選。
+
 **`selftest` 新增的檢查（R4-3）：**
 - 今天的排法寫成 schedule（n = 2048／4096／8192 × NAND L4、2-bit L4、L5 KS(4,·,4)、L5 KS(8,·,6) × K_0 存或推出，共 24 組）：log2 p_fail 和 `noise(p, "p2", odd_ksaut=True)` 相同（schedule 這條路在有尾層時算一次 E_ksaut，和 C++ 相同；預設的 `odd_ksaut=False` 在 n=8192 差 0.10 到 2.93 bit），MAC = `macs_per_msg` + 4h（wrap 另列），transform、EncV、BSK（8 byte 和 panel）、`cost_terms`、`cost_segments` 完全相同。
 - 每層的 digit／捨去項和 n=2048 2^-100 點的數字（2^-110.0832、σ 4790.30、644／3,496（+0.1797）、36 EncV／129 列、BSK 48,611,328 B、KSK 64 MiB）。
@@ -272,6 +292,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 - EncV（3-bit 中間層 15），parser 的每一種拒絕（訊息和 C++ 相同），S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
 - 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），全 digit 的 block 上限，K_0 推出的拒絕。
 - 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
+- 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）。
 
 ## `experiments/`
 

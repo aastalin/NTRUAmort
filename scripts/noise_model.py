@@ -29,7 +29,8 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   (eval --cost segments --unit-costs hexl-vm|kernels-vm|FILE.json)
 * R4-3 (Stack A): P2 schedules of 2- and 3-bit layers with a gadget per layer, exact E<L> or approximate A<L>
   (the lowest digit dropped with mean-zero rounding): the per-layer noise model of include/NoiseModel.h, counts,
-  sizes, the per-layer MAC plan and segment costs (eval/lut --schedule, --acc-drop-bits, --blocks)
+  sizes, the per-layer MAC plan and segment costs (eval/lut --schedule, --acc-drop-bits, --blocks), and the
+  schedule search engine (`schedule`, search_schedules: one Pareto DP per unit-cost set)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -42,6 +43,7 @@ Subcommands (run `noise_model.py <cmd> -h` for the options):
     estimator-inputs  ready-to-paste Sage snippets and a record template
     lut               P3-C: noise and p_fail of 2^k-message lookup tables, and the KS gadget they need
     twokey            P3-A: largest switching-key noise sigma_e per set, q/sigma_e, smaller h
+    schedule          R4-3: Stack A schedule search (P2 layers and gadgets x external-KS gadgets)
     selftest          internal consistency checks of this script
 """
 
@@ -1459,6 +1461,360 @@ def schedule_layer_rows(p: Params, k0_derived: bool = False) -> list[dict]:
                         merged=merged, encv=layer_encv(s, first, k0_derived), units=t["units"], digit=t["digit"],
                         dropped=t["dropped"], noise=t["digit"] + t["dropped"]))
     return out
+
+
+# ---------------------------------------------------------------------------
+# R4-3: the schedule search engine (design_stacka 4.5, spec S4 3.K; plan 3.10: one engine, S5b's lutpresets wraps it)
+# ---------------------------------------------------------------------------
+
+def gadget_options(Q: int, Ls=(3, 4, 5, 6, 7), *, approx: bool = True, exact: bool = True) -> list[tuple]:
+    """(stored widths, drop) of E<L> and A<L> at Q for each L of Ls (the tags of the grammar; design_stacka 4.5)."""
+    out = []
+    for L in Ls:
+        try:
+            w = balanced_widths(Q, L)
+        except ValueError:
+            continue
+        if exact:
+            out.append((w, 0))
+        if approx and L >= 2:
+            out.append((w[1:], w[0]))
+    return out
+
+
+def canonical_schedule(sched) -> tuple:
+    """First layer, the middle layers by k descending (3-bit before 2-bit), then L, approximate before exact; the tail
+    last (design_stacka 4.5 step 5: cost and noise do not depend on the middle layers' order)."""
+    if len(sched) <= 2:
+        return tuple(sched)
+    tail = sched[-1:] if sched[-1].k == 1 else ()
+    mid = sched[1:len(sched) - len(tail)]
+    return (sched[0],) + tuple(sorted(mid, key=lambda s: (-s.k, s.L, s.exact, s.widths))) + tuple(tail)
+
+
+def _pareto(points):
+    """(cost, noise, payload) points -> the lower-left front, cost ascending and noise strictly descending (equal
+    points keep the first one: the sort is stable)."""
+    out = []
+    for pt in sorted(points, key=lambda x: (x[0], x[1])):
+        if not out or pt[1] < out[-1][1]:
+            out.append(pt)
+    return out
+
+
+def _layer_cost(s: LayerSpec, first: bool, C: dict, step) -> float:
+    """us per key coefficient and source of one layer (cost_segments_schedule's terms, K_0 stored)."""
+    path, fwd = step
+    if s.k == 1:
+        return s.L * _unit(C, "c_tr", fwd) + C["c_dec"] + C["c_move1"] + s.rows * _unit(C, "c_mac1", path)
+    c = s.L * _unit(C, "c_tr", fwd) + C["c_dec"] + C["c_move"] + s.K * s.rows * _unit_mac(C, path, s.K)
+    return c + s.K * _unit(C, "c_mono", path) if first else c
+
+
+def schedule_front(p: Params, C: dict, opts, *, max_k: int = 3, blocks: str = "current") -> list[tuple]:
+    """The Pareto front of the schedules of p.bits bits under one cost set (design_stacka 4.5): points (us per
+    message of the layers and the tail's ksk_aut steps, bracket, canonical layers).  The middle layers are
+    order-free: a Pareto DP over multisets (unbounded knapsack over the options, so each multiset is built once);
+    the first layer (k = 2: E/A of opts) and an optional 1-bit tail are added after.  Noise: the per-layer bracket
+    with K_0 stored (E_ACC0 + h sum(digit + dropped) + E_ksaut with a tail)."""
+    mode, backend = resolve_blocks(blocks), C["backend"]
+    types = mac_plan(p, backend) if (backend != "hexl" and mode == "current") else None
+    fv = 4 * p.p_msg * p.p_msg * p.v
+
+    def cost(s, role):
+        return p.h * _layer_cost(s, role == "first", C, _layer_step(p, s, role, backend, mode, types))
+
+    def nz(s):
+        return p.h * (layer_units(s.k) * p.N * p.s2 * sum(map(gamma2, s.widths))
+                      + ((1 + p.N * fv) * gamma2(s.drop) if s.drop else 0.0))
+    bits = p.bits
+    mid = [[] for _ in range(bits + 1)]
+    mid[0] = [(0.0, 0.0, ())]
+    for k in range(2, max_k + 1):
+        for w, d in opts:
+            s = LayerSpec(k, w, d)
+            c, e = cost(s, "middle"), nz(s)
+            for b in range(k, bits + 1):
+                if mid[b - k]:
+                    mid[b] = _pareto(mid[b] + [(c0 + c, e0 + e, pl + (s,)) for c0, e0, pl in mid[b - k]])
+    aut = 0.0                              # the tail's ksk_aut steps, per message
+    if bits >= 3:
+        step = _HELPER if backend == "hexl" else mac_plan(p, backend)["aut"]
+        aut = p.h * 2 ** (p.l_pos - 1) / p.n * (p.L_aut * _unit(C, "c_tr", step[1]) + C["c_dec"] + C["c_move"]
+                                                 + p.L_aut * _unit(C, "c_mac1", step[0]))
+    e_ksaut = p.N * p.s2 * sum(map(gamma2, p.aut_widths))
+    tails = [(0.0, 0.0, ())] + [(cost(t, "tail") + aut, nz(t) + e_ksaut, (t,)) for t in
+                                (LayerSpec(1, w, d) for w, d in opts)]
+    out = []
+    for w, d in opts:
+        l0 = LayerSpec(2, w, d)
+        c0, e0 = cost(l0, "first"), p.N * fv / 4 + nz(l0)
+        for ct, et, tl in tails:
+            rb = bits - 2 - len(tl)
+            if rb < 0:
+                continue
+            out += [(c0 + cm + ct, e0 + em + et, canonical_schedule((l0,) + plm + tl)) for cm, em, plm in mid[rb]]
+    return _pareto(out)
+
+
+def _ks_candidates(p: Params, ks_qbits: int, max_lq: int | None) -> list[tuple[int, int, int]]:
+    """(B, drop, l) of the external-KS gadgets searched: at q KS_BASES with every drop; at Q' (ks_qbits = b)
+    KS_BASES_RAISED with l' <= 4 (ks_gadgets: what CMake and helper::init_gadget accept); l <= max_lq (KSK cap)."""
+    pk = replace(p, ks_qbits=ks_qbits)
+    return [(B, d, gadget_len(pk.ks_mod, B, d)) for B, d in ks_gadgets(pk)
+            if max_lq is None or gadget_len(pk.ks_mod, B, d) <= max_lq]
+
+
+def _lp_at(r: Noise, br: float, kappa: float, lut: bool) -> float:
+    """log2 p_fail of budget r with its bracket replaced by br (NAND: E_out + V_2k/4; LUT: kappa E_out + E_round +
+    V_2k), the same arithmetic as noise(...).log2_pfail / log2_pfail_lut for a schedule of bracket br."""
+    t = replace(r, E_acc0=br, n_ep=0, n_aut=0, E_layers=0.0, E_dropped=0.0)
+    return t.log2_pfail_lut(kappa) if lut else t.log2_pfail
+
+
+def _sigma_e_max(p: Params, target: float, kappa: float, lut: bool) -> float:
+    """The largest sigma_e of the F -> f_s switch with p_fail <= 2^target (two_key_sigma_for with kappa)."""
+    def lp(sig):
+        r = noise(replace(p, tk_sigma=sig), "p2")
+        return r.log2_pfail_lut(kappa) if lut else r.log2_pfail
+    if lp(0.0) > target:
+        return 0.0
+    lo, hi = 0.0, 1.0
+    while lp(hi) <= target:
+        hi *= 2
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if lp(mid) <= target else (lo, mid)
+    return lo
+
+
+def _uniform_layers(p: Params, L: int) -> tuple[LayerSpec, ...]:
+    return parse_schedule("", p.Q, p.l_pos, balanced_widths(p.Q, L))
+
+
+def today_row(p: Params, target: float, C: dict, *, kappa: float = 1.0, Ls=(4, 5)) -> dict | None:
+    """Today's row under cost set C (design_stacka 4.6, plan 7.1): today's layout with the uniform exact E4 or E5
+    gadget (ACC_WIDTHS = E<L>, no P2_SCHEDULE), one key, the external KS at q, the cheapest (B_q, drop) meeting the
+    target (ties: the shorter gadget, then the lower p_fail); None if none does."""
+    best, lut = None, p.msg_bits > 1
+    for L in Ls:
+        pl = replace(p, acc_widths=balanced_widths(p.Q, L), schedule=None, acc_drop=0, ks_qbits=0, tk_sigma=0.0)
+        for B, d, l in _ks_candidates(pl, 0, None):
+            pk = replace(pl, Bq=B, drop_q=d)
+            r = noise(pk, "p2", odd_ksaut=True)
+            lp = r.log2_pfail_lut(kappa) if lut else r.log2_pfail
+            if lp > target:
+                continue
+            c = cost_segments(pk, "p2", C)["total"]
+            key = (c, l, lp)
+            if best is None or key < best["key"]:
+                best = dict(key=key, p=pk, cost=c, log2_pfail=lp, layers=_uniform_layers(p, L), uniform_L=L)
+    return best
+
+
+def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, rank=None, blocks: str = "current",
+                     ks_qbits: int = 0, two_key: bool = False, sigma_floor: float = 1.0, kappa: float = 1.0,
+                     max_k: int = 3, Ls=(3, 4, 5, 6, 7), max_ksk_mib=None, uniform: bool = False, top: int = 10,
+                     claim: int | None = None, fixed_sigma: bool = False) -> list[dict]:
+    """The Stack A schedule search (design_stacka 4.5; spec S4 3.K), the one engine of R4 (S5b's lutpresets passes
+    exactly one cost set).  Inputs only from p: n, q, h, l_pos, Q, s2, msg_bits, the default gadget (acc_widths: the
+    build's gadget_Q, whose L_acc decides which exact K = 4 layers run blocked under blocks="current") and the aut
+    gadget (preset or explicit, critique F4); p's KS gadget and two-key fields are ignored.
+    One DP per cost set (schedule_front): for each external-KS gadget (at q: KS_BASES and every drop; ks_qbits = b:
+    at Q', KS_BASES_RAISED with l' <= 4), and each front point the gadget admits, a feasible row: log2 p_fail <=
+    target with one key, or with two keys at sigma_e = sigma_floor (NAND E_out + V_2k/4; LUT kappa E_out + E_round
+    + V_2k).  Per set its `top` cheapest rows (Pareto front points x KS gadgets; per schedule and digit count the
+    gadget with the lowest p_fail); the set's cheapest is its winner (row field winner_of).  The returned rows are
+    the union over the sets (deduplicated), each with its cost and ratio (to that set's today_row) under every set,
+    ordered by the rank set's cost (default: cost_sets[0]).  max_ksk_mib: None, a number, or "today" (today's row's
+    KSK under the rank set).  uniform: today's layout with exact E<L> per L of Ls only (item 1's rows: ACC_WIDTHS =
+    E<L>, no P2_SCHEDULE).  claim / fixed_sigma only shape the rows' cmake arguments.  Constant per-unit costs [A].
+    Every value of a row is recomputed with noise(), cost_segments() and the count functions of this file."""
+    if not target < 0:
+        raise InputError(f"the target log2 p_fail must be < 0 (got {target:g})")
+    if max_k not in (2, 3):
+        raise InputError(f"max_k must be 2 or 3 (K = 16 layers are not supported: critique feas 9 item 5; got {max_k})")
+    Ls = tuple(Ls)
+    if not Ls or any(not SCHED_MIN_L <= L <= SCHED_MAX_L for L in Ls):
+        raise InputError(f"every L of Ls must be in {SCHED_MIN_L}..{SCHED_MAX_L} (got {Ls})")
+    if top < 1:
+        raise InputError(f"top must be >= 1 (got {top})")
+    if ks_qbits and not two_key:
+        raise InputError("ks_qbits (the raised key switch) needs two keys, as CMake's KS_QBITS needs TWO_KEY=ON")
+    if two_key and not sigma_floor > 0:
+        raise InputError(f"two keys need sigma_floor > 0 (got {sigma_floor:g})")
+    if p.n not in PAPER_BASE:
+        raise InputError(f"n = {p.n}: the search needs an amortized parameter set (n in {sorted(PAPER_BASE)})")
+    sets = [unit_cost_set(c) for c in cost_sets]
+    names = [C["name"] for C in sets]
+    if len(set(names)) != len(names):
+        raise InputError(f"cost sets with the same name: {', '.join(names)}")
+    rank = names[0] if rank is None else rank
+    if rank not in names:
+        raise InputError(f"rank set {rank!r} is not one of the cost sets ({', '.join(names)})")
+    lut = p.msg_bits > 1
+    base = replace(p, schedule=None, acc_drop=0, ks_qbits=0, tk_sigma=0.0)
+    base.check()
+    if ks_qbits:                           # Q' in the table, q < Q' <= 2^30, = 1 mod 2n (as CMake / set_ks_modulus)
+        replace(base, ks_qbits=ks_qbits, Bq=raised_gadget(ks_qbits)[0], drop_q=raised_gadget(ks_qbits)[1],
+                tk_sigma=1.0).check()
+    todays = {C["name"]: today_row(base, target, C, kappa=kappa) for C in sets}
+    cap = max_ksk_mib
+    if cap == "today":
+        t = todays[rank]
+        if t is None:
+            raise InputError(f"max_ksk_mib = today: today's row misses 2^{target:g} (no KSK to cap at)")
+        cap = ksk_bytes(t["p"]) / MIB
+    max_lq = None
+    if cap is not None:
+        max_lq = math.floor(float(cap) * MIB / (p.N * p.n * 4) + 1e-9)
+        if max_lq < 1:
+            raise InputError(f"max_ksk_mib = {float(cap):g} leaves no external-KS gadget (one digit is "
+                             f"{p.N * p.n * 4 / MIB:g} MiB)")
+    tk = sigma_floor if two_key else 0.0
+    gadgets = []                           # (B, drop, l, budget with that gadget and an empty bracket)
+    for B, d, l in _ks_candidates(base, ks_qbits, max_lq):
+        pk = replace(base, ks_qbits=ks_qbits, Bq=B, drop_q=d, tk_sigma=tk)
+        gadgets.append((B, d, l, pk, noise(pk, "p2")))
+    by_l = [(l, [(B, d, r0) for B, d, lg, _, r0 in gadgets if lg == l]) for l in sorted({g[2] for g in gadgets})]
+    opts = gadget_options(p.Q, Ls)
+    per_set, rows = {}, {}
+    for C in sets:
+        if uniform:                        # item 1's rows: one exact E<L> everywhere, ACC_WIDTHS = E<L>
+            cands = []
+            for L in Ls:
+                pl = replace(base, acc_widths=balanced_widths(p.Q, L))
+                c = cost_segments(pl, "p2", C)
+                cands.append((c["total"] - c["fixed"] - c["external KS"], noise(pl, "p2", odd_ksaut=True).bracket,
+                              _uniform_layers(p, L), pl))
+            front = _pareto(cands)
+        else:
+            front = [(c, e, lay, None) for c, e, lay in schedule_front(p, C, opts, max_k=max_k, blocks=blocks)]
+        # the bracket of each front point as noise() computes it (the DP sums in another order)
+        exact_br = [noise(pl if pl is not None else replace(base, schedule=lay), "p2", odd_ksaut=True).bracket
+                    for _, _, lay, pl in front]
+        cand = set()                       # front points within `top` of the first one each gadget admits
+        for B, d, l, pk, r0 in gadgets:
+            lo, hi = 0, len(front)         # the first front point the gadget admits (noise descends along the front)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _lp_at(r0, exact_br[mid], kappa, lut) <= target:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            cand.update(range(lo, min(lo + top, len(front))))
+        cands = []
+        for i in sorted(cand):
+            # the row's KS gadget: the shortest that admits the schedule (the cheapest under every set), of those the
+            # one with the lowest p_fail; so one row per schedule, the same under every set
+            best = None
+            for l, group in by_l:
+                ok = [x for x in ((_lp_at(r0, exact_br[i], kappa, lut), B, d) for B, d, r0 in group) if x[0] <= target]
+                if ok:
+                    best = (l,) + min(ok)
+                    break
+            if best is None:
+                continue
+            l, lp, B, d = best
+            lay, pl = front[i][2], front[i][3]
+            text = schedule_text(lay, p.Q)
+            prow = replace(pl if pl is not None else replace(base, schedule=lay), ks_qbits=ks_qbits, Bq=B, drop_q=d,
+                           tk_sigma=tk)
+            c = cost_segments(prow, "p2", C, blocks=blocks)["total"]
+            cands.append(((c, l, lp, text), dict(key=text, p=prow, layers=lay, log2_pfail=lp, ks=(B, l, d))))
+        cands.sort(key=lambda x: x[0])
+        per_set[C["name"]] = [f["key"] for _, f in cands[:top]]
+        for _, f in cands[:top]:
+            rows.setdefault(f["key"], f)
+    out = []
+    for key, f in rows.items():
+        pr = f["p"]
+        costs = {C["name"]: cost_segments(pr, "p2", C, blocks=blocks)["total"] for C in sets}
+        out.append(_engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor,
+                               ks_qbits, blocks, uniform, claim, fixed_sigma))
+    out.sort(key=lambda r: (r["cost_us"][rank], r["ks"]["l"], r["log2_pfail"], r["schedule"]))
+    return out
+
+
+def _engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor, ks_qbits, blocks,
+                uniform, claim, fixed_sigma) -> dict:
+    """One result row of search_schedules (every value recomputed from the row's Params pr)."""
+    r = noise(pr, "p2", odd_ksaut=True)
+    B, l, d = f["ks"]
+    sig_max = _sigma_e_max(pr, target, kappa, lut) if two_key else None
+    lay = f["layers"]
+    return dict(
+        schedule=schedule_text(lay, p.Q), p2_schedule=None if uniform else schedule_text(lay, p.Q),
+        uniform=uniform, layers=[dict(k=s.k, tag=s.gadget_tag(p.Q), gadget=s.gadget_str(), L=s.L, rows=s.rows,
+                                      K=s.K, drop=s.drop) for s in lay],
+        acc_widths=list(pr.acc_widths),
+        ks=dict(at="Q'" if ks_qbits else "q", ks_qbits=ks_qbits, mod=pr.ks_mod, B=B, l=l, drop=d),
+        log2_pfail=f["log2_pfail"], sigma=r.sigma, sigma_floor=sigma_floor if two_key else None,
+        sigma_e_max=sig_max, E_dropped=r.E_dropped, bracket=r.bracket,
+        transforms=transforms_per_msg(pr, "p2"), macs=macs_per_msg(pr, "p2") + (0 if not uniform else 4 * pr.h),
+        mac_wrap_extra=mac_wrap_extra(pr), encv_per_coeff=encv_per_coeff(pr, "p2"), rows_per_coeff=rows_per_coeff(pr),
+        bsk_bytes=bsk_bytes(pr, "p2"), bsk_panel_bytes=bsk_bytes(pr, "p2", word_bytes=4, blocks=blocks),
+        ksk_bytes=ksk_bytes(pr), cost_us=costs,
+        ratio={n: (c / todays[n]["cost"] if todays[n] else None) for n, c in costs.items()},
+        winner_of=[n for n, keys in per_set.items() if keys and keys[0] == f["key"]],
+        cmake=cmake_args(pr, uniform=uniform, two_key=two_key, claim=claim, target=target, sigma_e=sig_max,
+                         fixed_sigma=sigma_floor if fixed_sigma else None))
+
+
+_NOISE_ARGS = (("TERNARY", 0.5),) + tuple((f"CBD{e}", e / 2) for e in range(1, 17)) + tuple(
+    (f"UNIFORM{b}", b * (b + 1) / 3) for b in range(1, 5))
+
+
+def cmake_args(pr: Params, *, uniform: bool = False, two_key: bool = False, claim=None, target: float = -64.0,
+               sigma_e=None, fixed_sigma=None) -> list[str]:
+    """CMake arguments of a configuration (the documented command lines of spec S4 3.M): PARAM, the accumulator
+    preset (ACC_PARAM; ACC_Q / ACC_NOISE when no preset fits), ENABLE_P2, MSG_BITS, HAMMING / L_POS when not the
+    config's, ACC_WIDTHS / AUT_WIDTHS when not the preset's, two keys (TWO_KEY, P_FAIL_CLAIM: sigma_e at claim - 2;
+    TWO_KEY_SIGMA when the target is not claim - 2), the external KS (KS_QBITS; KS_BQ / KS_DROP unless the default
+    gadget), P2_SCHEDULE (not for uniform rows), SELECTED_FUNC=BOOTSTRAP."""
+    n = pr.n
+    base = PAPER_BASE[n]
+    args = [f"-DPARAM=CONFIG_AMORTIZED_{n}"]
+    preset = next((c for c in P1_CANDIDATES if c.Q == pr.Q and c.s2 == pr.s2), None)
+    if preset is not None and preset.s2 != 0.5:
+        args.append(f"-DACC_PARAM=VAR{preset.s2:g}")
+        acc_w, aut_w = preset.widths, preset.widths
+    elif preset is not None:                # the paper set: Q = 925,697, ternary
+        acc_w, aut_w = uniform_widths(Q_PAPER, ACC_BASE_PAPER), uniform_widths(Q_PAPER, base["aut_base"])
+    else:
+        nz = next((name for name, v in _NOISE_ARGS if v == pr.s2), None)
+        args += [f"-DACC_Q={pr.Q}", f"-DACC_NOISE={nz}" if nz else f"-DACC_NOISE=?(s2={pr.s2:g}: no CMake noise)"]
+        acc_w, aut_w = (), ()
+    args.append("-DENABLE_P2=ON")
+    if pr.msg_bits > 1:
+        args.append(f"-DMSG_BITS={pr.msg_bits}")
+    if pr.h != base["h"]:
+        args.append(f"-DHAMMING={pr.h}")
+    if pr.l_pos != base["l_pos"]:
+        args.append(f"-DL_POS={pr.l_pos}")
+    if tuple(pr.acc_widths) != tuple(acc_w):
+        args.append(f"-DACC_WIDTHS={','.join(map(str, pr.acc_widths))}")
+    if tuple(pr.aut_widths) != tuple(aut_w):
+        args.append(f"-DAUT_WIDTHS={','.join(map(str, pr.aut_widths))}")
+    if two_key:
+        args.append("-DTWO_KEY=ON")
+        if claim is not None:
+            args.append(f"-DP_FAIL_CLAIM={claim}")
+        if fixed_sigma is not None:
+            args.append(f"-DTWO_KEY_SIGMA={fixed_sigma:g}")
+        elif (claim is None or target != claim - 2) and sigma_e and sigma_e >= 1:
+            args.append(f"-DTWO_KEY_SIGMA={math.floor(sigma_e * 100) / 100:.2f}")
+    elif claim is not None:
+        args.append(f"-DP_FAIL_CLAIM={claim}")
+    if pr.ks_qbits:
+        args.append(f"-DKS_QBITS={pr.ks_qbits}")
+        if (pr.Bq, pr.drop_q) != raised_gadget(pr.ks_qbits):
+            args += [f"-DKS_BQ={pr.Bq}", f"-DKS_DROP={pr.drop_q}"]
+    elif (pr.Bq, pr.drop_q) != (base["Bq"], base["drop_q"]):
+        args += [f"-DKS_BQ={pr.Bq}", f"-DKS_DROP={pr.drop_q}"]
+    if not uniform and pr.schedule is not None:
+        args.append(f"-DP2_SCHEDULE={schedule_text(pr.schedule, pr.Q)}")
+    return args + ["-DSELECTED_FUNC=BOOTSTRAP"]
 
 
 # ---------------------------------------------------------------------------
@@ -3414,6 +3770,154 @@ def cmd_twokey(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# schedule (R4-3: the Stack A schedule search)
+# ---------------------------------------------------------------------------
+
+def schedule_params(a) -> Params:
+    """schedule: the base configuration: a Param.h config (--param-h, --config, -D) or the P1 accumulator candidate
+    --acc s2 (default 8: VAR8) at n; then --Q / --s2 (with --Q and no --widths / --aut-widths both gadgets are the
+    balanced ones of the new Q with the preset's digit counts), --widths (the default gadget gadget_Q only: the aut
+    gadget stays the preset's, critique F4), --aut-widths, --h, --lpos, --msg-bits (default 2)."""
+    if a.param_h:
+        try:
+            p = params_from_param_h(a.param_h, a.config or f"CONFIG_AMORTIZED_{a.n}", a.define or ())
+        except OSError as e:
+            raise InputError(f"cannot read {a.param_h}: {e.strerror or e}") from None
+        except (ValueError, KeyError, IndexError) as e:
+            raise InputError(f"cannot read {a.param_h}: {e}") from None
+        if p.n != a.n:
+            raise InputError(f"--n {a.n} but {p.name} has n = {p.n}")
+    else:
+        if a.n not in PAPER_BASE:
+            raise InputError(f"--n must be one of {', '.join(map(str, PAPER_BASE))} (got {a.n})")
+        p = paper_params(a.n) if a.acc == 0.5 else p1_params(a.n, a.acc)
+    q_changed = a.Q is not None and a.Q != p.Q
+    if a.Q is not None:
+        p = replace(p, Q=a.Q)
+    if a.s2 is not None:
+        p = replace(p, s2=a.s2)
+    if a.widths is not None:
+        p = replace(p, acc_widths=parse_widths(a.widths))
+    elif q_changed:
+        p = replace(p, acc_widths=balanced_widths(p.Q, len(p.acc_widths)))
+    if a.aut_widths is not None:
+        p = replace(p, aut_widths=parse_widths(a.aut_widths))
+    elif q_changed:
+        p = replace(p, aut_widths=balanced_widths(p.Q, len(p.aut_widths)))
+    for field, val in (("h", a.h), ("l_pos", a.lpos), ("msg_bits", a.msg_bits)):
+        if val is not None:
+            p = replace(p, **{field: val})
+    p = replace(p, name=f"n={p.n}")
+    p.check()
+    return p
+
+
+def cmd_schedule(a) -> int:
+    """schedule: the Stack A schedule search (search_schedules) for one n and target: today's row per cost set, then
+    the ranked rows with their counts, sizes, costs, ratios and CMake arguments."""
+    if (a.target is None) == (a.claim is None):
+        raise InputError("give exactly one of --target T (log2 p_fail) and --claim C (target C - margin)")
+    if a.claim is not None and not -999 <= a.claim <= -1:
+        raise InputError(f"--claim must be a negative integer in -999..-1 like CMake's P_FAIL_CLAIM (got {a.claim})")
+    if a.two_key_sigma is not None and (a.two_key or a.sigma_floor is not None):
+        raise InputError("--two-key-sigma s fixes sigma_e: not with --two-key / --sigma-floor")
+    if a.sigma_floor is not None and not a.two_key:
+        raise InputError("--sigma-floor needs --two-key")
+    if a.two_key_sigma is not None and not a.two_key_sigma >= 1:
+        raise InputError(f"--two-key-sigma must be >= 1 like CMake's TWO_KEY_SIGMA (got {a.two_key_sigma:g})")
+    target = float(a.target) if a.target is not None else a.claim - a.margin
+    p = schedule_params(a)
+    two_key = a.two_key or a.two_key_sigma is not None
+    floor = a.two_key_sigma if a.two_key_sigma is not None else (a.sigma_floor if a.sigma_floor is not None else 1.0)
+    cap = a.max_ksk_mib
+    if cap is not None and cap != "today":
+        try:
+            cap = float(cap)
+        except ValueError:
+            raise InputError(f"--max-ksk-mib must be 'today' or a number of MiB (got {cap!r})") from None
+    sets = [unit_cost_set(x) for x in (a.unit_costs or DEFAULT_COST_SETS)]
+    blocks = a.blocks or "current"
+    rows = search_schedules(p, target, cost_sets=sets, rank=a.rank, blocks=blocks, ks_qbits=a.ks_qbits or 0,
+                            two_key=two_key, sigma_floor=floor, kappa=a.kappa, max_k=a.max_k, Ls=parse_int_list(a.L),
+                            max_ksk_mib=cap, uniform=a.uniform, top=a.top, claim=a.claim,
+                            fixed_sigma=a.two_key_sigma is not None)
+    names = [C["name"] for C in sets]
+    rank = a.rank or names[0]
+    base = replace(p, schedule=None, ks_qbits=0, tk_sigma=0.0)
+    todays = {C["name"]: today_row(base, target, C, kappa=a.kappa) for C in sets}
+    if a.json:
+        def today_json(t):
+            return None if t is None else dict(
+                schedule=schedule_text(t["layers"], p.Q), acc_widths=list(t["p"].acc_widths),
+                ks=dict(B=t["p"].Bq, l=t["p"].l_q, drop=t["p"].drop_q), log2_pfail=t["log2_pfail"], cost_us=t["cost"],
+                ksk_bytes=ksk_bytes(t["p"]), bsk_bytes=bsk_bytes(t["p"], "p2"), cmake=cmake_args(t["p"], uniform=True))
+        json.dump(dict(params=_without(asdict(p), SCHEDULE_PARAM_KEYS + ("Bq", "drop_q", "tk_sigma", "ks_qbits")),
+                       target=target, claim=a.claim, margin=a.margin if a.claim is not None else None, kappa=a.kappa,
+                       two_key=two_key, sigma_floor=floor if two_key else None, ks_qbits=a.ks_qbits or 0,
+                       blocks=resolve_blocks(blocks), uniform=a.uniform, max_ksk_mib=cap, rank=rank,
+                       cost_sets=[dict(name=C["name"], backend=C["backend"], label=C["label"]) for C in sets],
+                       today={n: today_json(t) for n, t in todays.items()}, rows=rows), sys.stdout, indent=1)
+        print()
+        return 0
+    lut = p.msg_bits > 1
+    print(f"== schedule: n={p.n} q={p.q:,} h={p.h} l_pos={p.l_pos} ({p.bits} bits per key coefficient) | Q={p.Q:,} "
+          f"s2={p.s2:g} gadget_Q={fmt_widths(p.acc_widths)} aut={fmt_widths(p.aut_widths)} | "
+          + (f"LUT p={p.p_msg}, kappa={a.kappa:g}" if lut else "NAND") + " ==")
+    print(f"target: log2 p_fail <= {target:g}" + (f" (claim {a.claim} - margin {a.margin:g})" if a.claim is not None
+                                                   else "")
+          + (f"; two keys, feasible at sigma_e = {floor:g}" + (" (fixed)" if a.two_key_sigma is not None else
+                                                              ", sigma_e max at the target") if two_key else "; one key")
+          + (f"; external KS at Q' (KS_QBITS={a.ks_qbits}, l' <= {KS_MAX_L_RAISED})" if a.ks_qbits else
+             "; external KS at q")
+          + (f"; KSK <= today's" if cap == "today" else f"; KSK <= {cap:g} MiB" if cap is not None else "")
+          + ("; uniform exact E<L> layouts only (item 1)" if a.uniform else
+             f"; layers k <= {a.max_k}, L in {a.L}, first layer k = 2"))
+    print(f"blocks: {resolve_blocks(blocks)} ("
+          + ("S4a: exact K = 4 layers with L <= L_Q run S3b's blocks, K = 8 and approximate layers the reference MAC; "
+             "the kernels-vm winner is then an exact K = 4 layout, right for S4a's code" if resolve_blocks(blocks) ==
+             "current" else "S4b: every layer on its own blocks; K = 8 layers priced at c_mac '<path>/K8', else at "
+             "the K = 4 value") + ")")
+    for C in sets:
+        print(f"cost set {C['name']} (back end {C['backend']}): {C['label']}")
+    for n, t in todays.items():
+        if t is None:
+            print(f"today's row ({n}): none of E4 / E5 with a KS gadget at q meets 2^{target:g}")
+            continue
+        tp = t["p"]
+        print(f"today's row ({n}): {schedule_text(t['layers'], p.Q)} (ACC_WIDTHS={','.join(map(str, tp.acc_widths))}) "
+              f"+ KS({tp.Bq},{tp.l_q},{tp.drop_q}) at q, one key: 2^{t['log2_pfail']:.1f}, {t['cost']:,.1f} us/msg, "
+              f"KSK {ksk_bytes(tp) / MIB:.0f} MiB, BSK {bsk_bytes(tp, 'p2') / MIB:.2f} MiB")
+    if not rows:
+        print(f"no schedule meets 2^{target:g} with these limits")
+        return 0
+    head = ["#", "schedule", "KS (B,l,drop)", "log2 p_fail"] + (["sigma_e max"] if two_key else []) + [
+        "transforms / MACs (+wrap)", "EncV / rows", "BSK MiB (panels)", "KSK MiB"] + [
+        f"{x} us (ratio)" for x in names] + ["winner of"]
+    tab = []
+    for i, r in enumerate(rows, 1):
+        ks = r["ks"]
+        tab.append([str(i), r["schedule"] + (" (uniform)" if r["uniform"] else ""),
+                    f"({ks['B']},{ks['l']},{ks['drop']})" + (" at Q'" if ks["at"] == "Q'" else ""),
+                    f"{r['log2_pfail']:.2f}"]
+                   + ([f"{r['sigma_e_max']:.2f}"] if two_key else [])
+                   + [f"{r['transforms']:,} / {r['macs']:,} (+{r['mac_wrap_extra']:.4f})",
+                      f"{r['encv_per_coeff']} / {r['rows_per_coeff']}",
+                      f"{r['bsk_bytes'] / MIB:.2f} ({r['bsk_panel_bytes'] / MIB:.2f})", f"{r['ksk_bytes'] / MIB:.0f}"]
+                   + [f"{r['cost_us'][x]:,.1f} (x{r['ratio'][x]:.3f})" if r["ratio"][x] else f"{r['cost_us'][x]:,.1f}"
+                      for x in names]
+                   + [", ".join(r["winner_of"])])
+    print(f"\nrows: the {a.top} cheapest feasible (Pareto) schedules of each cost set, ordered by {rank}; ratios to that "
+          "set's today's row; MACs as the C++ profile counts them (+ the layer-0 wrap extras); BSK as 8-byte rows "
+          "(32-bit panels where layers run blocked) [Mod]")
+    print_table(head, tab)
+    for i, r in enumerate(rows, 1):
+        if a.cmake or r["winner_of"]:
+            print(f"#{i}" + (f" (winner of {', '.join(r['winner_of'])})" if r["winner_of"] else "") + ": cmake "
+                  + " ".join(r["cmake"]) + " .")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     fails = []
 
@@ -3767,6 +4271,16 @@ SELFTEST_DESIGN_KERNELS = dict(
     c_mono={x: 0.2988 * f for x, f in (("IFMA52", 0.45), ("U32", 0.51), ("HELPER", 1.0))},
     c_mac1={x: 0.40 * f for x, f in (("IFMA52", 0.45), ("U32", 0.51), ("HELPER", 1.0))}, c_move=0.309 * 0.9)
 
+# design_stacka 4.6 (hexl, KS at q, KSK <= today's): (n, msg_bits, target) -> (schedule, KS (B, l, drop), ratio)
+STACKA_4_6 = {
+    (2048, 2, -100.0): ("2/A5,3/A4,3/A5", (4, 8, 4), "0.781"), (2048, 2, -120.0): ("2/A5,3/A5,3/A5", (4, 8, 4), "0.842"),
+    (2048, 1, -64.0): ("2/A4,3/A4,3/A4", (4, 7, 6), "0.823"),
+    (4096, 2, -100.0): ("2/A4,3/A4,3/A4,2/A4", (4, 8, 5), "0.842"),
+    (4096, 2, -120.0): ("2/A5,3/A5,3/A5,2/A5", (8, 5, 6), "0.861"),
+    (4096, 1, -64.0): ("2/A4,3/A4,3/A4,2/A4", (8, 5, 6), "0.842"),
+    (8192, 2, -100.0): ("2/A5,3/A4,3/A4,3/A4", (16, 4, 7), "0.801"),
+    (8192, 2, -120.0): ("2/A4,3/A4,3/A4,3/A4", (8, 6, 5), "0.765"),
+    (8192, 1, -64.0): ("2/A3,3/A4,3/A4,3/A4", (16, 4, 7), "0.728")}
 # plan 7.1 (two keys, KS_QBITS, claim -120, margin 2) and spec S4 3.K's anchors: n -> (KS_QBITS, schedule,
 # (B', l', drop'), ratio to today's parity row, log2 p_fail at sigma_e = 1, sigma_e max at 2^-122, transforms,
 # MACs, EncV, rows, BSK bytes)
@@ -3784,7 +4298,8 @@ TEST_SCHEDULES = {7: ("2/A4,3/A4,2/A4", "2,3,2", "2,2,2,1", "2/E5,2,2,1"),
 
 def selftest_stacka(expect) -> None:
     """R4-3 (Stack A) checks of selftest (spec S4 3.K): today's layout through the schedule path, the per-layer terms
-    and anchors, the presets, the statistical runs' models, EncV, the parser, the MAC plan per layer and costs."""
+    and anchors, the presets, the statistical runs' models, EncV, the parser, the MAC plan per layer, costs, the
+    engine against design_stacka 4.6 and plan 7.1 (frozen design-era costs) and its ranking rule."""
     def rel(x, y):
         return abs(x - y) / abs(y)
 
@@ -3972,6 +4487,60 @@ def selftest_stacka(expect) -> None:
            and bsk_bytes(pm, "p2") == 46 * 1024 * 4 * 8 * (6 + 15 + 7 + 1),
            "BSK with panels per layer (2,3,2,1 at VAR8 L4): exact K = 4 layers 4-byte panels, the K = 8 layer 8-byte "
            "rows until S4b (blocks all: panels), the tail 8-byte rows")
+    # 7. the engine: design_stacka 4.6 and plan 7.1 with the frozen design-era costs
+    bad = []
+    for (n, mb, target), (spec, ks, ratio) in STACKA_4_6.items():
+        p = replace(p1_params(n, 8.0), msg_bits=mb)
+        r = search_schedules(p, target, cost_sets=(SELFTEST_DESIGN_COSTS,), max_ksk_mib="today", top=2)[0]
+        got = (r["schedule"], (r["ks"]["B"], r["ks"]["l"], r["ks"]["drop"]), f"{r['ratio']['design-era hexl-vm']:.3f}")
+        if got != (spec, ks, ratio):
+            bad.append(f"n={n} 2^{target:g}: {got}")
+    expect(not bad, "engine (frozen design-era hexl-vm, KS at q, KSK <= today's): design_stacka 4.6's nine schedules, "
+                    "KS gadgets and ratios, x0.781 / x0.842 / x0.801 at 2^-100" + (f" (differ: {bad})" if bad else ""))
+    bad = []
+    for n, (b, spec, ks, ratio, lp1, sig, *_) in STACKA_PRESETS.items():
+        p = replace(p1_params(n, 8.0), msg_bits=2)
+        r = search_schedules(p, -122.0, cost_sets=(SELFTEST_DESIGN_COSTS,), ks_qbits=b, two_key=True, claim=-120,
+                             top=2)[0]
+        want_cmake = [f"-DPARAM=CONFIG_AMORTIZED_{n}", "-DACC_PARAM=VAR8", "-DENABLE_P2=ON", "-DMSG_BITS=2",
+                      "-DTWO_KEY=ON", "-DP_FAIL_CLAIM=-120", f"-DKS_QBITS={b}"] + (
+            ["-DKS_BQ=64", "-DKS_DROP=8"] if n == 2048 else []) + [f"-DP2_SCHEDULE={spec}", "-DSELECTED_FUNC=BOOTSTRAP"]
+        got = (r["schedule"], (r["ks"]["B"], r["ks"]["l"], r["ks"]["drop"]), f"{r['ratio']['design-era hexl-vm']:.3f}",
+               r["cmake"])
+        if got != (spec, ks, ratio, want_cmake) or abs(r["log2_pfail"] - lp1) > 5e-5 or abs(r["sigma_e_max"] - sig) > 5e-5:
+            bad.append(f"n={n}: {got}, 2^{r['log2_pfail']:.4f}, sigma_e {r['sigma_e_max']:.4f}")
+    expect(not bad, "engine: plan 7.1's presets (two keys at sigma_e = 1, KS_QBITS 26 / 27 / 27, claim -120, margin 2): "
+                    "the schedules, KS gadgets at Q', x0.673 / x0.689 / x0.759, p_fail, sigma_e max and the documented "
+                    "cmake lines (spec S4 3.M)" + (f" (differ: {bad})" if bad else ""))
+    pw = replace(p1_params(2048, 8.0, widths=(5,) * 5, aut_widths=A8), msg_bits=2)
+    r = search_schedules(pw, -100.0, cost_sets=(SELFTEST_DESIGN_COSTS,), max_ksk_mib="today", top=1)[0]
+    expect(r["cmake"] == ["-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_PARAM=VAR8", "-DENABLE_P2=ON", "-DMSG_BITS=2",
+                          "-DACC_WIDTHS=5,5,5,5,5", "-DKS_BQ=4", "-DKS_DROP=4", "-DP2_SCHEDULE=2/A5,3/A4,3/A5",
+                          "-DSELECTED_FUNC=BOOTSTRAP"],
+           "engine: the n=2048 2^-100 point in the parity row's build (ACC_WIDTHS=5,5,5,5,5) gives the documented line "
+           "(spec S4 3.M)")
+    u = search_schedules(replace(p1_params(2048, 8.0), msg_bits=2), -120.0, cost_sets=(SELFTEST_DESIGN_COSTS,),
+                         uniform=True, Ls=(4, 5), top=2)
+    expect(u[0]["schedule"] == "2/E5,2/E5,2/E5,2/E5" and u[0]["p2_schedule"] is None and u[0]["macs"] == 3864
+           and u[0]["ratio"]["design-era hexl-vm"] == 1.0 and "-DACC_WIDTHS=5,5,5,5,5" in u[0]["cmake"]
+           and not any(x.startswith("-DP2_SCHEDULE") for x in u[0]["cmake"]),
+           "engine --uniform (item 1's rows): today's parity row at 2^-120 (E5, KS(4,8,4), ACC_WIDTHS, no P2_SCHEDULE)")
+    # 8. the ranking rule: one DP per set, rows ordered by the rank set, each set's winner flagged
+    sets = (SELFTEST_DESIGN_COSTS, SELFTEST_DESIGN_KERNELS)
+    names = [C["name"] for C in sets]
+    pr = replace(p1_params(2048, 8.0), msg_bits=2)
+    ok = True
+    for rk in names:
+        rows = search_schedules(pr, -100.0, cost_sets=sets, rank=rk, max_ksk_mib="today", top=4)
+        ok &= all(rows[i]["cost_us"][rk] <= rows[i + 1]["cost_us"][rk] for i in range(len(rows) - 1))
+        ok &= rk in rows[0]["winner_of"]
+        for x in names:
+            w = [r for r in rows if x in r["winner_of"]]
+            ok &= len(w) == 1 and w[0]["cost_us"][x] == min(r["cost_us"][x] for r in rows)
+        win = {x: next(r["schedule"] for r in rows if x in r["winner_of"]) for x in names}
+        ok &= win[names[0]] == "2/A5,3/A4,3/A5" and win[names[0]] != win[names[1]]
+    expect(ok, f"ranking: rows ordered by the rank set's cost (either set), each set's winner flagged once and cheapest "
+               f"under its set; n=2048 2^-100: {win[names[0]]} (hexl) vs {win[names[1]]} (kernels, blocks current)")
 
 
 # ---------------------------------------------------------------------------
@@ -4117,6 +4686,45 @@ def build_parser() -> argparse.ArgumentParser:
     tk.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
     ks_options(tk)
     tk.set_defaults(func=cmd_twokey)
+
+    sc = sub.add_parser("schedule", help="R4-3: Stack A schedule search (P2 layers and gadgets x external-KS gadgets, "
+                                         "one Pareto DP per unit-cost set)")
+    sc.add_argument("--n", type=int, required=True, help="base ring dimension (an amortized set: 1024..8192)")
+    sc.add_argument("--msg-bits", type=int, default=2, help="messages in Z_p, p = 2^k (default 2: the 2-bit LUT; 1: NAND)")
+    sc.add_argument("--target", type=float, help="log2 p_fail target (one of --target / --claim)")
+    sc.add_argument("--claim", type=int, help="claimed log2 p_fail C (CMake P_FAIL_CLAIM): target C - margin")
+    sc.add_argument("--margin", type=float, default=2.0, help="bits between claim and target (default 2, the C++ rule)")
+    sc.add_argument("--acc", type=float, default=8.0, help="P1 accumulator candidate by s2: 0.5 (paper), 2, 4, 8 (default)")
+    sc.add_argument("--param-h", help="read the base configuration from a Param.h instead of --acc")
+    sc.add_argument("--config", help="Param.h config name (default CONFIG_AMORTIZED_<n>)")
+    sc.add_argument("-D", "--define", action="append", help="extra -D flag for --param-h (repeatable)")
+    sc.add_argument("--Q", type=int, help="accumulator modulus (with --s2: any (Q, s2) pair)")
+    sc.add_argument("--s2", type=float, help="noise variance of bsk / ksk_aut")
+    sc.add_argument("--widths", help="the default gadget gadget_Q (CMake ACC_WIDTHS): its L decides which exact K = 4 "
+                                     "layers run blocked under --blocks current; the aut gadget is not changed")
+    sc.add_argument("--aut-widths", help="automorphism gadget (default: the preset's, critique F4)")
+    sc.add_argument("--unit-costs", action="append", metavar="NAME|FILE",
+                    help="unit-cost set (repeatable; one Pareto DP each): a preset (" + ", ".join(UNIT_COSTS)
+                         + ") or a JSON file; default " + " and ".join(DEFAULT_COST_SETS))
+    sc.add_argument("--rank", metavar="SET", help="order the rows by this set's cost (default: the first set)")
+    sc.add_argument("--blocks", choices=BLOCK_MODES, help="current (S4a: exact K = 4 layers with L <= L_Q on blocks; "
+                                                          "default) or all (S4b)")
+    sc.add_argument("--max-k", type=int, default=3, help="largest middle-layer k: 3 (default) or 2")
+    sc.add_argument("--L", default="3,4,5,6,7", help="digit counts L of the E<L> / A<L> gadgets (default 3,4,5,6,7)")
+    sc.add_argument("--max-ksk-mib", metavar="today|X", help="KSK cap: 'today' (today's row's KSK) or X MiB")
+    sc.add_argument("--ks-qbits", type=int, help="R4-1: external key switch at Q' (b = 22..30; needs two keys)")
+    sc.add_argument("--two-key", action="store_true", help="two keys: feasible at sigma_e = --sigma-floor, sigma_e max "
+                                                           "printed")
+    sc.add_argument("--sigma-floor", type=float, help="sigma_e at which two-key rows must meet the target (default 1)")
+    sc.add_argument("--two-key-sigma", type=float, help="two keys with this fixed sigma_e (CMake TWO_KEY_SIGMA)")
+    sc.add_argument("--kappa", type=float, default=1.0, help="LUT: outputs summed at the next bootstrap's input")
+    sc.add_argument("--h", type=int, help="Hamming weight (CMake HAMMING)")
+    sc.add_argument("--lpos", type=int, help="position bits l_pos (CMake L_POS)")
+    sc.add_argument("--uniform", action="store_true", help="only today's layout with one exact E<L> (item 1's rows)")
+    sc.add_argument("--top", type=int, default=10, help="rows per cost set (default 10)")
+    sc.add_argument("--json", action="store_true")
+    sc.add_argument("--cmake", action="store_true", help="print the cmake line of every row (default: the winners')")
+    sc.set_defaults(func=cmd_schedule)
 
     st = sub.add_parser("selftest", help="internal consistency checks")
     st.add_argument("--param-h", help="check the R4-1 Q' table of this Param.h (default include/Param.h)")
