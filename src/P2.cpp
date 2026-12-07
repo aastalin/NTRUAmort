@@ -53,7 +53,7 @@ std::vector<Poly> AmortizedScheme::encrypt_merged(bool bit)
     const uint64_t* finv_ntt = finv_acc.get_ntt_data(engine);
 
     for( size_t j=0; j<l_Q; j++ ) {
-        generate_acc_noise(r, acc_noise);
+        generate_acc_noise(r, acc_noise_);
         if( bit ) {
             const uint64_t g = gadget_Q.mat[j] % Q;
             uint64_t* rp = r.data();

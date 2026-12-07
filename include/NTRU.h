@@ -15,6 +15,12 @@
 
 // P1: noise of the bootstrapping keys (EncV) and of ksk_aut, distribution chosen in Param.h
 void generate_acc_noise(Poly& poly, const NoiseDist& dist);
+// R4-4: the UNIFORM and CBD samplers of generate_acc_noise on a given generator (tests: fixed seeds). CBD<eta>,
+// 1 <= eta <= 1024: eta <= 32 draws one 64-bit word per coefficient (the 29ddfcf code: bits 0..eta-1 minus bits
+// 32..32+eta-1); eta > 32 draws W = ceil(eta/32) words, words 0..W-2 with 32-bit masks and the last with
+// eta - 32(W-1) bits (1..32), and sums popcount(r & m) - popcount((r >> 32) & m) over them (variance eta/2).
+// Throws for TERNARY, which has its own generator (generate_random_ternary).
+void generate_acc_noise_with(Poly& poly, const NoiseDist& dist, std::mt19937_64& gen);
 
 // Non-zero positions of a sparse key, highest first, and the gaps the blind rotation walks:
 // d_i = p_i - p_{i+1} for i < h-1, d_{h-1} = p_{h-1}. Key generation and the REJECT_SAMPLING
@@ -289,6 +295,9 @@ protected:
     std::vector<uint64_t> finv_ks_ntt;
 
     Poly tmp_q, tmp_Q;
+    // R4-4: noise of bsk / ksk_aut (and of the P2 keys) of this scheme: the build's acc_noise (ACC_PARAM /
+    // ACC_NOISE) unless AmortizedScheme::set_acc_noise() replaced it before gen_sk_key()
+    NoiseDist acc_noise_;
 public:
     size_t l_q;
     helper::Gadget gadget_q;
@@ -302,6 +311,9 @@ public:
     void gen_gadget_matrix(uint64_t base_q, uint64_t base_Q, uint64_t drop_q, uint64_t drop_Q);
     void gen_evk_key(uint64_t delta);
     void gen_ks_key();
+    // R4-4: the noise of bsk / ksk_aut that this scheme's keys are drawn with
+    double acc_noise_variance() const { return acc_noise_.variance(); }
+    const NoiseDist& acc_noise_dist() const { return acc_noise_; }
 
     /* basic */
     Poly encrypt(Poly& data, uint64_t delta);
@@ -752,6 +764,9 @@ public:
        below q/(4p)). The bootstrap returns an encryption of L(m) with the same encoding. Only the
        accumulator key (f_Q = 1 + 2p f'), the test vector and the final offset depend on p. */
     void set_message_modulus(uint64_t p);   // before gen_sk_key(); p = 2 (default) is the binary scheme
+    // R4-4: noise of bsk / ksk_aut; before gen_sk_key(); default: the build's ACC_PARAM / ACC_NOISE. gen_sk_key()
+    // refuses a variance above Var(f_Q) = 2p^2 (design_presets 3.1)
+    void set_acc_noise(const NoiseDist& d);
     uint64_t message_modulus() const { return msg_p; }
     static uint64_t msg_delta(uint64_t mod, uint64_t p) { return (mod + p) / (2*p); }   // round(mod/(2p))
     Lut make_lut(const std::vector<uint64_t>& table) const;

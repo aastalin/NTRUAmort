@@ -385,7 +385,7 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
     noise::ModelInputs in;
     in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
     in.gQ = &scheme.gadget_Q;  in.gAut = &scheme.gadget_aut;  in.gq = &scheme.gadget_q;
-    in.s2 = acc_noise.variance();
+    in.s2 = scheme.acc_noise_variance();   // R4-4: the scheme's noise (the build's acc_noise unless set_acc_noise())
     in.p_msg = scheme.message_modulus();
     if( scheme.ks_raised() ) in.q_ks = scheme.ks_modulus();   // R4-1: the key switch at Q'
     auto b = noise::budget(in);
@@ -401,6 +401,7 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
 void pre_keygen(AmortizedScheme& scheme)
 {
     scheme.set_message_modulus(MSG_P);
+    scheme.set_acc_noise(acc_noise);   // R4-4 (plan 3.8): the build's noise, checked by gen_sk_key() against 2p^2
 #ifdef TWO_KEY
     scheme.set_two_key(true);
 #endif
@@ -470,6 +471,21 @@ void keygen_amortized(AmortizedScheme& scheme)
 //   Parameter report (doc: "measurement and reporting")
 //---------------------------
 
+// R4-4: the tag of an accumulator noise wider than 8, instance S5 (design_presets 3.2, 3.7): the preset Q of
+// VAR16-VAR128 is extrapolated from the DvW fit; any other (Q, variance) pair is not covered by an estimate either.
+// Empty up to variance 8. Never a security claim.
+std::string acc_s5_tag(double variance)
+{
+    if( !(variance>8.0) ) return "";
+#if !defined(ACC_Q_OVERRIDE) && defined(ACC_PARAM_VAR128)
+    return " [S5: extrapolated, not estimated; VAR128 experimental: the LWE view of f' is at the edge (design_presets 3.2)]";
+#elif !defined(ACC_Q_OVERRIDE) && (defined(ACC_PARAM_VAR16) || defined(ACC_PARAM_VAR32) || defined(ACC_PARAM_VAR64))
+    return " [S5: extrapolated, not estimated]";
+#else
+    return " [S5: not estimated]";
+#endif
+}
+
 void print_parameter_report(AmortizedScheme& scheme)
 {
     const char* dist_name[3] = { "ternary", "uniform", "centered binomial" };
@@ -479,8 +495,16 @@ void print_parameter_report(AmortizedScheme& scheme)
 #endif
     print_seed_warning();
     printf("  n=%lu  N=%lu  q=%lu  Q=%lu  h=%lu  R_pos=2^%zu\n", n, N, q, Q, hamming, l_pos);
+    const NoiseDist& noise_d = scheme.acc_noise_dist();   // R4-4: the scheme's noise
     printf("  bsk/ksk_aut noise: %s (param %u), variance %.3g\n",
-           dist_name[acc_noise.kind], acc_noise.param, acc_noise.variance());
+           dist_name[noise_d.kind], noise_d.param, noise_d.variance());
+    // R4-4 (design_presets 3.1): the noise may be as wide as the key f_Q = 1 + 2p f' (variance 2p^2); the DvW
+    // estimator of the accumulator ring reads the narrower of the two
+    const double var_fQ = 2.0*static_cast<double>(scheme.message_modulus())*static_cast<double>(scheme.message_modulus());
+    const std::string s5 = acc_s5_tag(noise_d.variance());
+    printf("  accumulator noise rule (R4-4): variance %.6g <= Var(f_Q) = 2p^2 = %.6g (p=%lu, f_Q = 1 + %lu f'); DvW input "
+           "min(Var(f_Q), variance) = %.6g; Q = %lu = 2^%.3f%s\n", noise_d.variance(), var_fQ, scheme.message_modulus(),
+           2*scheme.message_modulus(), std::min(var_fQ, noise_d.variance()), Q, std::log2(static_cast<double>(Q)), s5.c_str());
     printf("  gadgets: base (B_q=%lu, l_q=%zu, drop_q=%lu)  accumulator %s  automorphism %s\n",
            scheme.gadget_q.base, scheme.l_q, scheme.gadget_q.drop,
            helper::gadget_str(scheme.gadget_Q).c_str(), helper::gadget_str(scheme.gadget_aut).c_str());
@@ -600,8 +624,17 @@ void print_parameter_report(AmortizedScheme& scheme)
 #endif
 
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
-    printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
-           N, Q, acc_noise.variance());
+    printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)%s\n",
+           N, Q, noise_d.variance(), s5.c_str());
+    // R4-4 (design_presets 3.2, 3.7): f' and the noise as an LWE instance of dimension N, a second view that DvW does
+    // not cover
+    char noise_le[48];
+    if( noise_d.kind==NoiseDist::UNIFORM )  snprintf(noise_le, sizeof(noise_le), "uniform {-%u..%u}", noise_d.param, noise_d.param);
+    else if( noise_d.kind==NoiseDist::CBD ) snprintf(noise_le, sizeof(noise_le), "CBD(%u)", noise_d.param);
+    else                                    snprintf(noise_le, sizeof(noise_le), "ternary: CBD(1)");
+    printf("    accumulator ring, Lattice Estimator (LWE view of f', design_presets 3.2): n=N=%lu, q=Q=%lu, secret f' ternary "
+           "(P(0) = 1/2: CBD(1)), error the bsk/ksk_aut noise (%s, variance %.6g), m = 2N = %lu and 16N = %lu%s\n",
+           N, Q, noise_le, noise_d.variance(), 2*N, 16*N, s5.c_str());
     double base_variance = static_cast<double>(hamming)/static_cast<double>(n);
     if( scheme.two_key() ) {
         const double se = scheme.two_key_sigma();
@@ -634,7 +667,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     bitid_u("param.h", hamming);
     bitid_u("param.l_pos", l_pos);
     bitid_u("param.msg_p", scheme.message_modulus());
-    bitid_f("param.acc_noise_variance", acc_noise.variance());
+    bitid_f("param.acc_noise_variance", noise_d.variance());
     bitid_u("param.q_ks", scheme.ks_modulus());   // R4-1: modulus of the external key switch (q by default)
     bitid_u("gadget.q.base", scheme.gadget_q.base);
     bitid_u("gadget.q.l", scheme.l_q);

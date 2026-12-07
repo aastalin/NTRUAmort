@@ -15,6 +15,17 @@ void generate_acc_noise(Poly& poly, const NoiseDist& dist)
     }
 
     static std::mt19937_64 gen = make_seeded_rng();
+    generate_acc_noise_with(poly, dist, gen);
+}
+
+// R4-4: the UNIFORM loop and the eta <= 32 CBD loop are the 29ddfcf code (same gen() calls in the same order);
+// eta > 32 draws ceil(eta/32) words per coefficient (critique_correctness F10)
+void generate_acc_noise_with(Poly& poly, const NoiseDist& dist, std::mt19937_64& gen)
+{
+    if( dist.kind==NoiseDist::TERNARY ) {
+        throw std::runtime_error("generate_acc_noise_with: TERNARY has its own generator (generate_random_ternary); use "
+                                 "generate_acc_noise");
+    }
     const uint64_t mod = poly.mod();
     uint64_t* ptr = poly.data();
     const size_t len = poly.size();
@@ -33,12 +44,29 @@ void generate_acc_noise(Poly& poly, const NoiseDist& dist)
     } else if( dist.kind==NoiseDist::CBD ) {
         // centered binomial: sum of eta differences of fair bits (variance eta/2)
         const uint32_t eta = dist.param;
-        if( eta<1 || eta>32 ) throw std::runtime_error("CBD: eta must be in [1,32]");
-        const uint64_t mask = (eta==32) ? 0xFFFFFFFFULL : ((1ULL<<eta)-1);
-        for( size_t i=0; i<len; i++ ) {
-            const uint64_t r = gen();
-            const int64_t v = static_cast<int64_t>(std::popcount(r & mask)) - static_cast<int64_t>(std::popcount((r>>32) & mask));
-            ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        if( eta<1 || eta>1024 ) throw std::runtime_error("CBD: eta must be in [1,1024]");
+        if( eta<=32 ) {
+            const uint64_t mask = (eta==32) ? 0xFFFFFFFFULL : ((1ULL<<eta)-1);
+            for( size_t i=0; i<len; i++ ) {
+                const uint64_t r = gen();
+                const int64_t v = static_cast<int64_t>(std::popcount(r & mask)) - static_cast<int64_t>(std::popcount((r>>32) & mask));
+                ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+            }
+        } else {
+            // R4-4: W = ceil(eta/32) words per coefficient; words 0..W-2 give 32 pairs each, the last one
+            // eta - 32(W-1) pairs (1..32), so exactly eta pairs in total and |v| <= eta
+            const uint32_t W = (eta + 31)/32;
+            const uint32_t last = eta - 32*(W-1);
+            const uint64_t mask_last = (last==32) ? 0xFFFFFFFFULL : ((1ULL<<last)-1);
+            for( size_t i=0; i<len; i++ ) {
+                int64_t v = 0;
+                for( uint32_t w=0; w<W; w++ ) {
+                    const uint64_t mask = (w+1<W) ? 0xFFFFFFFFULL : mask_last;
+                    const uint64_t r = gen();
+                    v += static_cast<int64_t>(std::popcount(r & mask)) - static_cast<int64_t>(std::popcount((r>>32) & mask));
+                }
+                ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+            }
         }
     } else {
         throw std::runtime_error("unknown noise distribution");
@@ -78,12 +106,14 @@ bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos)
 
 NTRUScheme::NTRUScheme() : f(n, q), finv(n, q), evk(n, q), f_acc(N, Q), finv_acc(N, Q)
 {
+    acc_noise_ = acc_noise;   // R4-4: the build's noise (AmortizedScheme::set_acc_noise() may replace it)
     // P1: Q and q are parameters now; HEXL does not check them in release builds
     if( Q % (2*N)!=1 || !intel::hexl::IsPrime(Q) ) throw std::runtime_error("Q must be a prime = 1 mod 2N");
     if( q % (2*n)!=1 || !intel::hexl::IsPrime(q) ) throw std::runtime_error("q must be a prime = 1 mod 2n");
-    // the key f_Q = 1 + 4f' (f' ternary) has variance 8: wider noise would need a wider f' (doc P1)
-    if( !(acc_noise.variance()>0.0) || acc_noise.variance()>8.0 ) {
-        throw std::runtime_error("bsk/ksk_aut noise variance must be in (0, 8]");
+    // R4-4: the upper bound is the key's: 8 for the native scheme (its constructor), 2p^2 for the amortized one
+    // (gen_sk_key(), once p is set)
+    if( !(acc_noise_.variance()>0.0) ) {
+        throw std::runtime_error("bsk/ksk_aut noise variance must be > 0");
     }
 
     Q_div_8 = (Q + 4) / 8;
@@ -219,7 +249,7 @@ std::vector<Poly> NTRUScheme::encryptVec(Poly& data, uint64_t delta)
     Poly g(N, Q);
     auto engine = engine_Q.get();
     for( size_t i=0; i<l_Q; i++ ) {
-        generate_acc_noise(g, acc_noise);
+        generate_acc_noise(g, acc_noise_);
         poly_mul(vec[i], g, finv_acc, *engine_Q, N, Q);
         vec[i] += gadget_Q.mat[i]*data;
         vec[i].get_ntt_data(engine);
@@ -459,7 +489,11 @@ Poly NTRUScheme::phase(Poly& c) {
 
 /* Native Scheme */
 
-NativeScheme::NativeScheme() : NTRUScheme() { }
+NativeScheme::NativeScheme() : NTRUScheme()
+{
+    // the native key f_acc = 1 + 4f' (f' ternary) has variance 8: wider noise would need a wider f' (doc P1)
+    if( acc_noise_.variance()>8.0 ) throw std::runtime_error("bsk/ksk_aut noise variance must be in (0, 8]");
+}
 
 
 //---------------------------
@@ -888,6 +922,16 @@ void AmortizedScheme::prepare_context(BootContext& ctx)
 
 void AmortizedScheme::gen_sk_key()
 {
+    // R4-4 (design_presets 3.1): the noise must not be wider than the key f_Q = 1 + 2p f' (variance 2p^2)
+    const double cap = 2.0*static_cast<double>(msg_p)*static_cast<double>(msg_p);
+    if( acc_noise_.variance()>cap ) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "gen_sk_key: the bsk/ksk_aut noise variance %g exceeds Var(f_Q) = 2p^2 = %g (p = %lu, f_Q = 1 + "
+                 "2p f'): the key would be the narrower side of the accumulator instance (design_presets 3.1); use a message "
+                 "modulus with 2p^2 >= %g (MSG_BITS) or narrower noise (ACC_PARAM, ACC_NOISE, set_acc_noise())",
+                 acc_noise_.variance(), cap, static_cast<unsigned long>(msg_p), acc_noise_.variance());
+        throw std::runtime_error(buf);
+    }
     std::vector<uint64_t> workspace(n);
     // P3-A: in two-key mode the sparse key is f_s, and f holds the dense user key F
     Poly& sk     = two_key_on ? f_s : f;
@@ -990,7 +1034,7 @@ void AmortizedScheme::gen_automorphism_ks_key()
     for( size_t j=0; j<l_aut; j++ ) {
 
         const uint64_t g = gadget_aut.mat[j];
-        generate_acc_noise(r, acc_noise);
+        generate_acc_noise(r, acc_noise_);
 
         for( size_t i=0; i<N; i++ ) {
             uint64_t add = static_cast<uint64_t>((static_cast<unsigned __int128>(g) * f_acc_conjugated[i]) % Q);
@@ -1042,7 +1086,7 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
 
     printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) widths_Q=%s (l_Q=%lu) widths_aut=%s (l_aut=%lu)\n",
            base_q, l_q, drop_q, helper::gadget_str(gadget_Q).c_str(), l_Q, helper::gadget_str(gadget_aut).c_str(), l_aut);
-    printf("Accumulator: Q=%lu, bsk/ksk_aut noise variance %.3g\n", Q, acc_noise.variance());
+    printf("Accumulator: Q=%lu, bsk/ksk_aut noise variance %.3g\n", Q, acc_noise_.variance());
 }
 
 
@@ -1828,6 +1872,25 @@ void AmortizedScheme::set_message_modulus(uint64_t p)
     if( acc_key_ready ) throw std::runtime_error("set_message_modulus() must come before gen_sk_key() (f_Q = 1 + 2p f')");
     if( p<2 || (p & (p-1)) || p>N/2 ) throw std::runtime_error("message modulus p must be a power of two in [2, N/2]");
     msg_p = p;
+}
+
+// R4-4: the noise of bsk / ksk_aut; gen_sk_key() checks it against 2p^2 (design_presets 3.1)
+void AmortizedScheme::set_acc_noise(const NoiseDist& d)
+{
+    if( acc_key_ready ) throw std::runtime_error("set_acc_noise() must come before gen_sk_key() (the keys are drawn with it)");
+    switch( d.kind ) {
+        case NoiseDist::TERNARY: break;
+        case NoiseDist::UNIFORM:
+            if( d.param<1 ) throw std::runtime_error("set_acc_noise: UNIFORM needs B >= 1 (values -B..B)");
+            break;
+        case NoiseDist::CBD:
+            if( d.param<1 || d.param>1024 ) throw std::runtime_error("set_acc_noise: CBD needs eta in [1,1024] (the sampler's limit)");
+            break;
+        default:
+            throw std::runtime_error("set_acc_noise: unknown noise distribution");
+    }
+    if( !(d.variance()>0.0) ) throw std::runtime_error("set_acc_noise: the noise variance must be > 0");
+    acc_noise_ = d;
 }
 
 AmortizedScheme::Lut AmortizedScheme::make_lut(const std::vector<uint64_t>& table) const
