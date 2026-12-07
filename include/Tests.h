@@ -48,15 +48,28 @@ inline Poly random_poly(size_t len, uint64_t mod, std::mt19937_64& gen) {
     return p;
 }
 
+// R4-4 (design_presets 3.8, plan C16): a test scheme draws the build's accumulator noise unless that is wider than
+// its key f_Q = 1 + 2p f' allows (variance > 2p^2: VAR16+ builds); then CBD(4p^2) (variance 2p^2). Call it after
+// set_message_modulus() and before gen_sk_key(). Throws for p > 16 when a fit is needed (CBD(4p^2) would need
+// eta > 1024). Every key generation of a test scheme goes through it (the keygen_* helpers below call it).
+inline void fit_test_noise(AmortizedScheme& s) {
+    const uint64_t p = s.message_modulus();
+    if( !(s.acc_noise_variance() > 2.0*static_cast<double>(p)*static_cast<double>(p)) ) return;
+    if( p>16 ) throw std::runtime_error("fit_test_noise: p = " + std::to_string(p) + " would need CBD(4p^2) with eta > 1024");
+    s.set_acc_noise(NoiseDist{NoiseDist::CBD, static_cast<uint32_t>(4*p*p)});
+}
+
 // the canonical key-generation sequence (include/NTRU.h) with the 1-bit keys and ksk_aut, which
 // the tests compare against; the tests set the message modulus and the two-key mode themselves
 inline void keygen_amortized(AmortizedScheme& scheme) {
+    fit_test_noise(scheme);   // R4-4
     gen_amortized_keys(scheme, KeygenSteps{});
 }
 
 // the same with two keys: the F -> f_s switching key with a given sigma_e
 inline void keygen_two_key(AmortizedScheme& scheme, double sigma_e) {
     scheme.set_two_key(true);
+    fit_test_noise(scheme);   // R4-4
     KeygenSteps steps;
     steps.two_key = [sigma_e](AmortizedScheme& s) { s.gen_two_key_ksk(sigma_e); };
     gen_amortized_keys(scheme, steps);
@@ -650,7 +663,7 @@ inline void test_p2_layers(AmortizedScheme& scheme)
     random_accumulators(scheme, acc.data(), msgs, gen);
 
     // per-layer noise: 4 external products (6 with K_0 derived), N s2 sum gamma_j^2 each
-    const double model_var = AmortizedScheme::p2_layer_noise_units()*static_cast<double>(N)*acc_noise.variance()
+    const double model_var = AmortizedScheme::p2_layer_noise_units()*static_cast<double>(N)*scheme.acc_noise_variance()
                            * noise::gadget_gamma2_sum(scheme.gadget_Q);
     Poly scaled(n, q);
     for( size_t s=0; s<n; s++ ) scaled[s] = gen() % (2*N+1);
@@ -931,7 +944,7 @@ inline void test_lut_end_to_end(uint64_t p)
     check(threw, "set_message_modulus() after the accumulator key is rejected");
 
     const auto model = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q,
-                                     acc_noise.variance(), 0.5, 0.5, p);
+                                     s.acc_noise_variance(), 0.5, 0.5, p);
     Poly m = generate_random_message(n, q, p);
     auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
     const auto L1 = s.make_lut(random_lut_table(p, false));
@@ -1047,7 +1060,7 @@ inline void test_two_key()
     for( size_t i=0; i<n; i++ ) expect[i] = (pt_a[i]+pt_b[i])<2 ? 1 : 0;
     Poly bs = s.bootstrapping_ntt(ct);
     const auto [rms, wrong] = lut_output_check(s, bs, expect, 2);
-    auto bmodel = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, acc_noise.variance());
+    auto bmodel = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, s.acc_noise_variance());
     snprintf(msg, sizeof(msg), "NAND under F, bootstrapped under f_s: %zu/%lu wrong; output rms / corrected model = %.3f",
              wrong, static_cast<unsigned long>(n), rms/std::sqrt(bmodel.E_corrected));
     check(wrong==0, msg);
@@ -1065,7 +1078,7 @@ inline void test_two_key()
     check(wrong2==0, msg);
 
     bool threw = false;
-    try { AmortizedScheme t; t.gen_sk_key(); t.set_two_key(true); } catch( const std::exception& ) { threw = true; }
+    try { AmortizedScheme t; fit_test_noise(t); t.gen_sk_key(); t.set_two_key(true); } catch( const std::exception& ) { threw = true; }
     check(threw, "set_two_key() after gen_sk_key() is rejected");
     threw = false;
     try { s.gen_two_key_ksk(0.5); } catch( const std::exception& ) { threw = true; }
@@ -1118,7 +1131,7 @@ inline noise::Budget scheme_model(const AmortizedScheme& s, uint64_t p)
     noise::ModelInputs in;
     in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
     in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
-    in.s2 = acc_noise.variance();
+    in.s2 = s.acc_noise_variance();   // R4-4: the scheme's noise (fit_test_noise)
     in.p_msg = p;
     if( s.ks_raised() ) in.q_ks = s.ks_modulus();
     return noise::budget(in);
@@ -1130,6 +1143,7 @@ inline void keygen_raised(AmortizedScheme& s, uint64_t p, uint64_t Qk, uint64_t 
     s.set_message_modulus(p);
     s.set_two_key(true);
     s.set_ks_modulus(Qk);
+    fit_test_noise(s);   // R4-4
     s.gen_sk_key();
     s.gen_evk_key((5*q+4) / 8);
     s.gen_gadget_matrix(base, drop, acc_gadget_widths, aut_gadget_widths);
@@ -1345,6 +1359,468 @@ inline void test_raised_ks()
 #else
     printf("    [skip] check 11 (the build's Q' and its gadget at Q'): this build has no KS_QBITS\n");
 #endif
+}
+
+//---------------------------
+//   R4-4: [p4b] the accumulator noise of 4b, [p4c] the rejection-sampling delta and the sigma_e floor,
+//   [lut34] 3/4-bit lookup tables end to end. The three groups run after every other group, so the
+//   earlier groups draw the keys they always drew in a FIXED_SEED build.
+//---------------------------
+
+// R4-4: the UNIFORM and CBD branches of generate_acc_noise() at 29ddfcf (src/NTRU.cpp:22-42), verbatim, on a given
+// generator: [p4b] sampler checks that the eta <= 32 and UNIFORM paths draw exactly what they drew before
+inline void ref_acc_noise_29ddfcf(Poly& poly, const NoiseDist& dist, std::mt19937_64& gen)
+{
+    const uint64_t mod = poly.mod();
+    uint64_t* ptr = poly.data();
+    const size_t len = poly.size();
+
+    if( dist.kind==NoiseDist::UNIFORM ) {
+        // uniform on {-B..B}, rejection sampling (no modulo bias)
+        const uint64_t B = dist.param;
+        const uint64_t m = 2*B+1;
+        const uint64_t limit = (UINT64_MAX / m) * m;
+        for( size_t i=0; i<len; i++ ) {
+            uint64_t r;
+            do { r = gen(); } while( r>=limit );
+            const int64_t v = static_cast<int64_t>(r % m) - static_cast<int64_t>(B);
+            ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        }
+    } else if( dist.kind==NoiseDist::CBD ) {
+        // centered binomial: sum of eta differences of fair bits (variance eta/2)
+        const uint32_t eta = dist.param;
+        if( eta<1 || eta>32 ) throw std::runtime_error("CBD: eta must be in [1,32]");
+        const uint64_t mask = (eta==32) ? 0xFFFFFFFFULL : ((1ULL<<eta)-1);
+        for( size_t i=0; i<len; i++ ) {
+            const uint64_t r = gen();
+            const int64_t v = static_cast<int64_t>(std::popcount(r & mask)) - static_cast<int64_t>(std::popcount((r>>32) & mask));
+            ptr[i] = (v<0) ? mod - static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+        }
+    } else {
+        throw std::runtime_error("unknown noise distribution");
+    }
+}
+
+// [p4b] sampler: checks 1-3 and 3b of the S5a spec (4.2); only generators the test creates
+inline void test_p4b_sampler()
+{
+    printf("  [p4b] sampler: eta <= 32 and UNIFORM unchanged, multi-word CBD up to eta = 1024, the VAR16-VAR128 presets\n");
+    char msg[320];
+    const size_t len = size_t(1) << 16;
+
+    // 1. eta <= 32 and UNIFORM: the same coefficients and the same generator state as the 29ddfcf code
+    {
+        const NoiseDist ds[] = { {NoiseDist::CBD, 1}, {NoiseDist::CBD, 2}, {NoiseDist::CBD, 16}, {NoiseDist::CBD, 31},
+                                 {NoiseDist::CBD, 32}, {NoiseDist::UNIFORM, 1}, {NoiseDist::UNIFORM, 2},
+                                 {NoiseDist::UNIFORM, 3}, {NoiseDist::UNIFORM, 4} };
+        bool same = true;
+        uint64_t seed = 0x52344234;
+        for( const auto& d : ds ) {
+            std::mt19937_64 g1(seed), g2(seed);
+            Poly a(len, Q), b(len, Q);
+            generate_acc_noise_with(a, d, g1);
+            ref_acc_noise_29ddfcf(b, d, g2);
+            same &= std::memcmp(static_cast<const Poly&>(a).data(), static_cast<const Poly&>(b).data(), len*sizeof(uint64_t))==0;
+            same &= g1()==g2();
+            ++seed;
+        }
+        check(same, "CBD eta in {1, 2, 16, 31, 32} and UNIFORM B in {1, 2, 3, 4}: the same 2^16 coefficients (memcmp) and the "
+                    "same generator state afterwards as the 29ddfcf sampler");
+    }
+
+    // 2. multi-word CBD: variance eta/2 within 1% (about 7 standard errors at 2^20 samples), mean, support, and
+    //    exactly ceil(eta/32) words per coefficient
+    for( uint32_t eta : { 33u, 48u, 64u, 96u, 128u, 256u, 1024u } ) {
+        const NoiseDist d{NoiseDist::CBD, eta};
+        std::mt19937_64 g1(0x434244 + eta), g2(0x434244 + eta);
+        Poly p(len, Q);
+        double s1 = 0, s2 = 0;
+        size_t cnt = 0;
+        bool in_range = true;
+        for( int rep=0; rep<16; rep++ ) {
+            generate_acc_noise_with(p, d, g1);
+            for( size_t i=0; i<len; i++ ) {
+                const uint64_t x = static_cast<const Poly&>(p)[i];
+                const int64_t v = (x>Q/2) ? static_cast<int64_t>(x)-static_cast<int64_t>(Q) : static_cast<int64_t>(x);
+                in_range &= (v>=-static_cast<int64_t>(eta) && v<=static_cast<int64_t>(eta));
+                s1 += static_cast<double>(v); s2 += static_cast<double>(v)*static_cast<double>(v); cnt++;
+            }
+        }
+        g2.discard(static_cast<unsigned long long>(cnt)*((eta+31)/32));
+        const bool words = g1()==g2();
+        const double mean = s1/static_cast<double>(cnt), var = s2/static_cast<double>(cnt) - mean*mean, want = d.variance();
+        snprintf(msg, sizeof(msg), "CBD eta=%u (%u words per coefficient): variance %.4f (want %.1f, within 1%%), mean %+.4f, |v| <= eta, "
+                 "%zu samples at Q=%lu, generator advanced by exactly %u words per coefficient", eta, (eta+31)/32, var, want, mean,
+                 cnt, static_cast<unsigned long>(Q), (eta+31)/32);
+        check(in_range && words && std::fabs(var-want)<0.01*want && std::fabs(mean)<0.01*std::sqrt(want), msg);
+    }
+
+    // 3. the sampler's range; TERNARY has its own generator
+    {
+        Poly p(16, Q);
+        std::mt19937_64 g(1);
+        const bool lo = throws_with([&]{ generate_acc_noise_with(p, NoiseDist{NoiseDist::CBD, 0}, g); }, "eta must be in [1,1024]");
+        const bool hi = throws_with([&]{ generate_acc_noise_with(p, NoiseDist{NoiseDist::CBD, 1025}, g); }, "eta must be in [1,1024]");
+        const bool ter = throws_with([&]{ generate_acc_noise_with(p, NoiseDist{NoiseDist::TERNARY, 0}, g); }, "own generator");
+        check(lo && hi && ter, "CBD eta = 0 and eta = 1025 throw (eta must be in [1,1024]); generate_acc_noise_with refuses TERNARY");
+    }
+
+    // 3b. the four R4-4 presets of include/Param.h: Q prime, = 1 mod 2048, the gadget exact with balanced digits
+    {
+        struct Preset { const char* name; uint64_t mod; std::vector<uint32_t> widths; uint32_t eta; };
+        const Preset presets[] = { {"VAR16", 52746241, {7,7,6,6}, 32}, {"VAR32", 106524673, {7,7,7,6}, 64},
+                                   {"VAR64", 203274241, {7,7,7,7}, 128}, {"VAR128", 403150849, {8,7,7,7}, 256} };
+        std::mt19937_64 gen(0x50344232);
+        bool ok = true;
+        std::string names;
+        for( const auto& pr : presets ) {
+            uint64_t wsum = 0;
+            for( auto w : pr.widths ) wsum += w;
+            ok &= (pr.mod % 2048==1) && intel::hexl::IsPrime(pr.mod) && static_cast<uint64_t>(std::bit_width(pr.mod-1))==wsum;
+            helper::Gadget g = helper::init_gadget_widths(pr.widths, pr.mod);
+            const size_t m = 4096;
+            std::vector<uint64_t> src(m), raw(g.L*m), tmp(m);
+            for( size_t k=0; k<m; k++ ) src[k] = gen() % pr.mod;
+            src[0] = 0; src[1] = pr.mod-1; src[2] = pr.mod/2; src[3] = (pr.mod-g.offmod) % pr.mod;
+            helper::gadget_decompose_raw(raw.data(), src.data(), m, pr.mod, g, 0, tmp.data());
+            for( size_t k=0; k<m; k++ ) {
+                uint64_t acc = 0;
+                for( size_t j=0; j<g.L; j++ ) {
+                    const uint64_t x = raw[j*m+k];
+                    const int64_t dd = (x>pr.mod/2) ? static_cast<int64_t>(x)-static_cast<int64_t>(pr.mod) : static_cast<int64_t>(x);
+                    const int64_t half = int64_t(1) << (g.width[j]-1);
+                    ok &= (dd>=-half && dd<half);
+                    acc = (acc + mul_mod_u64(g.mat[j] % pr.mod, x, pr.mod)) % pr.mod;
+                }
+                ok &= (acc==src[k]);
+            }
+            names += std::string(names.empty() ? "" : ", ") + pr.name + " Q=" + std::to_string(pr.mod) + " " + helper::gadget_str(g)
+                   + " CBD(" + std::to_string(pr.eta) + ")";
+        }
+        snprintf(msg, sizeof(msg), "R4-4 presets %s: Q prime, = 1 mod 2048, widths summing to bit_width(Q-1), gadgets exact with "
+                 "balanced digits (4096 values incl. 0, Q-1, Q/2)", names.c_str());
+        check(ok, msg);
+    }
+}
+
+// [p4b] rule: checks 4-6 of the S5a spec (4.2); the accepted gen_sk_key() calls draw from the shared samplers
+inline void test_p4b_rule()
+{
+    printf("  [p4b] rule: the noise must not be wider than f_Q = 1 + 2p f' (variance 2p^2; design_presets 3.1)\n");
+    // 4. refused above 2p^2 (before any draw), accepted up to it (equality included)
+    {
+        auto keygen = [](uint64_t p, uint32_t eta) {
+            AmortizedScheme t;
+            t.set_message_modulus(p);
+            t.set_acc_noise(NoiseDist{NoiseDist::CBD, eta});
+            t.gen_sk_key();
+        };
+        const bool r1 = throws_with([&]{ keygen(2, 64); }, "exceeds Var(f_Q) = 2p^2 = 8");
+        const bool r2 = throws_with([&]{ keygen(4, 128); }, "exceeds Var(f_Q) = 2p^2 = 32");
+        bool accepted = true;
+        for( const auto& [p, eta] : { std::pair<uint64_t, uint32_t>{2, 16}, {4, 64}, {8, 256} } ) {
+            try { keygen(p, eta); } catch( const std::exception& ) { accepted = false; }
+        }
+        check(r1 && r2 && accepted, "gen_sk_key() refuses (p=2, CBD<64>: variance 32 > 8) and (p=4, CBD<128>: 64 > 32) with the "
+                                    "rule's message, and accepts (p=2, CBD<16>), (p=4, CBD<64>), (p=8, CBD<256>) (variance = 2p^2)");
+    }
+    // 5. set_acc_noise() after gen_sk_key(), and outside the sampler's range
+    {
+        AmortizedScheme t;
+        fit_test_noise(t);
+        t.gen_sk_key();
+        const bool late = throws_with([&]{ t.set_acc_noise(NoiseDist{NoiseDist::CBD, 16}); }, "must come before gen_sk_key()");
+        AmortizedScheme u;
+        const bool eta = throws_with([&]{ u.set_acc_noise(NoiseDist{NoiseDist::CBD, 1025}); }, "eta in [1,1024]");
+        const bool b0  = throws_with([&]{ u.set_acc_noise(NoiseDist{NoiseDist::UNIFORM, 0}); }, "B >= 1");
+        check(late && eta && b0, "set_acc_noise() after gen_sk_key() throws; CBD eta = 1025 and UNIFORM B = 0 throw");
+    }
+    // 6. the native scheme keeps the bound 8 (its key f_acc = 1 + 4f')
+    if( acc_noise.variance()>8.0 ) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "NativeScheme refuses this build's noise (variance %g > 8): \"(0, 8]\"", acc_noise.variance());
+        check(throws_with([&]{ NativeScheme ns; }, "(0, 8]"), msg);
+    } else {
+        printf("    [skip] check 6 (NativeScheme refuses a noise wider than 8): this build's variance is %g <= 8\n", acc_noise.variance());
+    }
+}
+
+// [p4b] build: checks 7-8 of the S5a spec (4.2), in builds whose noise is wider than 8 (VAR16+)
+inline void test_p4b_build(AmortizedScheme& scheme)
+{
+    const double v = acc_noise.variance();
+    if( !(v>8.0) ) {
+        printf("  [p4b] build: [skip] this build's accumulator noise has variance %g <= 8 (checks 7-8 run in VAR16+ builds)\n", v);
+        return;
+    }
+    printf("  [p4b] build: accumulator noise of variance %g at Q=%lu (2^%.3f)\n", v, static_cast<unsigned long>(Q),
+           std::log2(static_cast<double>(Q)));
+    char msg[320];
+    // 7. the binary test scheme was fitted to CBD(16)
+    const NoiseDist& d = scheme.acc_noise_dist();
+    snprintf(msg, sizeof(msg), "run_all's binary scheme was keyed with CBD<16> (variance %g = 2p^2 at p=2) at the build's Q=%lu: the "
+             "binary groups ran every kernel at this Q", scheme.acc_noise_variance(), static_cast<unsigned long>(Q));
+    check(d.kind==NoiseDist::CBD && d.param==16 && scheme.acc_noise_variance()==8.0, msg);
+    // 8. the smallest p whose key takes the build's noise keeps it
+    uint64_t p_min = 2;
+    while( 2.0*static_cast<double>(p_min)*static_cast<double>(p_min) < v ) p_min *= 2;
+    AmortizedScheme t;
+    t.set_message_modulus(p_min);
+    fit_test_noise(t);
+    snprintf(msg, sizeof(msg), "p_min = %lu (2p^2 = %lu >= %g): fit_test_noise() keeps the build's noise (variance %g); the end-to-end "
+             "test at the build's noise is %s", static_cast<unsigned long>(p_min), static_cast<unsigned long>(2*p_min*p_min), v,
+             t.acc_noise_variance(), p_min<=4 ? "[lut] p=4" : (p_min<=8 ? "[lut34] p=8" : "[lut34] p=16"));
+    check(t.acc_noise_variance()==v, msg);
+}
+
+// [p4c] delta: checks 1-3 of the S5a spec (4.2); no keys
+inline void test_p4c_delta()
+{
+    printf("  [p4c] delta: -log2 p_acc of the sparse key's rejection rule (design_presets 4.4)\n");
+    char msg[320];
+    // 1. the exact values of the S5a spec, appendix A.3 (exact counts, double logs)
+    struct Pt { size_t n, h, lpos; double delta; };
+    const Pt pts[] = { {2048, 46, 7, 4.829192716524915}, {2048, 35, 7, 9.443675790759414}, {2048, 35, 8, 0.5063248177499912},
+                       {4096, 32, 9, 0.724475313635758}, {4096, 26, 9, 1.453421932039305}, {4096, 26, 10, 0.020929329330803676},
+                       {8192, 26, 10, 1.4571775051286977}, {8192, 23, 10, 2.071300616387333}, {8192, 23, 11, 0.044738883648997446},
+                       {1024, 78, 6, 0.7004730790196811} };
+    double worst = 0;
+    for( const auto& pt : pts ) {
+        const double d = sparse_key_delta_bits(pt.n, pt.h, size_t(1) << pt.lpos);
+        worst = std::max(worst, std::fabs(d - pt.delta)/std::max(1.0, pt.delta));
+    }
+    snprintf(msg, sizeof(msg), "sparse_key_delta_bits at the 10 points of the exact table (n 1024..8192, h 23..78): largest error "
+             "%.2e x max(1, delta) (tolerance 1e-9)", worst);
+    check(worst<=1e-9, msg);
+
+    // 2. brute force: every position set, highest first as sparse_key_positions() returns them
+    {
+        bool ok = true;
+        double worst_bf = 0;
+        size_t cases = 0;
+        for( size_t nn : { size_t(9), size_t(12), size_t(16) } ) {
+            for( size_t h=1; h<=5; h++ ) {
+                for( size_t R : { size_t(2), size_t(3), size_t(4), size_t(8), size_t(20) } ) {
+                    uint64_t count = 0, total = 0;
+                    // the h-subsets of [0, nn) as bit masks
+                    for( uint32_t mask=0; mask<(1u<<nn); mask++ ) {
+                        if( static_cast<size_t>(std::popcount(mask))!=h ) continue;
+                        std::vector<size_t> pos;
+                        for( size_t i=nn; i-->0; ) if( mask & (1u<<i) ) pos.push_back(i);   // descending
+                        ++total;
+                        count += sparse_key_accepted(sparse_key_gaps(pos), R) ? 1 : 0;
+                    }
+                    const double d = sparse_key_delta_bits(nn, h, R);
+                    if( count==0 ) {
+                        ok &= std::isinf(d);
+                    } else {
+                        const double want = std::log2(static_cast<double>(total)) - std::log2(static_cast<double>(count));
+                        const double err = std::fabs(d - want)/std::max(1.0, want);
+                        worst_bf = std::max(worst_bf, err);
+                        ok &= err<=1e-12;
+                    }
+                    ++cases;
+                }
+            }
+        }
+        snprintf(msg, sizeof(msg), "brute force over every position set (n in {9, 12, 16}, h = 1..5, R in {2, 3, 4, 8, 20}: %zu cases): "
+                 "largest error %.2e x max(1, delta) (tolerance 1e-12)", cases, worst_bf);
+        check(ok, msg);
+    }
+
+    // 3. this build's (n, h, l_pos), as the report's rejection-sampling line
+    const double d = sparse_key_delta_bits(n, hamming, size_t(1) << l_pos);
+    printf("    this build: n=%lu, h=%lu, R_pos=2^%zu: p_acc=%.6g, delta = %.4f bits\n", static_cast<unsigned long>(n),
+           static_cast<unsigned long>(hamming), l_pos, std::exp2(-d), d);
+}
+
+// [p4c] floor: checks 4-6 of the S5a spec (4.2); on noise:: functions with the models of run_all's scheme
+inline void test_p4c_floor(AmortizedScheme& scheme)
+{
+    printf("  [p4c] floor: sigma_e >= sigma_min = max(1, q/2^b) and kappa in the automatic sigma_e (design_presets 4.2)\n");
+    char msg[400];
+#if defined(BLIND_ROTATION_P2)
+    auto E_of = [](const noise::Budget& b) { return b.E_p2; };
+#else
+    auto E_of = [](const noise::Budget& b) { return b.E_corrected; };
+#endif
+    // 4. the floor
+    {
+        bool ok = noise::two_key_sigma_floor(q, 0)==1.0;
+        for( unsigned b : { 8u, 15u, 22u } ) {
+            ok &= noise::two_key_sigma_floor(q, b)==std::max(1.0, static_cast<double>(q)/std::ldexp(1.0, static_cast<int>(b)));
+        }
+        snprintf(msg, sizeof(msg), "two_key_sigma_floor(q=%lu, b) = max(1, q/2^b) for b in {8, 15, 22} (%.4f, %.4f, %.4f), 1 for b = 0",
+                 static_cast<unsigned long>(q), noise::two_key_sigma_floor(q, 8), noise::two_key_sigma_floor(q, 15),
+                 noise::two_key_sigma_floor(q, 22));
+        check(ok, msg);
+    }
+    // 5. choose_two_key_sigma on the p = 4 model, at a target 10 bits above its p_fail without the switch
+    {
+        noise::Budget b = scheme_model(scheme, 4);
+        const double E = E_of(b);
+        b.V_2k = 0;
+        const double T = noise::log2_pfail_lut(b, E, q, 1.0) + 10.0;
+        const auto a = noise::choose_two_key_sigma(b, E, n, q, T, true, 1.0, 0.0, 0);
+        unsigned bits = 0;   // the largest b in 8..22 whose floor is above sigma_auto
+        for( unsigned bb=8; bb<=22; bb++ ) if( static_cast<double>(q)/std::ldexp(1.0, static_cast<int>(bb)) > a.sigma_auto ) bits = bb;
+        bool ok = a.ok && a.sigma_auto>1.0 && a.sigma==a.sigma_auto && bits!=0;
+        noise::TwoKeyChoice lo{}, top{}, below{}, at{};
+        if( bits ) {
+            lo    = noise::choose_two_key_sigma(b, E, n, q, T, true, 1.0, 0.0, bits);
+            top   = noise::choose_two_key_sigma(b, E, n, q, T, true, 1.0, 0.0, 22);
+            below = noise::choose_two_key_sigma(b, E, n, q, T, true, 1.0, lo.sigma_min - 0.5, bits);
+            at    = noise::choose_two_key_sigma(b, E, n, q, T, true, 1.0, lo.sigma_min, bits);
+            ok &= !lo.ok && lo.sigma_auto==a.sigma_auto && lo.sigma_min==noise::two_key_sigma_floor(q, bits)
+                  && top.ok && top.sigma==a.sigma_auto && !below.ok && at.ok && at.sigma==lo.sigma_min;
+        }
+        snprintf(msg, sizeof(msg), "p=4 model, target 2^%.1f: sigma_auto = %.3f > 1 (ok); b=%u: floor %.3f > sigma_auto, refused "
+                 "(sigma_auto and sigma_min reported); b=22: floor %.3f, ok with sigma = sigma_auto; TWO_KEY_SIGMA = floor - 0.5 "
+                 "refused, = floor accepted", T, a.sigma_auto, bits, lo.sigma_min, top.sigma_min);
+        check(ok, msg);
+    }
+    // 6. kappa = 2: kappa E_out + E_round + V_2k is constant at the target, so sigma(1)^2 - sigma(2)^2 = E_out / (n W);
+    //    the NAND formula has no kappa
+    {
+        noise::Budget b = scheme_model(scheme, 4);
+        const double E = E_of(b);
+        b.V_2k = 0;
+        const double T = noise::log2_pfail_lut(b, E, q, 2.0) + 10.0;
+        const double s1 = noise::two_key_sigma_for(b, E, n, q, T, true, 1.0);
+        const double s2 = noise::two_key_sigma_for(b, E, n, q, T, true, 2.0);
+        const double W = helper::naf_weight_mean(q);
+        const double want = E/(static_cast<double>(n)*W);
+        const double rel = std::fabs((s1*s1 - s2*s2) - want)/want;
+        noise::Budget bn = scheme_model(scheme, 2);
+        const double En = E_of(bn);
+        bn.V_2k = 0;
+        const double Tn = noise::log2_pfail_nand(bn, En, q) + 10.0;
+        const double n1 = noise::two_key_sigma_for(bn, En, n, q, Tn, false, 1.0);
+        const double n2 = noise::two_key_sigma_for(bn, En, n, q, Tn, false, 2.0);
+        snprintf(msg, sizeof(msg), "kappa = 2 at the target 2^%.1f: sigma_e %.4f -> %.4f, sigma(1)^2 - sigma(2)^2 = %.6g, E_out/(n W) "
+                 "= %.6g (relative difference %.1e, tolerance 1e-6); NAND: kappa changes nothing (%.4f == %.4f)",
+                 T, s1, s2, s1*s1 - s2*s2, want, rel, n1, n2);
+        check(s2>0 && s2<s1 && rel<1e-6 && n1==n2 && n1>0, msg);
+    }
+}
+
+// [lut34] p = 8 and 16 end to end (design_presets 2.7), with two keys and the external key switch at the 2^28 table
+// prime with its default gadget (512, 2, 10), sigma_e = 1, as [ksraise]: at q the key switch's rounding term alone
+// exceeds the 3/4-bit half box. The count of wrong outputs is the output decryption of a bootstrap of a fresh
+// encryption (its misread probability is nil), so its expected value is n P(|X| > q/(4p)), X ~ N(mean, s^2) with the
+// output errors' measured mean and spread; 0 wrong outputs are required where the model's n p_dec < 2^-10, else the
+// count must lie in the exact Poisson 99.9% interval (a test needs a false-alarm rate far below 5%).
+inline void test_lut_end_to_end_raised(uint64_t p)
+{
+    const int bits = 28;
+    printf("  [lut34] end to end, p=%lu: two keys, key switch at Q'=%lu (2^%d table prime, gadget (%lu, 2, %lu)), sigma_e=1; "
+           "P0 == original path, chained bootstrap, P2\n", static_cast<unsigned long>(p), static_cast<unsigned long>(ks_mod_for_bits(bits)),
+           bits, static_cast<unsigned long>(ks_default_base(bits)), static_cast<unsigned long>(ks_default_drop(bits)));
+    AmortizedScheme s;
+    keygen_raised(s, p, ks_mod_for_bits(bits), ks_default_base(bits), ks_default_drop(bits), 1.0);
+    noise::Budget model = scheme_model(s, p);
+    const double t = static_cast<double>(q)/(4.0*static_cast<double>(p));
+    const double log2n = std::log2(static_cast<double>(n));
+    char msg[480];
+
+    // wrong outputs of one bootstrap against the output-decryption event, at the model (strict or Poisson) and
+    // from the measured errors (the Poisson lambda)
+    auto wrong_rule = [&](size_t wrong, double rms, double mean, double E_model, std::string& text) {
+        const double lp_model = log2n + std::log2(noise::lut_dec_prob(0.0, std::sqrt(E_model), t));
+        const double s_meas = std::sqrt(std::max(0.0, rms*rms - mean*mean));
+        const double lambda = static_cast<double>(n)*noise::lut_dec_prob(mean, s_meas, t);
+        char buf[240];
+        if( lp_model < -10.0 ) {
+            snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f < 2^-10: none allowed)", wrong, lp_model);
+            text = buf;
+            return wrong==0;
+        }
+        const auto [lo, hi]     = noise::poisson_interval(lambda, 0.0005);
+        const auto [lo95, hi95] = noise::poisson_interval95(lambda);
+        snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f; measured lambda = n p_dec(mean, s) = %.3g, Poisson 99.9%% interval "
+                 "[%llu, %llu], 95%% [%llu, %llu])", wrong, lp_model, lambda, static_cast<unsigned long long>(lo),
+                 static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo95), static_cast<unsigned long long>(hi95));
+        text = buf;
+        return wrong>=lo && wrong<=hi;
+    };
+
+    Poly m = generate_random_message(n, q, p);
+    auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+    const auto L1 = s.make_lut(random_lut_table(p, false));
+    const auto L2 = s.make_lut(random_lut_table(p, false));
+    Poly e1(n, q), e2(n, q);
+    for( size_t i=0; i<n; i++ ) { e1[i] = L1.table[m[i]]; e2[i] = L2.table[e1[i]]; }
+
+    // 1. P0 path
+    Poly out = s.bootstrapping_ntt(ct, L1);
+    double mean1 = 0;
+    const auto [rms1, wrong1] = lut_output_check(s, out, e1, p, &mean1);
+    {
+        std::string w;
+        const bool w_ok = wrong_rule(wrong1, rms1, mean1, model.E_corrected, w);
+        const double r = rms1/std::sqrt(model.E_corrected);
+        snprintf(msg, sizeof(msg), "P0 path: output rms / corrected model = %.3f (band 0.85-1.15; mean %+.3f sigma, model sigma %.0f, "
+                 "half box %.0f); %s", r, mean1/std::sqrt(model.E_corrected), std::sqrt(model.E_corrected), t, w.c_str());
+        check(r>=0.85 && r<=1.15 && w_ok, msg);
+    }
+
+    // 2. original path
+    Poly out_legacy = s.bootstrapping_legacy(ct, L1);
+    check(hash_words(static_cast<const Poly&>(out_legacy).data(), n)==hash_words(static_cast<const Poly&>(out).data(), n),
+          "original path with the same test vector and offset: identical ciphertext");
+
+    // 3. chained second bootstrap (reads a bootstrapped input: strict only, where the next-bootstrap model allows it)
+    {
+        noise::Budget b = model;
+        b.V_2k = noise::two_key_variance(n, 1.0, q);
+        const double lp_next = log2n + noise::log2_pfail_lut(b, model.E_corrected, q, 1.0);
+        if( lp_next < -10.0 && wrong1==0 ) {
+            Poly out2 = s.bootstrapping_ntt(out, L2);
+            const auto [rms2, wrong2] = lut_output_check(s, out2, e2, p);
+            snprintf(msg, sizeof(msg), "chained second bootstrap of the output: %zu/%lu outputs wrong (rms %.0f; model next-bootstrap "
+                     "n p_fail = 2^%.1f)", wrong2, static_cast<unsigned long>(n), rms2, lp_next);
+            check(wrong2==0, msg);
+        } else {
+            printf("    [skip] check 3 (chained second bootstrap, 0 wrong): the model's next-bootstrap n p_fail is 2^%.1f%s\n", lp_next,
+                   lp_next < -10.0 ? " but the first bootstrap had wrong outputs" : " >= 2^-10");
+        }
+    }
+
+    // 4. P2 path
+    s.gen_bs_key_p2((Q+2)/4);
+    Poly out_p2 = s.bootstrapping_p2(ct, L1);
+    double mean3 = 0;
+    const auto [rms3, wrong3] = lut_output_check(s, out_p2, e1, p, &mean3);
+    {
+        std::string w;
+        const bool w_ok = wrong_rule(wrong3, rms3, mean3, model.E_p2, w);
+        const double r = rms3/std::sqrt(model.E_p2);
+        snprintf(msg, sizeof(msg), "P2 path: output rms / P2 model = %.3f (band 0.85-1.15; mean %+.3f sigma, model sigma %.0f); %s",
+                 r, mean3/std::sqrt(model.E_p2), std::sqrt(model.E_p2), w.c_str());
+        check(r>=0.85 && r<=1.15 && w_ok, msg);
+    }
+}
+
+// [lut34] check 5: the two probabilities of FAILURE_PROBABILITY's LUT chain (output decryption, misread input; main.cpp
+// print_lut_tails) at the reference points of the S5a spec, appendix A.5 (Simpson rule, 1.2 million points); no keys
+inline void test_lut_tail_helpers()
+{
+    printf("  [lut34] the LUT chain's output-decryption and misread probabilities (FAILURE_PROBABILITY)\n");
+    struct Ref { double mu, s, sz, t, mis, dec; };
+    const Ref refs[] = { {0, 4100, 900, 14784, 1.853639682399e-04, 3.111284444950e-04},
+                         {800, 4000, 900, 14784, 1.739981836689e-04, 2.850415441210e-04},
+                         {0, 7100, 1500, 29568, 2.209782671123e-05, 3.120259965008e-05},
+                         {-300, 2500, 2000, 7392, 1.947864087515e-02, 3.324585504357e-03} };
+    double worst = 0;
+    for( const auto& r : refs ) {
+        worst = std::max(worst, std::fabs(noise::lut_misread_prob(r.mu, r.s, r.sz, r.t)/r.mis - 1.0));
+        worst = std::max(worst, std::fabs(noise::lut_dec_prob(r.mu, r.s, r.t)/r.dec - 1.0));
+    }
+    const double tiny = noise::lut_misread_prob(0, 4100, 1e-9*14784, 14784);
+    char msg[240];
+    snprintf(msg, sizeof(msg), "lut_dec_prob and lut_misread_prob at the 4 reference points: largest relative error %.2e (tolerance "
+             "1e-6); lut_misread_prob with sz = 1e-9 t: %.2e (< 1e-12)", worst, tiny);
+    check(worst<1e-6 && tiny<1e-12, msg);
 }
 
 //---------------------------
@@ -1910,6 +2386,7 @@ inline void test_threads_finalize_ks(AmortizedScheme& scheme)
     AmortizedScheme s;
     s.set_two_key(true);
     s.set_ks_modulus(ks_mod_for_bits(28));
+    fit_test_noise(s);   // R4-4
     s.gen_sk_key();
     s.gen_gadget_matrix(ks_default_base(28), ks_default_drop(28), acc_gadget_widths, aut_gadget_widths);
     s.gen_ks_key();
@@ -4406,6 +4883,10 @@ inline int run_all()
         { "kern-boot", [&]{ test_kern_boot(); } },
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
+        // R4-4: after every other group (their FIXED_SEED keys stay as they were)
+        { "p4b",    [&]{ test_p4b_sampler(); test_p4b_rule(); test_p4b_build(scheme); } },
+        { "p4c",    [&]{ test_p4c_delta(); test_p4c_floor(scheme); } },
+        { "lut34",  [&]{ test_lut_end_to_end_raised(8); test_lut_end_to_end_raised(16); test_lut_tail_helpers(); } },
     };
 
     auto lower = [](std::string t) {
