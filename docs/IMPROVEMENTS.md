@@ -416,7 +416,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 | 4096 | 6（3） | 3.12 | 2.46 | ×0.804（0.753–0.872） | ×0.82 |
 | 8192 | 3（2） | 2.21 | 2.47 | ×1.148（1.011–1.175）；另加 4 對，7 對合計 ×1.115（1.011–1.175） | ×1.0 |
 
-- n=8192 的 preset 在每一對都比較慢。對照組是 key switch 仍在 q、但用兩把金鑰（對等設定加 `-DTWO_KEY=ON`），各 4 對：兩把金鑰 ÷ 一把金鑰 ×1.073（0.977–1.147），preset ÷ 兩把金鑰在 q ×0.988（0.934–1.134）。所以在 Q′ 做 key switch 本身和模型一樣不改變速度，多出來的時間跟著 two-key 模式（P3-A）[Inf]。兩者的 transform 和乘加次數完全相同，profile 裡變慢的是主迴圈的 transform 段（+7.7%）；第二輪已經記錄過同樣的現象（第 5 節「第二輪時間量測的說明」）。
+- n=8192 的 preset 在每一對都比較慢。對照組是 key switch 仍在 q、但用兩把金鑰（對等設定加 `-DTWO_KEY=ON`），各 4 對：兩把金鑰 ÷ 一把金鑰 ×1.073（0.977–1.147），preset ÷ 兩把金鑰在 q ×0.988（0.934–1.134）。所以在 Q′ 做 key switch 本身和模型一樣不改變速度，多出來的時間跟著 two-key 模式（P3-A）[Inf]。兩者的 transform 和乘加次數完全相同，profile 裡變慢的是主迴圈的 transform 段（+7.7%）；第二輪已經記錄過同樣的現象（第 5 節「第二輪時間量測的說明」）。R4-5 的計時找到原因：7010691 的工作區沒有 64-byte 對齊，對齊的位置隨 build 而不同（這三個 n=8192 build 只有一把金鑰的對等設定剛好對齊）；40678cc 全部對齊之後，兩把金鑰 ÷ 一把金鑰是 ×0.985，preset ÷ 對等設定是 ×0.982（第 3 節 R4-5「VM 計時 [M]」）。所以上面「跟著 two-key 模式」的推論不成立。
 - 預設路徑沒有變慢：n=2048 對等設定，7010691 ÷ 970a43f，6 對（`BENCH_ITERS=3`）×1.007（0.920–1.145）。
 
 計數（`ENABLE_PROFILE`，不隨金鑰改變；每次 bootstrap 的精確次數是另外把 profile 的計數器在程式結束時印出來，這段程式沒有放進 repository）、extKS 段的時間（profile 每組 3 次，n=8192 4 次，取中位數）、大小（報表的 sizes 行）和產生金鑰的時間（報表的 `KeyGen`）。每格左邊是對等設定，右邊是 preset：
@@ -501,7 +501,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - 整份報表和 7010691 比（同樣 `FIXED_SEED=7`，上面 21 組）：只有計時的數字不同，這一部分沒有新增任何報表行。native n=1024（key switch 不帶 context）的密文雜湊也和 7010691 相同。
 - Profile build（`ENABLE_PROFILE`，n=2048 VAR8，P2 和 P0）：external product 數，以及每個 message 的 transform、乘加、分解次數，都和 7010691 相同。
 - 測試抓不抓得到錯（在 repository 外的副本裡故意改壞）：fix-up 不加前一個 piece 的 tail 時，T2 中有 seam 的 8 項全部失敗（第一個不同出現在 P = 3），沒有 seam 的 T3 和其他項照樣通過；key switch 合併時漏掉最後一個 owner 時，T5 的 4 項全部失敗。改回原本的程式後 `[threads]` 的 19 項全部通過。
-- 速度：這一部分只把狀態搬進 context、改變迴圈的切法；每層多出的只有幾個比較和一次 plan 查詢，每次 bootstrap 則少了 acc、buf 和 finalize 列的配置與清零。和 7010691 的計時比較在第二部分之後的計時階段做（這裡同時有其他工作在跑，所以不計時）。
+- 速度：這一部分只把狀態搬進 context、改變迴圈的切法；每層多出的只有幾個比較和一次 plan 查詢，每次 bootstrap 則少了 acc、buf 和 finalize 列的配置與清零。和 7010691 的計時比較在第二部分之後的計時階段做（這裡同時有其他工作在跑，所以不計時）；結果見本節最後的「VM 計時 [M]」：序列 build 反而快了約 15%，因為工作區改成 64-byte 對齊。
 
 **第二部分：OpenMP 執行期。**
 
@@ -589,7 +589,7 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 - `BENCH_THREADS=1,2,3,4`、`BENCH_ITERS=2`（n=2048 VAR8 P2）：印出每個執行緒數一列的表，和 `ciphertexts identical across thread counts: yes`（8 次 bootstrap 的雜湊都等於 golden 的 `3a2d1604f8dc072b`）。
 - 其他 build（n=2048，native 除外；`FIXED_SEED=7`，BOOTSTRAP；密文雜湊都和 golden 相同）：`THREADS=4` 加 `ENABLE_MEMORY_CHECK`（4 個執行緒的 context：工作區 4 × 0.344 MB、陣列 32.06 MB、seam 0.75 MB）；`THREADS=4` 加 `ENABLE_PROFILE`（報表 `threads: 1 (ENABLE_PROFILE: ...)`，external product 數和每個 message 的 transform、乘加、分解次數都和序列的 profile build 相同）；P0 加 `NTRU_THREAD_SCHED=static`；LEGACY；native n=1024（維持序列）。
 - CMake：`THREADS` 是 0、04、abc、−2、1025，`BENCH_THREADS` 是 `1,,2`、`0,2`、`1 2`、`1,2000`，`BENCH_THREADS` 沒有 `THREADS` ≥ 2，`BENCH_THREADS` 加 `ENABLE_PROFILE`，以及找不到 OpenMP（`-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE`）時都報錯；超過 CPU 數、`LEGACY_BOOTSTRAP`、native、`ENABLE_PROFILE`、`BENCH_THREADS` 配 TEST／FAILURE_PROBABILITY／native 時警告；同一個 build 目錄重跑 cmake 不帶 `THREADS` 就回到序列 build（cache 裡沒有 `THREADS`）。序列 build 不連結 libgomp。`-Wall -Wextra` 下新程式沒有警告。
-- 速度：這一部分驗證時，這台 4 vCPU 的 VM 上同時有其他測試在跑（load average 5–6），一個 4 執行緒的 bootstrap 每個執行緒只分到 20–30% 的 CPU（`top -H`），所以這裡量到的加速沒有意義（上面那次 `BENCH_THREADS`：T = 2 ×1.84、T = 4 ×1.23）。T = 4 的加速，以及序列 build 對 7010691 的速度，在計時階段於空閒的機器上量。
+- 速度：這一部分驗證時，這台 4 vCPU 的 VM 上同時有其他測試在跑（load average 5–6），一個 4 執行緒的 bootstrap 每個執行緒只分到 20–30% 的 CPU（`top -H`），所以這裡量到的加速沒有意義（上面那次 `BENCH_THREADS`：T = 2 ×1.84、T = 4 ×1.23）。T = 4 的加速，以及序列 build 對 7010691 的速度，在計時階段於空閒的機器上量（見本節最後的「VM 計時 [M]」）。
 
 **審查（9c03615）與修正（da6ff60）[M]：**
 
@@ -613,6 +613,33 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 - 測試抓不抓得到錯（從目前的程式一次改壞一行，在 repository 外的副本裡，序列 build，`NTRU_TESTS=threads`）：沒改的 22 項全部通過；middle layer 的 carry tail 不指定（上面第 1 點那個）6 項失敗、wrapped tail 6 項、middle layer head（也影響 P = 1）8 項、第一層的 tail 2 項、第一層的 head 2 項、key switch 的累加列不清零 4 項、wrapper 不依 g 配置 1 項（T8）；拿掉 `decompose_ntt` 的檢查時 T8 寫進空的列，程式直接當掉，不會悄悄通過。
 - 報表：同一個 n=2048 VAR8 P2 `THREADS=4` 的 BOOTSTRAP（`BENCH_THREADS=1,2,4`），`OMP_THREAD_LIMIT=2` 和 `OMP_NUM_THREADS=7 OMP_DYNAMIC=true` 時如第 3 點；`CIPHERTEXT_HASH` 都是 golden 的 `3a2d1604f8dc072b`。
 - `-Wall -Wextra`：序列和 `THREADS=4` 的 TEST、BOOTSTRAP build 沒有新的警告。
+
+**VM 計時 [M]**（這台 4 vCPU 的開發 VM，程式是 40678cc。下面是同一台 VM 上的加速和成對比值，不是論文數字：論文先報單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式，並報 core-time per message。論文要用的數字只能來自 c8a，見第 7 節。）
+
+- 方法：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4`，執行 `OMP_PROC_BIND=close OMP_PLACES=cores nice -n 10 ./ntru_bench`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次；沒有 `FIXED_SEED`（每個 process 用自己的金鑰）。量的時候機器上沒有其他工作：每次執行期間，其他程式平均只用 0.02–0.04 個 CPU（/proc/stat 的忙碌時間減掉這次執行自己的 CPU 時間）。加速和效率是同一個 process 裡對 T = 1 的比（同一組金鑰和輸入，各執行緒數輪流跑）。每次執行都印出 `ciphertexts identical across thread counts: yes`（20 或 12 次 bootstrap），解密都是 PASS。
+
+| 設定（`BENCH_ITERS`） | 排程 | T = 1：latency（ms／message） | T = 2：加速（效率） | T = 3 | T = 4：latency（ms／message） | T = 4：加速（效率） | T = 4：core-time（ms／message） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| n=2048 VAR8 P2，NAND（5） | dynamic | 5.28 s（2.580） | ×1.89（0.94） | ×2.77（0.92） | 1.46 s（0.713） | **×3.62（0.90）** | 2.851 |
+|  | static | 5.31 s（2.593） | ×1.84（0.92） | ×2.72（0.91） | 1.49 s（0.728） | ×3.56（0.89） | 2.913 |
+| n=8192 VAR8 P2，NAND，有奇數 1-bit 層（3） | dynamic | 17.00 s（2.075） | ×1.85（0.93） | ×2.77（0.92） | 4.81 s（0.587） | **×3.53（0.88）** | 2.350 |
+|  | static | 17.24 s（2.104） | ×1.84（0.92） | ×2.69（0.90） | 4.81 s（0.587） | ×3.58（0.90） | 2.348 |
+| n=2048 VAR8 P0，NAND（5） | dynamic | 8.06 s（3.938） | ×1.93（0.97） | ×2.93（0.98） | 2.02 s（0.987） | **×3.99（1.00）** | 3.947 |
+|  | static | 8.12 s（3.963） | ×1.93（0.97） | ×2.80（0.93） | 2.11 s（1.030） | ×3.85（0.96） | 4.120 |
+| n=2048 升高模數的 preset（5） | dynamic | 5.24 s（2.558） | ×1.83（0.92） | ×2.71（0.90） | 1.46 s（0.711） | **×3.60（0.90）** | 2.844 |
+|  | static | 5.20 s（2.538） | ×1.80（0.90） | ×2.73（0.91） | 1.47 s（0.718） | ×3.54（0.88） | 2.871 |
+| n=4096 升高模數的 preset（3） | dynamic | 8.96 s（2.187） | ×1.86（0.93） | ×2.70（0.90） | 2.50 s（0.610） | ×3.58（0.90） | 2.441 |
+|  | static | 9.17 s（2.239） | ×1.80（0.90） | ×2.60（0.87） | 2.68 s（0.654） | ×3.43（0.86） | 2.614 |
+
+- T = 4、dynamic 的加速：n=2048 P2 ×3.62、n=8192 P2 ×3.53、n=2048 P0 ×3.99、n=2048 升高模數 ×3.60，都在 ×3.0 以上（原型 ×3.50／×3.46／×3.72）。dynamic 和 static 的 T = 4 加速最多差 0.15，5 組中 4 組 dynamic 較高；兩者是不同的 process，綁定 core 時 static 也接近 dynamic。
+- core-time：P2 的列在 T = 4 比 T = 1 多 10–13%（static 12–17%），多出來的是每層結束時等最慢的執行緒和 seam 的 fix-up [Inf]；P0 的列 dynamic 幾乎沒有多（+0.2%，static +4%；列之間沒有 seam）。
+- 吞吐量（同時做幾個獨立的 bootstrap；沒有這個選項，用獨立的 process 量）：n=2048 升高模數的 preset，序列 build，4 個 process 同時跑，各用 `taskset -c` 綁一個 core，和單獨一個 process 交錯 3 輪：每個 process 的效率 0.970–1.003（中位數 0.985），合計 ×3.94（3.91–3.97）。同一個 preset 用一個 process、T = 4 是 ×3.60（效率 0.90），但 4 個 process 要 4 份金鑰和陣列（約 4 × 95 MiB；一個 process 用 T = 4 約 97 MiB [Mod]）。
+- 序列 build 對 7010691（`taskset -c 2 nice -n 10`，AB／BA 交錯各 6 對，`BENCH_ITERS=3`；速度比 = t(7010691)／t(40678cc)）：n=2048 對等設定 ×1.154（1.144–1.190），n=2048 升高模數的 preset ×1.151（1.121–1.203），12 對都是 40678cc 比較快。
+- 為什麼快了約 15%：7010691 的工作區（`ws_coeff`、`ws_dig`、`p2_ws` 等）是 `std::vector`，malloc 只保證 16-byte 對齊，落在 64-byte 邊界的哪個位置由每個 build 的配置順序決定。用 gdb 看 HEXL NTT 拿到的緩衝區（inverse NTT 的輸出列／digit 列的位址 mod 64）：7010691 的 n=2048 對等設定 48／16、n=2048 preset 48／32、n=8192 對等設定 0／0（剛好對齊）、n=8192 對等設定加 `TWO_KEY` 0／32、n=8192 preset 0／48，重跑幾次都一樣；40678cc 的 `ThreadWs` 都是 64-byte 對齊，這五個 build 都是 0／0。HEXL 的 NTT（N = 1024）在沒有對齊的緩衝區上慢 ×1.18–1.20（微基準：位址 mod 64 是 0、16、32、48 的四個緩衝區交錯量）。n=2048 對等設定的 profile（各 3 次）：計數完全相同，transform 段 ×0.840、乘加段 ×0.885、分解段 ×0.872，搬移段不變。
+- R4-1 留下的問題（n=8192 兩把金鑰比一把慢）：40678cc 的序列 build，對等設定加 `TWO_KEY=ON` ÷ 對等設定是 ×0.985（0.974–1.004，4 對，`BENCH_ITERS=2`），差距不見了；同一天 7010691 的同一對是 ×1.107（1.097–1.117）。n=8192 的 preset ÷ 對等設定在 40678cc 是 ×0.982（0.966–1.026，4 對），和模型的 ×1.0 一致（R4-1 是 ×1.148）。所以那個差距來自工作區沒有對齊，不是 two-key 模式；第二輪「two-key 比較慢、計數相同」的 2%–16% 可能也是同一個原因 [Inf，那幾個 build 沒有重新檢查]。之後的步驟（kernel、Stack A）交給 HEXL 或乘加的緩衝區都要 64-byte 對齊，否則成對的比較會混進這個效應。
+- 報表的兩個小問題（不影響輸出、`BITID` 行和雜湊）：
+  - 用 `OMP_PROC_BIND=close OMP_PLACES=cores` 時，`threads:` 第二行寫 `affinity 1 CPU`，並印出紅字 `WARNING: 4 threads on 1 CPU: oversubscribed threads are slow ...`。這個警告是錯的：`affinity_cpus()` 用 `sched_getaffinity(0)` 讀到的是主執行緒的 mask，而 libgomp 啟動時已經把主執行緒綁到第一個 place（一個 core）；同一批執行的 T = 4 是 ×3.5–4.0。
+  - GCC 13 的 `OMP_DISPLAY_ENV=true` 對沒設的變數印出預設值（`OMP_NUM_THREADS = '1'`、`OMP_WAIT_POLICY = 'PASSIVE'`），實際上程式拿到 4 個執行緒（`omp_get_max_threads()`），等待方式也是先空轉；紀錄以報表的 `threads:` 行為準。
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
@@ -790,7 +817,7 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 - 這台 VM 的時間不只有抖動，還有順序效應。各組交錯執行，每組 3 次取中位數，但同一個 binary 前後執行可以差到 20% 以上（例如 h=35、ℓ_pos=8：3.21–3.94 ms），表中的倍數要當成 ±20% 左右的量測：
   - 計時矩陣裡，two-key（h 不變）比單金鑰慢 2%–16%；另外把兩個 binary 成對重跑兩次（n=4096），慢 3% 和 7%。
   - 兩者的 transform 和乘加次數完全相同，key switch 本身每個 message 約 0.1 µs；profile 顯示變慢是所有段落均勻變慢，連 transform 段也一樣。
-  - 同一批執行裡，和 two-key 無關的 HEXL NTT 微基準本身就差到 58%（forward 1.36–2.15 µs）。所以這幾個百分比分不出是 two-key 的 binary（例如記憶體配置）還是機器狀態造成的；演算法本身沒有多做事。
+  - 同一批執行裡，和 two-key 無關的 HEXL NTT 微基準本身就差到 58%（forward 1.36–2.15 µs）。所以這幾個百分比分不出是 two-key 的 binary（例如記憶體配置）還是機器狀態造成的；演算法本身沒有多做事。R4-5 的計時在 R4-1 的 n=8192 build 找到同類差距的原因：工作區沒有 64-byte 對齊，隨 build 而不同（第 3 節 R4-5「VM 計時 [M]」）；這裡的差距可能也是 [Inf]。
 - 2-bit LUT 和 NAND 的成本相同：P0 ×0.97–1.06，P2 ×0.87–1.08，都在抖動範圍內。blind rotation 完全一樣，只差起始的 test vector 和最後的 offset。
 - h 變小的預期倍數就是 external product 數的比：
   - h = 35／26／23 是 ×0.76／0.81／0.88，h = 35 加 ℓ_pos = 8 是 ×0.86。
@@ -866,7 +893,7 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 - **P3-C 與 GP25 的比較**：2-bit LUT 的功能已經對等，比較表要在論文機器上用同一組 2-bit 參數重跑。3-bit 除了 n=8192 VAR8 換長 KS gadget 之外，都需要更大的 q，這裡沒有做。
 - **R4-1 的安全度（S4 與 f_s）**：`KS_QBITS` 的 preset 只有在原版 DvW estimator 和 Lattice Estimator 對 S4（使用者金鑰 F 在 Q′）和 f_s（σ_e = 1）都通過之後才能宣稱；輸入見第 3 節 R4-1 的「安全度的關卡」和 `docs/estimator_inputs.md`。n=2048 的 S4 先跑。
 - **R4-5 多執行緒的速度**：開發 VM 上只有成對的倍數，論文要用的數字要在 c8a 上量（design_threads 第 13 節）：
-  - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出。
+  - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，例如 `OMP_NUM_THREADS = '1'`；執行緒數以報表的 `threads:` 行為準。用 `OMP_PROC_BIND` 綁定時報表的 `affinity 1 CPU` 和超額警告是錯的，見第 3 節 R4-5「VM 計時 [M]」）。
   - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）；報表的 `threads:` 行要寫出 T 個執行緒，沒有「OpenMP gives ... a team of」的註記。
   - 吞吐量：4 個單執行緒的 process 同時跑，每個用 `taskset` 綁一個 core。
   - 16 vCPU 以上的機器：T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）；n=8192 在多執行緒時可能受記憶體頻寬限制（design_threads 8.2 [Inf]）。
