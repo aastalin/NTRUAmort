@@ -25,6 +25,12 @@
 # The record keeps each run's thread count and schedule (from its "threads:" report line) as a
 # comment, and record/check print how many runs used which; that is not part of the comparison.
 # Runs with other --env values reuse a build directory: cmake and make rebuild nothing then.
+#
+# Kernels (R4-2): every back end gives bit-identical outputs, so a tree run under another back end is
+# checked against the same golden with every line equal, e.g.
+#   bitid.sh check GOLDEN --full --env 'NTRU_KERNELS=auto'   (or avx512, scalar, hexl; or --cmake '-DKERNELS=AUTO')
+# The record keeps each run's resolved back end (from its "kernels:" report line) as a comment, and
+# record/check print how many runs used which (e.g. "kernels=avx512 in 51 runs"); not compared either.
 set -u
 set -o pipefail
 
@@ -248,6 +254,22 @@ run_threads() {   # $1 = run.log
     echo "${t:-?} ${s:--}"
 }
 
+# R4-2: the back end a run resolved to, from the first "kernels:" line of its report (the first word
+# after "kernels: "; "?" when the report has no such line, e.g. a tree older than R4-2 or a failed run)
+run_kernels() {   # $1 = run.log
+    local k
+    k=$(grep -a -m1 '^  kernels: ' "$1" 2>/dev/null | sed -n 's/^  kernels: \([a-z0-9]*\).*/\1/p')
+    echo "${k:-?}"
+}
+
+# how many runs of a record used which back end
+kernels_summary() {   # $1 = record
+    awk '/^# kernels / { k = $5; n[k]++; if (!(k in seen)) { seen[k] = 1; o[++m] = k } }
+         END { if (!m) { print "kernels of the runs: not recorded (a record older than R4-2)"; exit }
+               s = ""; for (i = 1; i <= m; i++) s = s (i > 1 ? ", " : "") (o[i] == "?" ? "unknown (no kernels: line)" : "kernels=" o[i]) " in " n[o[i]] " run" (n[o[i]] == 1 ? "" : "s")
+               print "kernels of the runs (from their kernels: report lines): " s }' < "$1"
+}
+
 # how many runs of a record used which thread count and schedule
 threads_summary() {   # $1 = record
     awk '/^# threads / { k = $5 ($6 == "-" ? "" : " " $6); n[k]++; if (!(k in seen)) { seen[k] = 1; o[++m] = k } }
@@ -258,7 +280,7 @@ threads_summary() {   # $1 = record
 
 # run the matrix; record lines "<config> <function> <line>"
 run_matrix() {   # $1 = record file
-    local rec=$1 total=0 i=0 c name opts fn dir fopts rc cache home thr
+    local rec=$1 total=0 i=0 c name opts fn dir fopts rc cache home thr kb
     for c in "${CONFIGS[@]}"; do
         case "$c" in *LEGACY_BOOTSTRAP=ON*) total=$((total+1)) ;; *) total=$((total+2)) ;; esac
     done
@@ -297,10 +319,12 @@ run_matrix() {   # $1 = record file
             (cd "$dir" && env $RUN_ENV nice -n 10 ./ntru_bench > run.log 2>&1); rc=$?
             echo "$name $fn EXIT $rc" >> "$rec"
             grep -a -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log" | sed "s/^/$name $fn /" >> "$rec" || true
-            # R4-5: threads and schedule of the run (a comment: never compared)
+            # R4-5: threads and schedule of the run; R4-2: its resolved kernel back end (comments: never compared)
             thr=$(run_threads "$dir/run.log")
             echo "# threads $name $fn $thr" >> "$rec"
-            echo "exit $rc, $(grep -a -c -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log") lines, threads $thr" >&2
+            kb=$(run_kernels "$dir/run.log")
+            echo "# kernels $name $fn $kb" >> "$rec"
+            echo "exit $rc, $(grep -a -c -E '^(BITID |CIPHERTEXT_HASH |FAILURE_HASH )' "$dir/run.log") lines, threads $thr, kernels $kb" >&2
         done
     done
 }
@@ -309,6 +333,7 @@ if [ "$MODE" = record ]; then
     run_matrix "$FILE"
     echo "bitid.sh: recorded $(grep -vc '^#' "$FILE") lines in $FILE" >&2
     threads_summary "$FILE" >&2
+    kernels_summary "$FILE" >&2
     failed=$(awk '!/^#/ && (($3 == "BUILD" && $4 != "ok") || ($3 == "EXIT" && $4 != "0"))' < "$FILE")
     if [ -n "$failed" ]; then
         printf 'bitid.sh: these builds or runs failed, so %s is not a usable golden file:\n%s\n' "$FILE" "$failed" >&2
@@ -319,4 +344,5 @@ fi
 run_matrix "$NEW"
 echo "bitid.sh: new record in $NEW" >&2
 threads_summary "$NEW"
+kernels_summary "$NEW"
 compare "$FILE" "$NEW" "$NAMES"
