@@ -156,6 +156,67 @@ if(NOT L_POS STREQUAL "")
     add_definitions(-DLPOS_OVERRIDE=${L_POS})
 endif()
 
+# R4-4: TWO_KEY_QSIGMA_BITS=b (8..22): the floor sigma_e >= sigma_min = max(1, q / 2^b) of the F -> f_s switch; the
+# automatic sigma_e (or TWO_KEY_SIGMA) below it is an error naming both numbers. GP25's level is b = 15. The f_s
+# estimate must be run at sigma_min (design_presets 4.2, 4.5).
+run_option(TWO_KEY_QSIGMA_BITS "")
+if(NOT TWO_KEY_QSIGMA_BITS STREQUAL "")
+    if(NOT TWO_KEY_QSIGMA_BITS MATCHES "^([89]|1[0-9]|2[0-2])$")
+        message(FATAL_ERROR "TWO_KEY_QSIGMA_BITS must be an integer in 8..22 (q/sigma_min = 2^b) (got '${TWO_KEY_QSIGMA_BITS}')")
+    endif()
+    if(NOT TWO_KEY)
+        message(FATAL_ERROR "TWO_KEY_QSIGMA_BITS needs TWO_KEY=ON: it is the floor of sigma_e of the F -> f_s switch")
+    endif()
+    add_definitions(-DTWO_KEY_QSIGMA_BITS=${TWO_KEY_QSIGMA_BITS})
+endif()
+# the default weight h of the parameter set SET in include/Param.h (the #else of its HAMMING_OVERRIDE; "?" if not found)
+function(param_h_set_h SET OUT)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/Param.h" _ph)
+    set(_h "?")
+    string(FIND "${_ph}" "defined(${SET})" _p)
+    if(_p GREATER_EQUAL 0)
+        math(EXPR _p "${_p} + 8")
+        string(SUBSTRING "${_ph}" ${_p} -1 _blk)
+        string(FIND "${_blk}" "defined(CONFIG_" _next)
+        if(_next GREATER_EQUAL 0)
+            string(SUBSTRING "${_blk}" 0 ${_next} _blk)
+        endif()
+        if(_blk MATCHES "#else[ \t\r\n]+static uint64_t hamming = ([0-9]+);")
+            set(_h "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    set(${OUT} "${_h}" PARENT_SCOPE)
+endfunction()
+if(TWO_KEY AND NOT HAMMING STREQUAL "" AND TWO_KEY_QSIGMA_BITS STREQUAL "")
+    param_h_set_h(${PARAM} _set_h)
+    if(_set_h MATCHES "^[0-9]+$" AND HAMMING LESS _set_h)
+        message(WARNING "HAMMING=${HAMMING} is below the set's h=${_set_h} without TWO_KEY_QSIGMA_BITS: the f_s security is "
+                        "unverified at the chosen sigma_e (GP25's floor q/sigma_e = 2^15 is -DTWO_KEY_QSIGMA_BITS=15; "
+                        "design_presets 4.2, 4.5)")
+    endif()
+endif()
+
+# R4-4: LUT_KAPPA=k (>= 1): the next bootstrap reads sums of kappa outputs (sum of w^2 = kappa); the report's
+# predicted p_fail, its warning, the claim lines and the automatic sigma_e use kappa (design_presets 2.7)
+run_option(LUT_KAPPA "")
+if(NOT LUT_KAPPA STREQUAL "")
+    if(NOT LUT_KAPPA MATCHES "^[1-9][0-9]*([.][0-9]+)?$")
+        message(FATAL_ERROR "LUT_KAPPA must be a number >= 1, e.g. 2 or 1.5 (got '${LUT_KAPPA}')")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "LUT_KAPPA applies to the amortized parameter sets")
+    endif()
+    if(MSG_BITS EQUAL 1)
+        message(WARNING "LUT_KAPPA only matters for lookup tables (MSG_BITS >= 2): the NAND formula has no kappa")
+    endif()
+    if(SELECTED_FUNC STREQUAL "FAILURE_PROBABILITY")
+        message(WARNING "LUT_KAPPA with FAILURE_PROBABILITY: the chain reads single outputs (kappa = 1): its wrong-output counts "
+                        "and their lambdas use kappa = 1; the claim gate applies the kappa formula to the measured rms "
+                        "(critique_feasibility 6.5)")
+    endif()
+    add_definitions(-DLUT_KAPPA=${LUT_KAPPA})
+endif()
+
 # R4-0: FIXED_SEED=s makes every run reproducible: the k-th random generator created (k = 0, 1, ...
 # in the order the samplers are first used) is seeded with seed_seq{s, k}. For bit-identity checks
 # (scripts/bitid.sh) only, never for real keys.
@@ -625,6 +686,13 @@ elseif(ACC_PARAM STREQUAL "VAR128" AND PARAM IN_LIST CONFIGS_AMORTIZED)
                     "its Q (design_presets 3.2); here its noise is ${_noise_name} (${_noise_from})")
 endif()
 message(STATUS "Accumulator: ACC_PARAM=${ACC_PARAM} KS_PARAM=${KS_PARAM} KS_BQ=${KS_BQ} KS_DROP=${KS_DROP} ACC_Q=${ACC_Q} ACC_NOISE=${ACC_NOISE} ACC_WIDTHS=${ACC_WIDTHS} AUT_WIDTHS=${AUT_WIDTHS}")
+if(_noise_cap_applied)
+    set(_cap_note "")
+else()
+    set(_cap_note " [TEST/REJECT_SAMPLING: cap not applied]")
+endif()
+message(STATUS "Item 4 (R4-4): accumulator noise ${_noise_name} (variance ${_noise_var}) <= 2p^2 = ${_noise_cap} at MSG_BITS=${MSG_BITS}${_cap_note}; "
+               "LUT_KAPPA=${LUT_KAPPA} TWO_KEY_QSIGMA_BITS=${TWO_KEY_QSIGMA_BITS}")
 if(ACC_Q OR ACC_NOISE OR ACC_WIDTHS OR AUT_WIDTHS)
     message(WARNING "Accumulator parameters overridden (ACC_Q/ACC_NOISE/ACC_WIDTHS/AUT_WIDTHS): "
                     "check the predicted p_fail in the parameter report and rerun the security estimators")

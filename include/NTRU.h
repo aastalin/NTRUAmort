@@ -28,6 +28,11 @@ void generate_acc_noise_with(Poly& poly, const NoiseDist& dist, std::mt19937_64&
 std::vector<size_t> sparse_key_positions(const Poly& key);
 std::vector<size_t> sparse_key_gaps(const std::vector<size_t>& positions);
 bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos);
+// R4-4: delta = -log2 p_acc of the rule above for a weight-h key of [0, n) and R = R_pos: count(h) / C(n, h) with
+// count(h) = sum_s F_(h-1)(s) min(R, n - s), F_j(s) the ways j gaps in [1, R-1] sum to s (noise_model.py
+// pacc_counts), in double: F rescaled by a power of two after each step (frexp), log2 C(n, h) as
+// sum_(i<h) log2((n - i)/(h - i)). h = 0 gives 0; count 0 gives +infinity. O(h n).
+double sparse_key_delta_bits(size_t n, size_t h, size_t R);
 
 
 //---------------------------

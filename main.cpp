@@ -41,6 +41,19 @@ const double TWO_KEY_TARGET = static_cast<double>(P_FAIL_CLAIM) - 2.0;
 #else
 const double TWO_KEY_TARGET = -64.0;
 #endif
+// R4-4 (design_presets 2.7): the next bootstrap reads sums of kappa LUT outputs (sum of w^2 = kappa); the predicted
+// p_fail, its warning, the claim lines and the automatic sigma_e use kappa
+#ifdef LUT_KAPPA
+const double LUT_KAPPA_V = static_cast<double>(LUT_KAPPA);   // R4-4: cmake -DLUT_KAPPA=k
+#else
+const double LUT_KAPPA_V = 1.0;
+#endif
+// R4-4 (design_presets 4.2): the floor sigma_e >= sigma_min = max(1, q/2^b) of the F -> f_s switch
+#ifdef TWO_KEY_QSIGMA_BITS
+const unsigned QSIGMA_BITS = TWO_KEY_QSIGMA_BITS;              // R4-4: cmake -DTWO_KEY_QSIGMA_BITS=b
+#else
+const unsigned QSIGMA_BITS = 0;                                // unset: the floor is sigma_e >= 1
+#endif
 const char* BOLD_CYAN  = "\033[1;36m";
 const char* BOLD_WHITE = "\033[1;37m";
 const char* BR_YELLOW  = "\033[93m";
@@ -360,22 +373,24 @@ double model_E_out(const noise::Budget& b)
 }
 
 // this build's p_fail formula at output variance E_out (the report's "predicted p_fail"): NAND,
-// or a LUT output read alone by the next bootstrap; with the two-key switch of the model
-double model_log2_pfail(const noise::Budget& b, double E_out)
+// or a LUT output read alone by the next bootstrap; with the two-key switch of the model. R4-4: a LUT
+// output read in a sum of kappa outputs (LUT_KAPPA_V; NAND ignores kappa)
+double model_log2_pfail(const noise::Budget& b, double E_out, double kappa = 1.0)
 {
 #if MSG_BITS > 1
-    return noise::log2_pfail_lut(b, E_out, q, 1.0);
+    return noise::log2_pfail_lut(b, E_out, q, kappa);
 #else
+    (void)kappa;
     return noise::log2_pfail_nand(b, E_out, q);
 #endif
 }
 
 // R4-1: this build's p_fail with the two-key switch at its floor sigma_e = 1
-double model_log2_pfail_sigma1(const noise::Budget& b, double E_out)
+double model_log2_pfail_sigma1(const noise::Budget& b, double E_out, double kappa = 1.0)
 {
     noise::Budget t = b;
     t.V_2k = noise::two_key_variance(n, 1.0, q);
-    return model_log2_pfail(t, E_out);
+    return model_log2_pfail(t, E_out, kappa);
 }
 
 // model of this build: P2 or the corrected one, with the message modulus and the two-key switch.
@@ -412,40 +427,67 @@ void pre_keygen(AmortizedScheme& scheme)
     }
 }
 
+// R4-4: ", kappa = k" when this LUT build reads sums of kappa outputs (LUT_KAPPA), else empty
+std::string kappa_clause()
+{
+    if( MSG_BITS<=1 || LUT_KAPPA_V==1.0 ) return "";
+    char buf[48];
+    snprintf(buf, sizeof(buf), ", kappa = %g", LUT_KAPPA_V);
+    return buf;
+}
+
 // R4-1: what chose sigma_e of the two-key switch (report wording)
 std::string two_key_sigma_source()
 {
     if( TWO_KEY_SIGMA>0 ) return "set with TWO_KEY_SIGMA";
 #ifdef P_FAIL_CLAIM
-    return "largest within 2^" + std::to_string(P_FAIL_CLAIM-2) + " = P_FAIL_CLAIM - 2";
+    return "largest within 2^" + std::to_string(P_FAIL_CLAIM-2) + " = P_FAIL_CLAIM - 2" + kappa_clause();
 #else
-    return "largest within the p_fail target";
+    return "largest within the p_fail target" + kappa_clause();
 #endif
 }
 
-// P3-A: the F -> f_s switching key, after gen_gadget_matrix(); sigma_e set or chosen from the model
+// P3-A: the F -> f_s switching key, after gen_gadget_matrix(); sigma_e set or chosen from the model. R4-4: the
+// automatic sigma_e targets a sum of kappa outputs (LUT_KAPPA), and either one must reach the floor sigma_min =
+// max(1, q/2^b) (TWO_KEY_QSIGMA_BITS=b; without it the floor is 1, as before)
 void setup_two_key(AmortizedScheme& scheme)
 {
 #ifdef TWO_KEY
-    double sigma = TWO_KEY_SIGMA;
-    if( !(sigma>0) ) {
-        double E_build = 0;
-        auto b = build_model(scheme, &E_build);
-        sigma = noise::two_key_sigma_for(b, E_build, n, q, TWO_KEY_TARGET, MSG_BITS>1);
-        if( !(sigma>=1.0) ) {
-            // a sigma_e near 0 would give the noiseless ratio F / f_s the design forbids: refuse
+    double E_build = 0;
+    auto b = build_model(scheme, &E_build);
+    const auto choice = noise::choose_two_key_sigma(b, E_build, n, q, TWO_KEY_TARGET, MSG_BITS>1, LUT_KAPPA_V,
+                                                    TWO_KEY_SIGMA, QSIGMA_BITS);
+    if( !choice.ok ) {
+        char floor_txt[160];
+        snprintf(floor_txt, sizeof(floor_txt), "the floor sigma_min = max(1, q/2^%u) = %.2f (TWO_KEY_QSIGMA_BITS=%u)",
+                 QSIGMA_BITS, choice.sigma_min, QSIGMA_BITS);
+        if( TWO_KEY_SIGMA>0 ) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "TWO_KEY: TWO_KEY_SIGMA=%g is below %s", static_cast<double>(TWO_KEY_SIGMA), floor_txt);
+            throw std::runtime_error(buf);
+        }
 #ifdef P_FAIL_CLAIM
-            const std::string target = "2^" + std::to_string(P_FAIL_CLAIM-2) + " (P_FAIL_CLAIM=" + std::to_string(P_FAIL_CLAIM)
-                                     + " minus the 2-bit margin)";
+        const std::string target = "2^" + std::to_string(P_FAIL_CLAIM-2) + " (P_FAIL_CLAIM=" + std::to_string(P_FAIL_CLAIM)
+                                 + " minus the 2-bit margin)";
 #else
-            const std::string target = "2^-64";
+        const std::string target = "2^-64";
 #endif
+        if( !(choice.sigma_auto>=1.0) ) {
+            // a sigma_e near 0 would give the noiseless ratio F / f_s the design forbids: refuse (no floor can help)
+            char not_cause[128];
+            snprintf(not_cause, sizeof(not_cause), "; the floor sigma_min = %.2f (TWO_KEY_QSIGMA_BITS=%u) is not the cause",
+                     choice.sigma_min, QSIGMA_BITS);
             throw std::runtime_error("TWO_KEY: this parameter set leaves no room for the switch noise at p_fail " + target +
                                      " (sigma_e < 1); use a set with more room (e.g. -DACC_PARAM=VAR8) or set "
-                                     "-DTWO_KEY_SIGMA explicitly");
+                                     "-DTWO_KEY_SIGMA explicitly" + (QSIGMA_BITS ? std::string(not_cause) : std::string()));
         }
+        char buf[160];
+        snprintf(buf, sizeof(buf), "TWO_KEY: sigma_e = %.2f, the largest within p_fail ", choice.sigma_auto);
+        throw std::runtime_error(std::string(buf) + target + kappa_clause() + ", is below " + floor_txt + ": this configuration "
+                                 "cannot meet the target at the floor sigma_min (the f_s estimate must be run there; design_presets "
+                                 "4.2, 4.5); use a set with more room, a smaller TWO_KEY_QSIGMA_BITS or a weaker claim");
     }
-    scheme.gen_two_key_ksk(sigma);
+    scheme.gen_two_key_ksk(choice.sigma);
 #else
     (void)scheme;
 #endif
@@ -470,6 +512,15 @@ void keygen_amortized(AmortizedScheme& scheme)
 //---------------------------
 //   Parameter report (doc: "measurement and reporting")
 //---------------------------
+
+// R4-4 (design_presets 4.4): the rejection sampling of the sparse key costs delta = -log2 p_acc bits of the
+// key's security estimate (the record needs lambda0 - delta >= 128)
+void print_rejection_delta()
+{
+    const double delta = sparse_key_delta_bits(n, hamming, size_t(1) << l_pos);
+    printf("    rejection sampling of the sparse key (gen_sk_key): h=%lu, R_pos=2^%zu, p_acc=%.6g, delta = -log2 p_acc = %.4f bits "
+           "(the record needs lambda0 - delta >= 128)\n", hamming, l_pos, std::exp2(-delta), delta);
+}
 
 // R4-4: the tag of an accumulator noise wider than 8, instance S5 (design_presets 3.2, 3.7): the preset Q of
 // VAR16-VAR128 is extrapolated from the DvW fit; any other (Q, variance) pair is not covered by an estimate either.
@@ -586,24 +637,49 @@ void print_parameter_report(AmortizedScheme& scheme)
                g.L, scheme.two_key_sigma(), std::log2(scheme.two_key_sigma()),
                two_key_sigma_source().c_str(), model.V_2k, std::sqrt(model.V_2k),
                helper::naf_weight_mean(q));
+#ifdef TWO_KEY_QSIGMA_BITS
+        {   // R4-4 (design_presets 4.2, 4.5): the floor of sigma_e (setup_two_key() refused anything below it)
+            const double smin = noise::two_key_sigma_floor(q, QSIGMA_BITS);
+            printf("    sigma_e floor (R4-4, TWO_KEY_QSIGMA_BITS=%u): sigma_min = max(1, q/2^%u) = %.2f (q/sigma_min = 2^%.2f); "
+                   "sigma_e = %.2f >= sigma_min; the f_s estimate must be run at sigma_min (design_presets 4.2, 4.5)\n",
+                   QSIGMA_BITS, QSIGMA_BITS, smin, std::log2(static_cast<double>(q)/smin), scheme.two_key_sigma());
+        }
+#endif
+        // R4-4: with LUT_KAPPA both values are for a sum of kappa outputs
         printf("    %s: p_fail with the switch 2^%.1f (without 2^%.1f); q/sigma_e = 2^%.2f\n", model_name,
-               MSG_BITS>1 ? noise::log2_pfail_lut(model, E_build, q, 1.0) : noise::log2_pfail_nand(model, E_build, q),
-               MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
+               MSG_BITS>1 ? noise::log2_pfail_lut(model, E_build, q, LUT_KAPPA_V) : noise::log2_pfail_nand(model, E_build, q),
+               MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), LUT_KAPPA_V*E_build + model.E_round)
                           : noise::log2_pfail(E_build, q),
                std::log2(static_cast<double>(q)/scheme.two_key_sigma()));
         // R4-1: at the floor sigma_e = 1 (the most room any sigma_e leaves; the f_s estimator gate runs there)
-        printf("    %s: p_fail at the floor sigma_e = 1: 2^%.1f\n", model_name, model_log2_pfail_sigma1(model, E_build));
+        printf("    %s: p_fail at the floor sigma_e = 1: 2^%.1f\n", model_name, model_log2_pfail_sigma1(model, E_build, LUT_KAPPA_V));
     }
 #if MSG_BITS > 1
-    noise::print_lut(model, E_build, q, model_name);
-    const double lp = noise::log2_pfail_lut(model, E_build, q, 1.0);
+    noise::print_lut(model, E_build, q, model_name, LUT_KAPPA_V);
+    const double lp = noise::log2_pfail_lut(model, E_build, q, LUT_KAPPA_V);
 #else
     (void)model_name;
     const double lp = noise::log2_pfail_nand(model, E_build, q);
 #endif
+#ifdef LUT_KAPPA
+    // R4-4 (design_presets 2.7)
+    if( MSG_BITS>1 ) {
+        printf("  LUT_KAPPA=%g: the next bootstrap reads sums of %g outputs (sum of w^2 = kappa): the predicted p_fail, the "
+               "warning, the claim lines and sigma_e use kappa (design_presets 2.7)\n", LUT_KAPPA_V, LUT_KAPPA_V);
+    } else {
+        printf("  LUT_KAPPA=%g: no effect on NAND (the NAND formula has no kappa)\n", LUT_KAPPA_V);
+    }
+#endif
+#ifdef P_FAIL_CLAIM
+    // R4-4 (design_presets 2.7): the warning compares with the claim
+    if( lp > P_FAIL_CLAIM ) {
+        printf("  %sWARNING: predicted p_fail 2^%.1f is above the claimed 2^%d (P_FAIL_CLAIM)%s\n", RED, lp, P_FAIL_CLAIM, RESET);
+    }
+#else
     if( lp > -64.0 ) {
         printf("  %sWARNING: predicted p_fail 2^%.1f is above the 2^-64 target%s\n", RED, lp, RESET);
     }
+#endif
 #ifdef P_FAIL_CLAIM
     // R4-0: the claimed p_fail (FAILURE_PROBABILITY checks the measured noise against it). R4-1: in a two-key
     // build without TWO_KEY_SIGMA it also sets the sigma_e target, 2^(P_FAIL_CLAIM - 2) (setup_two_key())
@@ -642,9 +718,14 @@ void print_parameter_report(AmortizedScheme& scheme)
         printf("    base ring, sparse key f_s: Lattice Estimator n=%lu, q=%lu, secret sparse ternary weight %lu, error Gaussian "
                "sigma_e=%.2f; samples: n from K_0 alone, up to %zu n from all K_l (errors e_l - 2 e_(l-1), sigma_e sqrt 5)\n",
                n, q, hamming, se, scheme.two_key_gadget().L);
+#ifdef TWO_KEY_QSIGMA_BITS
+        printf("    base ring, sparse key f_s at the floor: the same Lattice Estimator instance with sigma_e = sigma_min = %.2f (the "
+               "weakest sigma_e this floor admits)\n", noise::two_key_sigma_floor(q, QSIGMA_BITS));
+#endif
         base_variance = std::min(static_cast<double>(hamming)/static_cast<double>(n), se*se + 0.5);
         printf("    base ring, sparse key f_s: DvW estimator n=%lu, q=%lu, variance min(h/n, sigma_e^2 + 1/2) = %.4f\n", n, q,
                base_variance);
+        print_rejection_delta();   // R4-4
         if( scheme.ks_raised() ) {
             // R4-1: the KSK is a new instance S4 (design_ks 7.1-7.2): F and its noise at Q'
             const uint64_t Qk = scheme.ks_modulus();
@@ -657,6 +738,7 @@ void print_parameter_report(AmortizedScheme& scheme)
                n, q, static_cast<double>(hamming)/static_cast<double>(n));
         printf("    base ring, Lattice Estimator: n=%lu, q=%lu, secret sparse ternary weight %lu, error ternary (var 0.5)\n",
                n, q, hamming);
+        print_rejection_delta();   // R4-4
     }
 
     // R4-0: the numbers of this report, machine-readable (scripts/bitid.sh)
@@ -713,10 +795,17 @@ void print_parameter_report(AmortizedScheme& scheme)
         bitid_u("two_key.l", scheme.two_key_gadget().L);
         bitid_f("two_key.sigma_e", scheme.two_key_sigma());
         bitid_f("two_key.W", helper::naf_weight_mean(q));
-        bitid_f("two_key.log2_pfail_without", MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), E_build + model.E_round)
+        bitid_f("two_key.log2_pfail_without", MSG_BITS>1 ? noise::log2_erfc_threshold(q/(4.0*model.p), LUT_KAPPA_V*E_build + model.E_round)
                                                          : noise::log2_pfail(E_build, q));
-        bitid_f("two_key.log2_pfail_sigma1", model_log2_pfail_sigma1(model, E_build));   // R4-1
+        bitid_f("two_key.log2_pfail_sigma1", model_log2_pfail_sigma1(model, E_build, LUT_KAPPA_V));   // R4-1
+#ifdef TWO_KEY_QSIGMA_BITS
+        bitid_u("two_key.qsigma_bits", QSIGMA_BITS);                              // R4-4
+        bitid_f("two_key.sigma_min", noise::two_key_sigma_floor(q, QSIGMA_BITS));
+#endif
     }
+#ifdef LUT_KAPPA
+    bitid_f("lut.kappa", LUT_KAPPA_V);   // R4-4
+#endif
 #if MSG_BITS > 1
     bitid_f("lut.half_box", q/(4.0*model.p));
     bitid_f("lut.sigma_round", std::sqrt(model.E_round));
@@ -1053,6 +1142,7 @@ size_t fail_key = 0;                           // R4-0: index of the key set bei
 // violated p_fail claim: two bits of p_fail are about 1% of sigma (see the claim gate).
 const double BAND_POOLED_LO = 0.85, BAND_POOLED_HI = 1.05;
 const double BAND_KEY_LO    = 0.80, BAND_KEY_HI    = 1.15;   // one key set (external key switch at q)
+const double BAND_KEY_LO_RAISED = 0.85;                      // R4-4 (plan 6.2 row 2): one key set, raised key switch
 
 // R4-0: a probe is one more measured error of FAILURE_PROBABILITY, pooled and per key set, against
 // a model standard deviation, with a model sanity band for rms / model. The two-key switch is one;
@@ -1181,15 +1271,16 @@ NoiseRatio noise_ratio(const NoiseStats& s, const noise::Budget& model)
     x.mean   = s.mean()/sm;
     x.r      = s.rms()/sm;
     x.se     = x.S ? x.r/std::sqrt(2.0*static_cast<double>(x.S)) : 0.0;
-    x.log2_p = model_log2_pfail(model, s.rms()*s.rms());
+    x.log2_p = model_log2_pfail(model, s.rms()*s.rms(), LUT_KAPPA_V);   // R4-4: the claimed event (a sum of kappa outputs)
     return x;
 }
 
-// R4-0: the ratio r (actual sigma / model sigma) at which this build's p_fail formula reaches 2^claim
+// R4-0: the ratio r (actual sigma / model sigma) at which this build's p_fail formula reaches 2^claim. R4-4: the
+// formula of the claimed event, a sum of kappa outputs (LUT_KAPPA), assuming independent outputs
 double ratio_at_claim(const noise::Budget& model, double claim)
 {
     const double E = model_E_out(model);
-    auto lp = [&](double r) { return model_log2_pfail(model, r*r*E); };
+    auto lp = [&](double r) { return model_log2_pfail(model, r*r*E, LUT_KAPPA_V); };
     double lo = 0.0, hi = 1.0;
     if( lp(lo) > claim ) return 0.0;   // the terms that do not scale with E_out alone exceed the claim
     while( lp(hi) <= claim && hi < 1e6 ) hi *= 2.0;
@@ -1219,7 +1310,7 @@ void print_claim_gate(const noise::Budget& model, const NoiseRatio& pooled)
     const double bound = pooled.r + 2.0*pooled.se;
     const bool pass = bound <= r_max;
     printf("[claim] P_FAIL_CLAIM: p_fail <= 2^%d; this build's formula reaches it at r = rms / model sigma = %.4f "
-           "(r_max; the model itself, r = 1, gives 2^%.1f)\n", P_FAIL_CLAIM, r_max, model_log2_pfail(model, model_E_out(model)));
+           "(r_max; the model itself, r = 1, gives 2^%.1f)\n", P_FAIL_CLAIM, r_max, model_log2_pfail(model, model_E_out(model), LUT_KAPPA_V));
     printf("%s[claim] pooled: r + 2 SE = %.4f + 2 x %.4f = %.4f %s r_max %.4f: %s%s\n", pass ? GREEN : RED,
            pooled.r, pooled.se, bound, pass ? "<=" : ">", r_max, pass ? "PASS" : "FAIL", RESET);
     std::string flagged;
@@ -1305,7 +1396,7 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
         const auto x = noise_ratio(stats_bootstrap, *model);
         printf("[bootstrap] this build's model: sigma %.1f, p_fail 2^%.1f; pooled S=%zu: mean / model sigma %+.4f, "
                "r = rms / model sigma %.4f (SE %.4f); p_fail at the measured rms 2^%.1f\n",
-               std::sqrt(model_E_out(*model)), model_log2_pfail(*model, model_E_out(*model)), x.S, x.mean, x.r, x.se, x.log2_p);
+               std::sqrt(model_E_out(*model)), model_log2_pfail(*model, model_E_out(*model), LUT_KAPPA_V), x.S, x.mean, x.r, x.se, x.log2_p);
         double kmin = INFINITY, kmax = -INFINITY;
         for( const auto& s : stats_bootstrap_key ) {
             const double rk = noise_ratio(s, *model).r;
@@ -1314,12 +1405,14 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
         }
         printf("[bootstrap] per key set: r from %.4f to %.4f over %zu key set%s\n", kmin, kmax,
                stats_bootstrap_key.size(), stats_bootstrap_key.size()>1 ? "s" : "");
+        // R4-4: the raised key switch leaves per-key offsets of at most 0.03 sigma, so its key band is narrower
+        const double key_lo  = model->q_ks ? BAND_KEY_LO_RAISED : BAND_KEY_LO;
         const bool pooled_in = x.r>=BAND_POOLED_LO && x.r<=BAND_POOLED_HI;
-        const bool keys_in   = kmin>=BAND_KEY_LO && kmax<=BAND_KEY_HI;
+        const bool keys_in   = kmin>=key_lo && kmax<=BAND_KEY_HI;
         printf("%s[bootstrap] model sanity band (checks the model, not a p_fail claim): pooled r in [%.2f, %.2f] %s; "
-               "every key set's r in [%.2f, %.2f] %s%s\n", pooled_in && keys_in ? "" : RED,
-               BAND_POOLED_LO, BAND_POOLED_HI, pooled_in ? "yes" : "NO", BAND_KEY_LO, BAND_KEY_HI, keys_in ? "yes" : "NO",
-               pooled_in && keys_in ? "" : RESET);
+               "every key set's r in [%.2f, %.2f]%s %s%s\n", pooled_in && keys_in ? "" : RED,
+               BAND_POOLED_LO, BAND_POOLED_HI, pooled_in ? "yes" : "NO", key_lo, BAND_KEY_HI,
+               model->q_ks ? " (raised key switch)" : "", keys_in ? "yes" : "NO", pooled_in && keys_in ? "" : RESET);
 #ifdef P_FAIL_CLAIM
         print_claim_gate(*model, x);
 #endif
@@ -1528,9 +1621,21 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
         const bool tk = tkp && tkp->pooled.count()>0;
         b.V_2k = tk ? tkp->pooled.rms()*tkp->pooled.rms() : 0.0;
         const double r = stats_bootstrap.rms();
-        printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N%s): 2^%.1f alone, 2^%.1f in a sum of two\n",
+        char kappa_txt[80] = "";   // R4-4: LUT_KAPPA other than 1 or 2
+        if( LUT_KAPPA_V!=1.0 && LUT_KAPPA_V!=2.0 ) {
+            snprintf(kappa_txt, sizeof(kappa_txt), ", 2^%.1f in a sum of %g (LUT_KAPPA)", noise::log2_pfail_lut(b, r*r, q, LUT_KAPPA_V),
+                     LUT_KAPPA_V);
+        }
+        printf("[LUT] p_fail from the measured rms (+ rounding to Z_2N%s): 2^%.1f alone, 2^%.1f in a sum of two%s\n",
                tk ? " + measured two-key switch" : "",
-               noise::log2_pfail_lut(b, r*r, q, 1.0), noise::log2_pfail_lut(b, r*r, q, 2.0));
+               noise::log2_pfail_lut(b, r*r, q, 1.0), noise::log2_pfail_lut(b, r*r, q, 2.0), kappa_txt);
+#ifdef LUT_KAPPA
+        if( LUT_KAPPA_V!=1.0 ) {   // R4-4 (critique_feasibility 6.5)
+            printf("[LUT] LUT_KAPPA=%g: this chain reads single outputs (kappa = 1): the wrong-output counts and their lambdas use "
+                   "kappa = 1; r does not depend on kappa; the claim gate and the \"p_fail at the measured rms\" lines apply the "
+                   "kappa formula to the measured rms (independent outputs assumed)\n", LUT_KAPPA_V);
+        }
+#endif
     }
     printf("LUT outputs decrypted to the wrong value: %zu/%zu (chain restarted %zu times)\n",
            lut_wrong, lut_outputs, lut_restarts);

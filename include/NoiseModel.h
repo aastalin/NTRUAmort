@@ -184,11 +184,13 @@ inline double two_key_variance(size_t n_, double sigma_e, uint64_t q_) {
     return static_cast<double>(n_)*helper::naf_weight_mean(q_)*sigma_e*sigma_e;
 }
 
-// P3-A: the largest sigma_e whose switch noise keeps p_fail <= 2^target (0 if E_out alone misses it)
-inline double two_key_sigma_for(const Budget& b, double E_out, size_t n_, uint64_t q_, double target, bool lut)
+// P3-A: the largest sigma_e whose switch noise keeps p_fail <= 2^target (0 if E_out alone misses it). R4-4: a LUT
+// output read in a sum of kappa outputs (LUT_KAPPA; the NAND formula has no kappa)
+inline double two_key_sigma_for(const Budget& b, double E_out, size_t n_, uint64_t q_, double target, bool lut,
+                                double kappa = 1.0)
 {
     Budget t = b;
-    auto lp = [&](double V) { t.V_2k = V; return lut ? log2_pfail_lut(t, E_out, q_, 1.0) : log2_pfail_nand(t, E_out, q_); };
+    auto lp = [&](double V) { t.V_2k = V; return lut ? log2_pfail_lut(t, E_out, q_, kappa) : log2_pfail_nand(t, E_out, q_); };
     if( lp(0.0) > target ) return 0.0;
     double lo = 0.0, hi = 1.0;
     while( lp(hi) <= target ) hi *= 2.0;
@@ -197,6 +199,33 @@ inline double two_key_sigma_for(const Budget& b, double E_out, size_t n_, uint64
         (lp(mid) <= target ? lo : hi) = mid;
     }
     return std::sqrt(lo / two_key_variance(n_, 1.0, q_));
+}
+
+// R4-4 (design_presets 4.2): the floor of sigma_e, sigma_min = max(1, q / 2^b) (TWO_KEY_QSIGMA_BITS=b; GP25's level
+// is b = 15); b = 0 (unset): 1
+inline double two_key_sigma_floor(uint64_t q_, unsigned qsigma_bits)
+{
+    if( qsigma_bits==0 ) return 1.0;
+    return std::max(1.0, static_cast<double>(q_)/std::ldexp(1.0, static_cast<int>(qsigma_bits)));
+}
+
+// R4-4: sigma_e of a two-key build: sigma_set (TWO_KEY_SIGMA) if > 0, else the largest within 2^target for a sum of
+// kappa outputs (LUT; NAND ignores kappa); ok iff the result is >= the floor (with qsigma_bits = 0: sigma >= 1)
+struct TwoKeyChoice { double sigma = 0, sigma_auto = 0, sigma_min = 1; bool ok = false; };
+inline TwoKeyChoice choose_two_key_sigma(const Budget& b, double E_out, size_t n_, uint64_t q_, double target, bool lut,
+                                         double kappa, double sigma_set, unsigned qsigma_bits)
+{
+    TwoKeyChoice c;
+    c.sigma_min = two_key_sigma_floor(q_, qsigma_bits);
+    if( sigma_set>0 ) {
+        c.sigma = sigma_set;
+        c.ok = c.sigma>=c.sigma_min;
+    } else {
+        c.sigma_auto = two_key_sigma_for(b, E_out, n_, q_, target, lut, kappa);
+        c.sigma = c.sigma_auto;
+        c.ok = c.sigma_auto>=c.sigma_min;
+    }
+    return c;
 }
 
 inline void print(const Budget& b, uint64_t q_) {
@@ -216,12 +245,19 @@ inline void print(const Budget& b, uint64_t q_) {
     if( b.p!=2 ) printf("    (p_fail above: NAND threshold q/16 - 5/4; the LUT threshold follows)\n");
 }
 
-// P3-C: the LUT failure probability for the model used by this build (E_out)
-inline void print_lut(const Budget& b, double E_out, uint64_t q_, const char* label) {
+// P3-C: the LUT failure probability for the model used by this build (E_out). R4-4: with a kappa other than 1 or 2
+// (LUT_KAPPA) the p_fail line also gives the sum of kappa outputs
+inline void print_lut(const Budget& b, double E_out, uint64_t q_, const char* label, double kappa = 1.0) {
     printf("  LUT model (P3-C, p=%lu, %s): sigma=%.1f, half box q/(4p)=%.0f, rounding to Z_2N sigma=%.1f\n",
            static_cast<unsigned long>(b.p), label, std::sqrt(E_out), static_cast<double>(q_)/(4.0*b.p), std::sqrt(b.E_round));
-    printf("    p_fail per output read by the next bootstrap: 2^%.1f (alone), 2^%.1f (sum of two outputs)\n",
-           log2_pfail_lut(b, E_out, q_, 1.0), log2_pfail_lut(b, E_out, q_, 2.0));
+    if( kappa==1.0 || kappa==2.0 ) {
+        printf("    p_fail per output read by the next bootstrap: 2^%.1f (alone), 2^%.1f (sum of two outputs)\n",
+               log2_pfail_lut(b, E_out, q_, 1.0), log2_pfail_lut(b, E_out, q_, 2.0));
+    } else {
+        printf("    p_fail per output read by the next bootstrap: 2^%.1f (alone), 2^%.1f (sum of two outputs), 2^%.1f (sum of %g "
+               "outputs, LUT_KAPPA)\n", log2_pfail_lut(b, E_out, q_, 1.0), log2_pfail_lut(b, E_out, q_, 2.0),
+               log2_pfail_lut(b, E_out, q_, kappa), kappa);
+    }
 }
 
 // R4-0 (moved here from main.cpp by R4-4, unchanged): exact equal-tailed 95% interval [lo, hi] of a

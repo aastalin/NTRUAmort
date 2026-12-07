@@ -101,6 +101,40 @@ bool sparse_key_accepted(const std::vector<size_t>& gaps, size_t R_pos)
     return true;
 }
 
+double sparse_key_delta_bits(size_t n, size_t h, size_t R)
+{
+    if( h==0 ) return 0.0;
+    if( h>n || R==0 ) return INFINITY;   // no key of this weight, or none accepted
+    // F[s] 2^scale = the ways the first j gaps (each in [1, R-1]) sum to s; P = running sums of F; one more gap:
+    // newF[0] = 0, newF[s] = P[s-1] for 1 <= s < r, newF[s] = P[s-1] - P[s-r] for s >= r (r = min(R, n))
+    const size_t r = std::min(R, n);
+    std::vector<double> F(n, 0.0), P(n, 0.0);
+    F[0] = 1.0;
+    int scale = 0;
+    for( size_t j=1; j<h; j++ ) {
+        double run = 0.0;
+        for( size_t s=0; s<n; s++ ) { run += F[s]; P[s] = run; }
+        double mx = 0.0;
+        F[0] = 0.0;
+        for( size_t s=1; s<n; s++ ) {
+            F[s] = (s<r) ? P[s-1] : P[s-1] - P[s-r];
+            mx = std::max(mx, F[s]);
+        }
+        if( !(mx>0.0) ) return INFINITY;   // the gaps do not fit in [0, n): count 0
+        int e = 0;
+        std::frexp(mx, &e);
+        for( size_t s=0; s<n; s++ ) F[s] = std::ldexp(F[s], -e);
+        scale += e;
+    }
+    // the last gap d_(h-1) = p_(h-1) in [0, R-1] with s + d <= n - 1: min(R, n - s) choices
+    double count = 0.0;
+    for( size_t s=0; s<n; s++ ) count += F[s]*static_cast<double>(std::min(R, n-s));
+    if( !(count>0.0) ) return INFINITY;
+    double log2_total = 0.0;   // log2 C(n, h)
+    for( size_t i=0; i<h; i++ ) log2_total += std::log2(static_cast<double>(n-i)/static_cast<double>(h-i));
+    return log2_total - (std::log2(count) + static_cast<double>(scale));
+}
+
 
 /* Basic Scheme */
 
