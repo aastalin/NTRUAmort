@@ -9,6 +9,7 @@
 - P3-C 多位元 LUT：訊息在 Z_p（p = 2^k）時的雜訊、p_fail，以及各參數組需要的 external KS gadget（`lut`）
 - P3-A two-key：F → f_s 這次 key switch 的雜訊、它在 p_fail 裡的位置，以及各參數組能用的最大 σ_e（`twokey`）
 - R4-1 升高模數的 external key switch：accumulator 從 Q 換到 Q′、在 Q′ 用 F 做 key switch、再換到 q 的雜訊（`eval`／`lut`／`twokey` 的 `--ks-qbits`），以及新實例 S4 的 estimator 輸入（`estimator-inputs` 第 5 節）
+- R4-4 第一部分（不需要 Stack A 的部分）：4b 依訊息寬度放寬 accumulator 雜訊（ς² ≤ Var(f_Q) = 2p²，ς² = 16／32／64／128 的候選與外推的 Q：`accvar`、`--acc`、`--acc-q`）、4c 的 σ_e 下限（`--qsigma-bits`）和 `twokey --h`／`--lpos`、4a 的 κ（`--kappa`），以及要用原版 estimator 確認的輸入（`estimator-inputs` 第 6、7 節）
 - R4-2 b 部分（kernel 的乘加）：kernel 實際存的 BSK 大小（32-bit 金鑰 panel，`eval --kernels panel32`）、kernel 的 MAC plan（每種層型用哪一組 block、哪個 forward 輸出模式），以及和 Stack A 共用的分段成本模型與單位成本（`eval --cost segments --unit-costs ...`）
 
 只用 Python 3 標準函式庫（3.13 測過），不需安裝套件。**本程式不估任何安全度**：β 和 λ0 一律要用原版 Sage script 跑。
@@ -123,6 +124,85 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - `ks_qbits = 0` 時 `noise()` 的每一項都是原本的式子（v_F 不影響），`tables` 沒有 MISMATCH。
   - 三個 preset 的 σ、σ_e（2^-122）、σ_e = 1 時的 p_fail、E_ms1、E_ms2 和兩個 E_ks 項，和 C++ 報表的 `BITID` 值相對誤差 < 10^-9（實際 ≤ 2·10^-16）。印出的位數：σ 4496.4／8736.2／25644.8，σ_e 4.97／15.40／43.82（2^-122）和 7.15／16.96／46.25（2^-120），KSK 的位元組數。
   - `-D KS_QBITS_OVERRIDE` 的讀法（補上預設 gadget），以及 `check()` 的三種拒絕。
+
+## R4-4：依訊息寬度的 accumulator 雜訊與 two-key 的下限（`accvar`、`--acc`、`--acc-q`、`--kappa`、`--qsigma-bits`）
+
+對應 C++ 的 R4-4 第一部分（`docs/IMPROVEMENTS.md` 的 R4-4 一節；design_presets 2.7、3、4）：4b 讓 bsk／ksk_aut 的雜訊隨訊息寬度變寬，4c 給 two-key 的 σ_e 一個下限並換成較小的 h（GP25 的技術），4a 讓下一次 bootstrap 讀 κ 個 LUT 輸出的和。**這裡沒有任何安全估算**：ς² > 8 的 Q 是從 DvW 擬合外推的（實例 S5），σ_min = q/2^15 是 GP25 的水準，兩者都要等原版 estimator 跑完（`estimator-inputs` 第 6、7 節）。沒有本節的旗標時，`tables`、`eval`（含 `--json`）、`pacc`、`search`、`lut`、`twokey` 的輸出和 29ddfcf 逐字相同，`estimator-inputs` 的前 5 節也不變（61 個指令逐 byte 比對 [M]）；`selftest` 多了本節最後列的檢查。
+
+- **規則（4b）。** accumulator 的金鑰是 f_Q = 1 + 2p·f′（p = 2^k，f′ 三元、變異數 1/2），所以 Var(f_Q) = 2p²：訊息 1／2／3／4 位元時是 8／32／128／512。雜訊不能比金鑰寬，ς² ≤ 2p²，DvW 的輸入 min(Var(f_Q), ς²) 就是 ς²（design_presets 3.1）。`Params.check()` 和 C++ 的 `gen_sk_key()` 一樣拒絕 ς² > 2p²，錯誤訊息寫明需要幾位元的訊息（例如 `--acc 64` 要 `--msg-bits 3`）；這條規則和 `--v` 無關（C++ 的 f′ 固定是三元）。NAND（p = 2）仍是 8，二元設定不受影響。
+- **4b 的候選**（`P4B_CANDIDATES`，和 `P1_CANDIDATES` 分開放，所以 `tables` 不變；值和 `include/Param.h` 的 `ACC_PARAM_VAR16`…`VAR128` 相同，`selftest` 會比對）：
+
+| ς² | 雜訊 | 最少訊息位元 | Q | log2 Q | 寬度（L = 4） | 狀態 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 | CBD(32) | 2 | 52,746,241 | 25.653 | 7,7,6,6 | S5：外推、未估算 |
+| 32 | CBD(64) | 2 | 106,524,673 | 26.667 | 7,7,7,6 | S5：外推、未估算 |
+| 64 | CBD(128) | 3 | 203,274,241 | 27.599 | 7,7,7,7 | S5：外推、未估算；2^27.599 以下最大的這種質數（21Q < 2^32，plan C1），擬合的質數 209,651,713 在它之上 |
+| 128 | CBD(256) | 3 | 403,150,849 | 28.587 | 8,7,7,7 | 實驗性：擬合的質數，不在 plan C1「≤ 2^27.6 的最大通過候選」這條規則內（規則的候選是 201,564,161） |
+
+  每個 Q 都是 ≡ 1 mod 2048 的質數，寬度的和等於 bit_width(Q−1) [Exact]。除了 VAR64，Q 都是擬合邊界以下最大的這種質數。擬合：四個 P1 preset 上 (ln Q)² = A + B·ln ς² 的最小平方，A = 214.23106、B = 36.76747，四點的誤差（擬合減實際）+0.0003／−0.0029／+0.0047／−0.0020 bit [Exact 算術]；程式自己算 A、B（`acc_fit()`），不用設計文件四捨五入的 214.23／36.77（那會換掉三個擬合質數）。另一種外推（log2 Q 對 log2 ς² 線性，過 VAR4 和 VAR8，每倍 +1.109735 bit）在 ς² = 16／32／64／128 多 0.056／0.152／0.285／0.451 bit；設計取較低的擬合 [Mod]。這些都是外推 [Inf]，不是估算。
+- **`accvar [--s2 16,32,64,128] [--json]`**（新指令）：印出擬合（A、B、四點誤差、線性形式的斜率）；每個 ς² 的雜訊、最少訊息位元、擬合和線性的 log2 Q、Param.h 的 preset；每個候選 Q（擬合質數、低 0.5 和 1 bit 的質數；ς² = 32 多列 108,986,369，ς² = 64 多列 preset 203,274,241）的 kernel 界限，都是 `include/kernels/Bounds.h` 的整數條件 [Exact]：
+  - max_terms = ⌊(2^62 − 1 − Q)/(Q − 1)²⌋，`inner_product_lazy` 每次 reduce 前能累加的乘積數（超過就分段）：擬合質數 1,657／406／104／28，203,274,241 是 111；
+  - `src_per_reduce` ≥ 4 和 ≥ 8 的最大 L（P2 的 2-bit 層、Stack A 的 3-bit 層不必原地 reduce），以及不 reduce 的推出 K_0 的最大 L（3LQ² + 3L(Q−1)² + Q < 2^62）；preset 用 L = 4，都在界限內，VAR128 的 3-bit 層（Stack A）要走分段路徑（L ≤ 3）；
+  - U32 NTT（21Q < 2^32）；
+  - S3b 的 `mac_plan()` 在 ifma 和 avx512 下、L = 4 平均寬度時每種層型的 block 組和 forward 模式：VAR16 在 ifma 是 IFMA52 CANON，VAR32 是 U32 RAW，VAR64 是 U32（第一層和單步 RAW、中間層 TWO_Q，avx512 也一樣），VAR128 在 ifma 是 U32 TWO_Q、在 avx512 是 U32 RAW 加中間層 CANON（HEXL 的 NTT）。
+
+  最後一行提醒：每個 Q 都要用原版 DvW estimator（β ≥ 335）和 Lattice Estimator（f′ 的 LWE view，λ ≥ 128）確認；plan C1 的規則是每個 ς² 取 ≤ 2^27.6 的最大通過候選。`--s2` 也接受 0.5／2／4／8（P1 的 preset，當對照）。
+- **`eval` 的新旗標：**
+  - `--acc 16|32|64|128`：設 Q、ς² 和寬度（和 P1 的 `--acc` 一樣）。
+  - `--acc-q S2=Q`（可重複，例如 `--acc-q 64=209651713`，也就是 estimator 給的 Q）：把這個 ς² 的候選（或 `--param-h` preset）的 Q 換掉；原本的寬度蓋得住 bit_width(Q−1) 就不變，否則用同樣位數的平均寬度；aut 寬度照原規則跟著 accumulator。S2 不是候選的變異數、Q 不是 ≡ 1 mod 2N 的質數、設定的 ς² 沒有對應的項、和 `--Q` 一起給時，都印一行錯誤並 exit 2。
+  - ς² > 8 時，WARNING 行之後多兩行。第一行是 `S5: accumulator noise variance s2 = 64 > 8 at Q = 203,274,241 (2^27.599): Q is extrapolated from the DvW fit, not estimated (estimator-inputs section 6)`；其他 (Q, ς²) 組合（例如 `--Q` 或 `--acc-q` 給的）寫 `this (Q, s2) pair is not covered by any estimate (S5), not estimated`，和 C++ 報表的 R1 行一致；VAR128 再加一句實驗性的說明。第二行是 `accumulator noise rule: s2 = 64 <= Var(f_Q) = 2p^2 = 128 (p = 8); DvW input = s2`。`--json` 多一個 `"acc_rule": {"s2", "var_fQ", "dvw_input", "s5": true}`，只在 ς² > 8 時出現。
+  - `--kappa K`（≥ 1，要 `--msg-bits` ≥ 2）：C++ 用 `LUT_KAPPA` 的地方都用 K，包括 `--two-key` 的目標、claim 兩行、「LUT log2 p_fail, two keys」那一列和它下面的「at sigma_e = 1」（JSON 的 `log2_pfail_lut_sigma_e_1`，對應 BITID `two_key.log2_pfail_sigma1`），以及 `two keys: sigma_e = ...` 那一行（多寫 `kappa = K`）。「LUT log2 p_fail」（κ = 1）和「sum of 2 outputs」（κ = 2）兩列不變；K 不是 1 或 2 時多一列「sum of K outputs」。`--json` 多 `"kappa"`，以及每個模型的 `log2_pfail_lut_kappa`。
+  - `--qsigma-bits b`（8–22，要 `--two-key` 或 `--two-key-sigma`）：σ_min = max(1, q/2^b)，多印一行 `sigma_e floor: sigma_min = max(1, q/2^b) = X (TWO_KEY_QSIGMA_BITS=b); ...`，`--json` 多 `"two_key_floor": {"qsigma_bits", "sigma_min"}`。σ_e 低於 σ_min 時報錯並寫出兩個數字，順序和 C++ 的 `setup_two_key()` 相同：給定的 σ_e 太小；自動的 σ_e < 1（原本的訊息，再加上「the floor ... is not the cause」）；1 ≤ σ_auto < σ_min（這個設定在下限上達不到目標，f_s 的估算也要在 σ_min 跑）。
+- **CMake 與 `eval` 的對應**（照 C++ build 的旗標給，`eval` 就印出同一份模型；R4-1 一節的對應照舊）：
+
+| CMake | `eval` |
+| --- | --- |
+| `-DACC_PARAM=VAR16`…`VAR128` | `--acc 16`…`128`；或 `--param-h include/Param.h -D ACC_PARAM_VAR16`…`VAR128` |
+| `-DACC_Q=Q` | `--acc-q S2=Q`（S2 是這個 build 的 ς²），或 `--Q Q`；`--param-h` 時也可以 `-D ACC_Q_OVERRIDE=Q` |
+| `-DACC_NOISE=CBD<eta>` | `--s2 eta/2`；`--param-h` 時也可以 `-D ACC_NOISE_KIND_OVERRIDE=2 -D ACC_NOISE_PARAM_OVERRIDE=eta` |
+| `-DACC_WIDTHS=w` | `--widths w`，再加 `--aut-widths` 給 preset 的 aut 寬度：C++ 的 aut gadget 不跟著 `ACC_WIDTHS` 變（critique F4），有奇數層時（例如 n=8192）才有差 |
+| `-DLUT_KAPPA=k` | `--kappa k` |
+| `-DTWO_KEY_QSIGMA_BITS=b` | `--qsigma-bits b` |
+| `-DHAMMING=h -DL_POS=l` | `--h h --lpos l`；或 `-D HAMMING_OVERRIDE=h -D LPOS_OVERRIDE=l` |
+
+- **`lut --acc LIST`**：要列的 accumulator（逗號分隔的 ς²：0.5 = paper、2、4、8，以及 4b 的 16、32、64、128；預設 0.5,2,4,8，輸出不變）。列名是 `paper`、`VAR2`…`VAR128`。ς² > 2p² 的訊息寬度跳過，每個 accumulator 印一行說明（`VAR64 (s2 = 64) needs msg_bits >= 3: k = 1, 2 skipped`）。4b 的列用 msg_bits = 1 的同一組參數當成本基準（規則不允許那個設定，只拿來比成本），標頭會多一句說明。
+- **`twokey` 的新旗標**：`--kappa K`（要 `--msg-bits` ≥ 2；σ_e 上限、經驗法則那一欄和 σ_e = 1 那一欄的 p_fail 都用 K）；`--qsigma-bits b`（多一欄 `sigma_min q/2^b`，低於它的 σ_e 標 `<floor`）；`--h H`（只列 h = H 的列，δ > 4 時照舊多一列 ℓ_pos + 1）；`--lpos L`（每一列都用 L，不再多列 ℓ_pos + 1）。檢查和 CMake 相同：H 在 [1, n]，L 在 1–13 且 2^L ≤ n。沒有這四個旗標時輸出不變（`--targets`、`--ks-qbits` 是 R4-1 就有的）。
+- **`search` 仍然只算二元版本**：它的可行性用 NAND 的公式，所以 p = 2，`--acc 16`…`128` 會被拒絕（`search models the binary scheme (p = 2): s2 = 16 exceeds Var(f_Q) = 8; ...`），預設的選項仍只有 P1。
+- **`estimator-inputs` 第 6、7 節**（接在第 5.4 節後面；`docs/estimator_inputs.md` 是開頭兩行註解加上這個指令的輸出，前 5 節不變）：
+  - 第 6 節（4b，S5）：規則與 DvW 輸入；Q 是從擬合 (A, B) 外推、沒有估算；f′ 的 LWE view 是 DvW 沒有涵蓋的第二個實例（每一列 EncV 或 ksk_aut 都給一個以 f′ 為 secret、bsk 雜訊為 error 的 ring-LWE 樣本），任何 preset 都沒有跑過；plan C1 的決策規則和 VAR128 的例外。6.1 是 DvW：ς² = 16／32／64／128 的擬合、低 0.5、低 1 bit 的質數，加上 108,986,369 和 VAR64 的 preset 203,274,241（共 14 行）；6.2 是 Lattice Estimator 的 LWE view：secret `ND.CenteredBinomial(1)`，error 是各 preset 的雜訊（paper `ND.CenteredBinomial(1)`、VAR2 `ND.Uniform(-2, 2)`、VAR4 `ND.Uniform(-3, 3)`、VAR8 起 `ND.CenteredBinomial(2 s2)`），n = N = 1024，m = 2048 和 16384，VAR64 另外在擬合質數 209,651,713；6.3 是每一行的紀錄樣板。
+  - 第 7 節（4c）：h = 35／26／23 的 f_s 在 σ_e = σ_min = q/2^15（28.88／57.75／176.00），也就是 `TWO_KEY_QSIGMA_BITS=15` 的 build 能挑的最小 σ_e。7.1 是 DvW（輸入 h/n，和 σ_e 無關）；7.2 是 K_0 單獨（m = n）和全部 L 個 K_l（m = L·n，L = 20／21／23）；7.3 的紀錄列是 ℓ_pos 7／8、9／10、10／11，δ = 9.444／0.506、1.453／0.021、2.071／0.045 [Exact]。`ND.SparseTernary` 和 C++ 取樣器的差異和第 2 節相同。
+- **C++ 這邊的對應**：TEST 多了三個群組，排在 `seed` 之後：`p4b`（取樣器、規則、ς² > 8 的 build）、`p4c`（δ、σ_e 下限、κ）、`lut34`（p = 8、16 的端到端 LUT）。下面 `bitid.sh` 一節 `NTRU_TESTS` 的群組清單，等和 S3b 合併之後才補上它們。
+- **`selftest` 新增的檢查：**
+  - 擬合在四個 P1 點的誤差都 < 0.005 bit，A、B 到小數 4 位是 214.2311、36.7675。
+  - 4b 候選：質數、≡ 1 mod 2048、bit_width(Q−1) = 26／27／28／29 = 寬度的和（L = 4 的平均寬度）、CBD 的 η = 2ς²；VAR16／32／128 的 Q = 擬合質數，VAR64 = 2^27.599 以下最大的質數 203,274,241，在 [2^26, ⌈2^32/21⌉ = 204,522,253) 內。
+  - kernel 界限：max_terms 1,657／406／104／28（擬合質數）、111（203,274,241），以及 2-bit／3-bit 儲存的 L 和推出 K_0 的 L（和 S3a 的 `[p4b-bounds]` 門檻相同）。
+  - `Params.check()`：ς² = 32 在 1 位元拒絕、2 位元接受；64 在 2 位元拒絕、3 位元接受；等號（8 在 1 位元、512 在 4 位元）接受。`P1_CANDIDATES` 和 P0-C 的原始 tuple 相同。
+  - `include/Param.h` 的 `ACC_PARAM_VAR16`…`VAR128` 讀出來（Q、雜訊變異數、accumulator 和 aut 寬度）和 `P4B_CANDIDATES` 相同。
+  - `--acc-q` 的解析、S5 那行的兩種寫法和 `acc_rule`。
+  - δ 在 design_presets 4.4 的 10 個點（和 C++ `[p4c] delta` 測試用同一組數字），相對誤差 < 10^-12。
+  - σ_min：q/2^15 = 28.875030517578125／57.750030517578125／176.000030517578125（n = 2048／4096／8192），b = 0 和 q/2^22 < 1 時是 1；`--kappa`、`--qsigma-bits` 的檢查。
+  - κ 的恆等式：在 R4-1 的 n=2048 preset（bitid 的 `2048_kappa2` 那一列）、目標 −58，σ_e = 42.59（κ = 1）／18.97（κ = 2），σ(1)² − σ(2)² = E_out/(n·W) = 1454.354928（相對誤差 10^-9，design_presets 4.2）；NAND 不受 κ 影響 [Mod]。
+  - design_presets 1.1 的參考值：2-bit 對等設定 2^-146.63／−124.74／−136.13，NAND 錨點 2^-78.35／−109.78／−105.41 [Mod]。
+  - Phase A 的 σ（S1 的 C++ 報表 [M-prev]）：3-bit L5 (64,3,8) 在 2^26 是 1982.0、σ_e 11.00（−102，E2）；4-bit L8 (32,4,6) 在 2^26 是 780.2、4.52（−96）；(128,3,6) 在 2^27 是 851.5、3.47（−96，E3）。
+  - 三個新 bitid 列（`2048_var64_lut3`、`2048_qsigma_h35`、`2048_kappa2`）的 C++ `BITID` 交叉檢查（`R4_4_CPP_CHECKS`）等 bitid 的紀錄出來後再加。
+- **例子：**
+
+```sh
+python3 scripts/noise_model.py accvar                     # 擬合、候選 Q、kernel 界限、MAC plan（不是安全估算）
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_4096 -D ACC_PARAM_VAR64 \
+        --p2 --msg-bits 3 --two-key --p-fail-claim -100 --ks-qbits 27 --Bq 64 --drop 9
+        # 4b 的 B64 閘：σ 4566.8、σ_e 9.40、σ_e = 1 時 2^-112.87 [Mod]
+python3 scripts/noise_model.py eval --acc 64 --msg-bits 3 --p2 --acc-q 64=209651713   # 改用 estimator 給的 Q
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
+        --p2 --msg-bits 2 --two-key --p-fail-claim -56 --ks-qbits 26 --Bq 64 --drop 8 --kappa 2
+        # bitid 的 2048_kappa2：σ_e 18.97，κ = 2 時 σ_e = 1 的 p_fail 2^-64.67 [Mod]
+python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
+        -D HAMMING_OVERRIDE=35 -D LPOS_OVERRIDE=8 --p2 --p2-odd-ksaut --two-key --qsigma-bits 15 \
+        --p-fail-claim -100 --ks-qbits 26
+        # 4c 的 C2048 閘（bitid 的 2048_qsigma_h35）：σ 4312.0、σ_e 45.25 ≥ σ_min 28.88、δ 0.506 [Mod]
+python3 scripts/noise_model.py lut --n 4096 --acc 8,64 --msg-bits 3,4 --ks-qbits 27 --targets=-100
+python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 35 --qsigma-bits 15
+```
 
 ## R4-2 b 部分：kernel 存的金鑰大小、MAC plan、分段成本模型（`--kernels`、`--cost segments`、`--unit-costs`）
 
