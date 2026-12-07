@@ -10,7 +10,9 @@
 #include <random>
 #include <vector>
 #include <chrono>
+#include <string>
 #include <hexl/hexl.hpp>
+#include "Param.h"
 #include "Profile.h"
 #include "kernels/Kernels.h"
 
@@ -33,46 +35,68 @@ inline const char* hexl_ntt_path(uint64_t mod) {
     return "native radix-2 (no AVX512)";
 }
 
-// Average time of one forward / inverse NTT of the given size (microseconds). R4-2: on 64-byte aligned
-// rows, like the bootstrap's workspace and accumulator rows (std::vector rows before: HEXL's NTT is
-// x1.18-1.20 slower at some misalignments, R4-5), so that it compares with the kernel engine's line.
+// Average time of one forward / inverse NTT of the given size (microseconds), hot (one row in L1), in place
+// on a 64-byte aligned row (R4-2: aligned like the bootstrap's workspace and accumulator rows; R4-2b: in
+// place, as the bootstrap's forward transforms of the digit rows: HEXL's out-of-place call first copies
+// its input (8 KiB at N = 1024), which made the kernel engine's line look 3-4 points better than in the
+// bootstrap, S3a timing F-T5). Repeated transforms of the same row stay canonical.
 inline void bench_hexl_ntt(size_t degree, uint64_t mod, size_t iters, double& fwd_us, double& inv_us) {
     intel::hexl::NTT engine(degree, mod);
-    intel::hexl::AlignedVector64<uint64_t> a(degree), b(degree);
+    intel::hexl::AlignedVector64<uint64_t> a(degree);
     std::mt19937_64 gen(12345);
     for( auto& x : a ) x = gen() % mod;
 
-    for( int i=0; i<200; i++ ) engine.ComputeForward(b.data(), a.data(), 1, 1);   // warm-up
+    for( int i=0; i<200; i++ ) engine.ComputeForward(a.data(), a.data(), 1, 1);   // warm-up
 
     auto t0 = std::chrono::steady_clock::now();
-    for( size_t i=0; i<iters; i++ ) engine.ComputeForward(b.data(), a.data(), 1, 1);
+    for( size_t i=0; i<iters; i++ ) engine.ComputeForward(a.data(), a.data(), 1, 1);
     auto t1 = std::chrono::steady_clock::now();
-    for( size_t i=0; i<iters; i++ ) engine.ComputeInverse(a.data(), b.data(), 1, 1);
+    for( size_t i=0; i<iters; i++ ) engine.ComputeInverse(a.data(), a.data(), 1, 1);
     auto t2 = std::chrono::steady_clock::now();
 
     fwd_us = std::chrono::duration<double, std::micro>(t1-t0).count() / static_cast<double>(iters);
     inv_us = std::chrono::duration<double, std::micro>(t2-t1).count() / static_cast<double>(iters);
 }
 
-// R4-2: the same for the kernel plan's NTT engine of the accumulator ring (aligned rows, canonical output)
+// R4-2: the same for the kernel plan's NTT engine of the accumulator ring (aligned row, in place, canonical output)
 inline void bench_acc_ntt(const kern::AccNtt& e, size_t iters, double& fwd_us, double& inv_us) {
     const size_t degree = kern::kNttN;
     const uint64_t mod = e.modulus();
-    intel::hexl::AlignedVector64<uint64_t> a(degree), b(degree);
+    intel::hexl::AlignedVector64<uint64_t> a(degree);
     std::mt19937_64 gen(12345);
     for( auto& x : a ) x = gen() % mod;
 
-    for( int i=0; i<200; i++ ) e.forward(b.data(), a.data());   // warm-up
+    for( int i=0; i<200; i++ ) e.forward(a.data(), a.data());   // warm-up
 
     auto t0 = std::chrono::steady_clock::now();
-    for( size_t i=0; i<iters; i++ ) e.forward(b.data(), a.data());
+    for( size_t i=0; i<iters; i++ ) e.forward(a.data(), a.data());
     auto t1 = std::chrono::steady_clock::now();
-    for( size_t i=0; i<iters; i++ ) e.inverse(a.data(), b.data());
+    for( size_t i=0; i<iters; i++ ) e.inverse(a.data(), a.data());
     auto t2 = std::chrono::steady_clock::now();
 
     fwd_us = std::chrono::duration<double, std::micro>(t1-t0).count() / static_cast<double>(iters);
     inv_us = std::chrono::duration<double, std::micro>(t2-t1).count() / static_cast<double>(iters);
 }
+
+#if !defined(NTRU_NATIVE_CONFIG) && !defined(LEGACY_BOOTSTRAP)
+// R4-2b: the hot micro-benchmark of the blocks of the MAC (kern::bench_blocks, src/kernels/bench.cpp: timed in a
+// library TU, so that the reference is the code the reference bodies run): one line per block kind, us per
+// source, the reference and every block set this CPU runs. NOT the bootstrap's cost (one block's rows and keys
+// stay in L1/L2; in the bootstrap the accumulator rows are cold and the keys stream): docs/IMPROVEMENTS.md R4-2
+// part b has the in-situ factors.
+inline void print_block_bench(uint64_t Q, size_t D) {
+    const std::vector<kern::BlockBenchRow> rows = kern::bench_blocks(Q, D);
+    if( rows.empty() ) return;
+    printf("  kernel MAC blocks, hot micro-benchmark (one block's rows and keys in L1/L2; not the in-situ cost), K=4, S=%u, D=%zu, "
+           "Q=%lu, us per source; the reference is helper.h as the reference bodies call it:\n", kern::kBlockS, D, static_cast<unsigned long>(Q));
+    for( const kern::BlockBenchRow& r : rows ) {
+        printf("    %-34s reference %.3f", r.label.c_str(), r.ref_us);
+        for( const auto& [name, us] : r.sets ) printf(" | %s %.3f (x%.2f)", name.c_str(), us, us/r.ref_us);
+        if( !r.skipped.empty() ) printf(" | %s", r.skipped.c_str());
+        printf("\n");
+    }
+}
+#endif
 
 // Print the counters collected since the last prof::reset().
 //   t_bs_us : wall-clock time of the measured bootstraps (microseconds)
@@ -148,17 +172,20 @@ inline void print_report(double t_bs_us, double slots, double eps_main,
 
     double fwd_us = 0, inv_us = 0;
     bench_hexl_ntt(N, Q, 20000, fwd_us, inv_us);
-    printf("  HEXL NTT (N=%zu, Q=%lu): forward %.3f us, inverse %.3f us, path %s\n",
+    printf("  HEXL NTT (N=%zu, Q=%lu), in place: forward %.3f us, inverse %.3f us, path %s\n",
            N, Q, fwd_us, inv_us, hexl_ntt_path(Q));
     if( acc_engine ) {
         bench_acc_ntt(*acc_engine, 20000, fwd_us, inv_us);
-        printf("  kernel NTT (%s engine, N=%zu, Q=%lu): forward %.3f us, inverse %.3f us (the accumulator ring's NTT in this run)\n",
+        printf("  kernel NTT (%s engine, N=%zu, Q=%lu), in place: forward %.3f us, inverse %.3f us (the accumulator ring's NTT in this run)\n",
                kern::name(acc_engine->arith()), N, Q, fwd_us, inv_us);
     } else {
         printf("  kernel NTT: none (the accumulator ring's NTT in this run is HEXL's)\n");
     }
+#if !defined(NTRU_NATIVE_CONFIG) && !defined(LEGACY_BOOTSTRAP)
+    if( N==kern::kNttN ) print_block_bench(Q, acc_gadget_widths.size());
+#endif
     bench_hexl_ntt(n, q, 2000, fwd_us, inv_us);
-    printf("  HEXL NTT (n=%zu, q=%lu): forward %.3f us, inverse %.3f us, path %s\n",
+    printf("  HEXL NTT (n=%zu, q=%lu), in place: forward %.3f us, inverse %.3f us, path %s\n",
            n, q, fwd_us, inv_us, hexl_ntt_path(q));
 }
 
