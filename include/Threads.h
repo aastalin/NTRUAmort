@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <sched.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -133,6 +134,33 @@ inline int probe_team(int T) {
         if( thread_id()==0 ) team = team_size();
     }
     return team;
+}
+
+// R4-2 (C5; the R4-5 timing's finding F-T1): the CPUs a region of T threads may run on, the union of
+// its threads' affinity masks, each read by the thread itself inside the region (sched_getaffinity(0)
+// is the calling thread's mask). Under OMP_PROC_BIND libgomp binds every thread to its place, the
+// initial thread at start-up already, so the main thread's own mask (one place, e.g. one core with
+// OMP_PLACES=cores) says nothing about the team; the union counts the places the team is spread over.
+// A process confined to fewer CPUs (taskset -c 0) gives every thread that mask, so the union is small
+// and the report still warns. Without OpenMP, or for one thread: the calling thread's mask. 0 if a
+// mask cannot be read. For the reports only.
+inline int team_cpus(int T) {
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    bool ok = true;
+    (void)T;
+    PAR_OMP(parallel num_threads(T) if(T>1))
+    {
+        cpu_set_t mine;
+        CPU_ZERO(&mine);
+        const bool got = sched_getaffinity(0, sizeof(mine), &mine)==0;
+        PAR_OMP(critical(par_team_cpus))
+        {
+            if( got ) CPU_OR(&all, &all, &mine);
+            else      ok = false;
+        }
+    }
+    return ok ? CPU_COUNT(&all) : 0;
 }
 
 // Rule R4: no random number is drawn inside a parallel region. The samplers keep static generators

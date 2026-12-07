@@ -117,15 +117,6 @@ double process_cpu_us()
     return static_cast<double>(ts.tv_sec)*1e6 + static_cast<double>(ts.tv_nsec)*1e-3;
 }
 
-// CPUs this process may run on (sched_getaffinity), 0 if unknown
-int affinity_cpus()
-{
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if( sched_getaffinity(0, sizeof(set), &set)!=0 ) return 0;
-    return CPU_COUNT(&set);
-}
-
 std::string env_or(const char* name, const char* fallback)
 {
     const char* v = std::getenv(name);
@@ -141,7 +132,9 @@ std::string mib(size_t bytes)
 
 // The "threads:" lines of the BOOTSTRAP and FAILURE_PROBABILITY reports: the thread count of this
 // run's bootstraps and where it came from, the schedule, how the stages are divided, the OpenMP
-// placement and wait-policy variables and the affinity mask, and the memory of the bootstrap context.
+// placement and wait-policy variables, the CPUs the team may run on (R4-2: the union of its threads'
+// affinity masks, par::team_cpus; not the main thread's mask, which OMP_PROC_BIND narrows to one
+// place), and the memory of the bootstrap context.
 // The context is sized here (prepare_context), so the bootstraps that follow allocate nothing.
 void print_threads_report(AmortizedScheme& scheme)
 {
@@ -193,7 +186,7 @@ void print_threads_report(AmortizedScheme& scheme)
         printf("  threads: %d (%s), schedule %s (%s): %s\n", T, from.c_str(), par::sched_name(ctx.sched), d.sched_from.c_str(), layers.c_str());
     }
 
-    const int cpus = affinity_cpus();
+    const int cpus = par::team_cpus(T);
     const size_t wn = std::max<size_t>(1, ctx.ws.size());
     printf("    %s, %s, %s, affinity %d CPU%s; context: workspaces %zu x %s, arrays %s, seams %s\n",
            env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), env_or("OMP_WAIT_POLICY", "unset").c_str(),
@@ -725,7 +718,7 @@ void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
     printf("\n%sThread sweep (BENCH_THREADS=%s): schedule %s (%s), %d round%s, thread counts interleaved, same keys and input%s\n",
            BOLD_WHITE, list.c_str(), par::sched_name(scheme.schedule()), d.sched_from.c_str(), iter, iter==1 ? "" : "s", RESET);
     printf("  %s, %s, %s, affinity %d CPUs\n", env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(),
-           env_or("OMP_WAIT_POLICY", "unset").c_str(), affinity_cpus());
+           env_or("OMP_WAIT_POLICY", "unset").c_str(), par::team_cpus(*std::max_element(Ts.begin(), Ts.end())));
 
     // every count's context is sized before anything is timed (a count's first bootstrap then allocates nothing)
     for( int T : Ts ) {
