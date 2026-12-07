@@ -1432,12 +1432,15 @@ inline std::vector<Poly> random_ntt_rows(size_t rows, std::mt19937_64& gen)
     return k;
 }
 
-// random keys of one 2-bit layer: K_0 stored or derived (onehot[0] empty), merged keys where they wrap
+// random keys of one 2-bit layer: K_0 stored or derived (onehot[0] empty), merged keys where they wrap;
+// R4-2b: with the explicit K_0 flag and the u32 panels of the blocks (as make_p2_layer gives a blocked plan's keys)
 inline AmortizedScheme::P2Layer random_p2_layer(size_t layer, size_t L, bool k0_derived, std::mt19937_64& gen)
 {
     AmortizedScheme::P2Layer key;
     for( size_t v=(k0_derived ? 1 : 0); v<4; v++ ) key.onehot[v] = random_ntt_rows(L, gen);
     for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = random_ntt_rows(L, gen);
+    key.k0_derived = k0_derived;
+    AmortizedScheme::pack_p2_layer(key, layer, Q);
     return key;
 }
 
@@ -1476,7 +1479,7 @@ inline void product(uint64_t* out, const std::vector<uint64_t>& rows, const std:
 // P_v of one source, v = 0..3 (K_0 derived: P_0 = c - P_1 - P_2 - P_3, as the layers define it)
 inline void products(uint64_t* P, const std::vector<uint64_t>& D, const AmortizedScheme::P2Layer& key, uint64_t Qm)
 {
-    const bool derived = key.onehot[0].empty();
+    const bool derived = key.k0_derived;
     for( size_t v=(derived ? 1 : 0); v<4; v++ ) product(P + v*N, D, key.onehot[v], Qm);
     if( derived ) for( size_t k=0; k<N; k++ ) P[k] = (D[k] + 3*Qm - P[N+k] - P[2*N+k] - P[3*N+k]) % Qm;
 }
@@ -1588,6 +1591,7 @@ inline AmortizedScheme::P2Layer random_layer(size_t layer, size_t L, bool k0_der
     AmortizedScheme::P2Layer key;
     for( size_t v=(k0_derived ? 1 : 0); v<4; v++ ) key.onehot[v] = random_rows(L, Qm, gen, high);
     for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = random_rows(L, Qm, gen, high);
+    key.k0_derived = k0_derived;   // R4-2b: explicit (the rings at other moduli run the reference bodies: no panels)
     return key;
 }
 
@@ -1607,7 +1611,7 @@ inline void make_rows_stale(BootContext& ctx)
 {
     auto fill = [](uint64_t* p, size_t len) { std::fill(p, p + len, kStaleWord); };
     for( auto& w : ctx.ws ) {
-        for( auto* v : { &w.coeff, &w.t, &w.dig, &w.D, &w.m, &w.R, &w.KS, &w.p2, &w.ks } ) fill(v->data(), v->size());
+        for( auto* v : { &w.coeff, &w.t, &w.dig, &w.D, &w.m, &w.R, &w.KS, &w.p2, &w.ks, &w.blk } ) fill(v->data(), v->size());
         fill(w.fin.data(), w.fin.size());
     }
     fill(ctx.seams.data(), ctx.seams.size());
@@ -2514,7 +2518,11 @@ inline void test_kern_ntt(AmortizedScheme& scheme)
         const kern::Plan ph = kern::make_plan(kern::Backend::HEXL, "test", all, 25417729, N1, sh);
         ok &= pq.resolved==kern::Backend::AVX512 && pq.ntt==kern::NttEngine::HEXL && pq.ntt_note.find("21 Q < 2^32 fails")!=std::string::npos;
         ok &= pn.ntt==kern::NttEngine::HEXL && pn.ntt_note.find("N = 2048")!=std::string::npos;
-        ok &= pi.ntt==kern::NttEngine::IFMA52 && ph.ntt==kern::NttEngine::HEXL && pi.fwd==kern::FwdMode::CANON;
+        // R4-2b: the MAC plan per layer type: IFMA52 blocks reading TWO_Q digit rows at VAR8 (2 Q^2 < 2^52, 21 Q^2 not), hexl
+        // the reference bodies everywhere
+        const kern::MacStep& pm = pi.mac.at(kern::MacLayer::P2_MIDDLE);
+        ok &= pi.ntt==kern::NttEngine::IFMA52 && ph.ntt==kern::NttEngine::HEXL && pm.path==kern::MacPath::BLOCKED
+              && pm.set->arith==kern::MacArith::IFMA52 && pm.fwd==kern::FwdMode::TWO_Q && !ph.mac.any_blocked();
         ok &= pi.line().rfind("ifma (requested ifma by test)", 0)==0;
         check(ok, "dispatch: auto -> ifma / avx512 (no IFMA, HEXL_DISABLE_AVX512IFMA, no ifma TU) / scalar (no AVX-512, "
                   "HEXL_DISABLE_AVX512DQ); forcing a back end that is not offered throws kern::Unavailable with the reason; "

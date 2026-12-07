@@ -97,7 +97,36 @@ AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(size_t layer, size_t dig
         if( !key.onehot[v].empty() ) fold_key(key.onehot[v], gadget_Q, Q, true);
         if( !key.merged[v].empty() ) fold_key(key.merged[v], gadget_Q, Q, true);
     }
+    // R4-2b: the K_0 form, explicit (released Poly keys are empty too), and the u32 panels the blocks read, packed after
+    // folding where the plan runs this layer's type blocked (design_kernels 5.3)
+#ifdef P2_DERIVE_K0
+    key.k0_derived = true;
+#endif
+    if( kplan.mac.blocked(kern::MacPlan::p2(layer==0, key.k0_derived)) ) pack_p2_layer(key, layer, Q);
     return key;
+}
+
+// R4-2b: the panels of a layer from its (folded) Poly keys: one-hot v0..3 (v0 = 1 with K_0 derived), merged 1..3 (layer
+// 0: 2..3), L rows each; KeyPanel::pack checks every word < mod before it stores any
+void AmortizedScheme::pack_p2_layer(P2Layer& key, size_t layer, uint64_t mod)
+{
+    if( key.poly_released ) throw std::runtime_error("pack_p2_layer: the layer's Poly keys were released (only its panels remain)");
+    const size_t v0 = key.k0_derived ? 1 : 0, vm = layer==0 ? 2 : 1;
+    if( key.k0_derived!=key.onehot[0].empty() ) throw std::logic_error("pack_p2_layer: P2Layer::k0_derived does not match its keys");
+    const size_t L = key.onehot[1].size();
+    std::vector<const uint64_t*> r1, rm;
+    for( size_t v=v0; v<4; v++ ) {
+        if( key.onehot[v].size()!=L || L==0 ) throw std::runtime_error("pack_p2_layer: one-hot key " + std::to_string(v) + " has "
+                                                                     + std::to_string(key.onehot[v].size()) + " rows, expected " + std::to_string(L));
+        for( size_t d=0; d<L; d++ ) r1.push_back(static_cast<const Poly&>(key.onehot[v][d]).get_ntt_data());
+    }
+    for( size_t v=vm; v<4; v++ ) {
+        if( key.merged[v].size()!=L ) throw std::runtime_error("pack_p2_layer: merged key " + std::to_string(v) + " has "
+                                                             + std::to_string(key.merged[v].size()) + " rows, expected " + std::to_string(L));
+        for( size_t d=0; d<L; d++ ) rm.push_back(static_cast<const Poly&>(key.merged[v][d]).get_ntt_data());
+    }
+    key.onehot_p.pack(r1.data(), 4 - v0, L, mod);
+    key.merged_p.pack(rm.data(), 4 - vm, L, mod);
 }
 
 // P_0 = <g^-1(c), K_0> for a layer whose K_0 is not stored: since K_0 = g - K_1 - K_2 - K_3 and
@@ -141,9 +170,29 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
     p2_layers.assign(hamming, std::vector<P2Layer>(a));
     p2_last.assign(hamming, std::vector<Poly>());
 
+    // R4-2b: where the plan runs every P2 layer type of this build blocked (with panels), each layer's Poly keys are
+    // released right after the layer is packed (so the peak memory falls with the BSK), unless keep_poly_keys is set
+    // (tests); under hexl, or when any layer type runs on the reference body, they stay
+#ifdef P2_DERIVE_K0
+    const bool derived = true;
+#else
+    const bool derived = false;
+#endif
+    const bool release = !keep_poly_keys_ && kplan.mac.blocked(kern::MacPlan::p2(true, derived))
+                       && kplan.mac.blocked(kern::MacPlan::p2(false, derived));
+
     for( size_t k=0; k<hamming; k++ ) {
         const size_t sign_bit = (sk[pos[k]]==1) ? 0 : 1;   // as bsk_sgn
-        for( size_t m=0; m<a; m++ ) p2_layers[k][m] = make_p2_layer(m, p2_digit(m, gaps[k], sign_bit), delta);
+        for( size_t m=0; m<a; m++ ) {
+            p2_layers[k][m] = make_p2_layer(m, p2_digit(m, gaps[k], sign_bit), delta);
+            if( release ) {
+                P2Layer& key = p2_layers[k][m];
+                if( !key.has_panels() ) throw std::logic_error("gen_bs_key_p2: a layer to release has no panels");
+                for( auto& v : key.onehot ) std::vector<Poly>().swap(v);
+                for( auto& v : key.merged ) std::vector<Poly>().swap(v);
+                key.poly_released = true;
+            }
+        }
 
         if( p2_has_last() ) {
             const bool bit = (gaps[k] >> (l_pos-1)) & 1;
@@ -191,9 +240,14 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 // P2 rows of every thread: (3K + L) N words. First layer: K products, K-2 wrapped products, two
 // monomial rows, U-1 ring rows, U-1 head rows, L rev rows (3K - 2 + L); middle layers: K-1 head
 // rows, K ring rows, L rev rows, K product rows (3K - 1 + L). L: the digits of the ring's gadget g.
-void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g) const
+// R4-2b: blocked: the blocks' rows instead (BlkRows: carry, head and row-0 rows, monomials, S x g.fwd() digit rows)
+void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g, bool blocked) const
 {
     prepare_ws(ctx, &g);
+    if( blocked ) {
+        prepare_blk(ctx, g.fwd());
+        return;
+    }
     const size_t need = (3*K + g.L)*N;
     for( auto& w : ctx.ws ) if( w.p2.size()<need ) w.p2.resize(need);
 }
@@ -286,7 +340,7 @@ void AmortizedScheme::p2_first_piece(const AccRing& ring_Q, BootContext& ctx, Th
         tail[u] = pc.whole ? nullptr : seam_row(ctx, pc, U1, true, u);
     }
     uint64_t* rev = ws + (2*K+2*U1)*N;                // L rows: automorphism of the decomposition
-    const bool k0_derived = key.onehot[0].empty();
+    const bool k0_derived = key.k0_derived;
 
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* b[helper::kMaxTerms];
@@ -298,7 +352,7 @@ void AmortizedScheme::p2_first_piece(const AccRing& ring_Q, BootContext& ctx, Th
 #ifdef ENABLE_PROFILE
         ++ep_count; ++ep_count_sign;   // P2: one shared decomposition = one "external product"
 #endif
-        decompose_ring(ring_Q, w, src);
+        decompose_ring(ring_Q, w, src, w.dig.data(), kern::FwdMode::CANON);
         a[0] = src;
         for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
 
@@ -399,7 +453,7 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
     uint64_t* rev = ws + (2*K-1)*N;                                         // L rows
     uint64_t* P[K];       // <c_s, K_v> (K_0 derived): unreduced, or reduced by the reduced derivation
     for( size_t v=0; v<K; v++ ) P[v] = ws + (2*K-1+L+v)*N;
-    const bool k0_derived = key.onehot[0].empty();
+    const bool k0_derived = key.k0_derived;
     // R4-2 (design_presets 3.5 items 2, 3): the derived K_0 is derived unreduced (k3 = 3 L Q^2: a
     // multiple of Q above P_1 + P_2 + P_3) where the ring's plan allows it, else from reduced P_v; with
     // fewer than K sources per reduction (stored K_0, or the reduced derivation's wrapped terms) a row is
@@ -423,7 +477,7 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
 #ifdef ENABLE_PROFILE
         ++ep_count; ++ep_count_mpmul;
 #endif
-        decompose_ring(ring_Q, w, src);
+        decompose_ring(ring_Q, w, src, w.dig.data(), kern::FwdMode::CANON);
         a[0] = src;
         for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
 
@@ -531,18 +585,241 @@ std::vector<const par::LayerPlan*> AmortizedScheme::p2_plans(BootContext& ctx)
     return out;
 }
 
-// decompose_ntt(w, src, gadget_Q) at a ring: the digit rows 1..L-1 of the ring's gadget into w.dig
-// (the layers' checks at a ring: AmortizedScheme::check_ring, src/NTRU.cpp)
-void AmortizedScheme::decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src)
+// decompose_ntt(w, src, g) at a ring: the digit rows 1..L-1 of the ring's gadget (or of g) into dig_out, in the forward
+// output mode of their consumer (R4-2b: CANON for the reference bodies; a blocked layer type's mode from the ring's MAC
+// plan). The layers' checks at a ring: AmortizedScheme::check_ring, src/NTRU.cpp.
+void AmortizedScheme::decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src, uint64_t* dig_out, kern::FwdMode mode)
 {
-    const size_t L = ring.g->L;
-    // the rows are sized before (prepare_p2_ws, prepare_ws); a gadget they do not fit is refused instead of
-    // written past (decompose_at writes g.fwd() digit rows)
-    if( L==0 || w.dig.size()<ring.g->fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
+    decompose_ring(ring, *ring.g, w, src, dig_out, mode);
+}
+
+void AmortizedScheme::decompose_ring(const AccRing& ring, const helper::Gadget& g, ThreadWs& w, const uint64_t* src, uint64_t* dig_out,
+                                     kern::FwdMode mode)
+{
+    const size_t L = g.L, F = g.fwd();
+    // the rows are sized before (prepare_p2_ws, prepare_ws, prepare_blk); a gadget they do not fit is refused instead of
+    // written past (decompose_at writes g.fwd() digit rows): the thread's digit rows, or one source's in the blocks' rows
+    const bool in_dig = dig_out==w.dig.data();
+    const bool in_blk = !w.blk.empty() && dig_out>=w.blk.data() && dig_out<w.blk.data() + w.blk.size();
+    const bool fits = in_dig ? w.dig.size()>=F*N : in_blk ? w.blk_fwd>=F : dig_out!=nullptr;
+    if( L==0 || !fits || w.coeff.size()<N || w.t.size()<N ) {
         throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                  + " digits (size them with prepare_ws())");
     }
-    decompose_at(*ring.hexl, ring.eng, ring.Q, src, *ring.g, w, w.dig.data(), kern::FwdMode::CANON);
+    decompose_at(*ring.hexl, ring.eng, ring.Q, src, g, w, dig_out, mode);
+}
+
+
+//---------------------------------------------------------------------------
+//   R4-2b: the P2 layers as blocks of the MAC (include/kernels/abi.h; design_kernels 5.4; plan 3.6)
+//
+//   A piece runs as blocks of S = 4 consecutive sources of its class (its length is a multiple of the
+//   alignment A = min(4, M), M >= 4): the S sources are decomposed (the digit rows of source s in the
+//   blocks' rows, in the forward mode of the ring's plan), then one block call adds their products into
+//   the outputs they feed, stores the outputs it completes in place over the sources (reduced), and
+//   leaves the others as unreduced partial sums: the carry rows (the next block), the head rows (FIRST:
+//   the class's or the piece's first outputs, which still need the wrapped terms or the predecessor's
+//   tail), the tail rows (the wrapped terms of a piece that ends the class, LAST_TAIL; or the carry-out
+//   of the last block of a piece that ends inside its class). A whole class runs FIRST ... MIDDLE ...
+//   LAST, whose last block completes the head outputs into rows 0..R-1 of the class: the order of the
+//   reference body. Same products, same sums below the reducers' bounds (the plan checked them), so the
+//   same canonical outputs (design_kernels 3), and the same seam rows mod Q for p2_fixup. The profile
+//   counts the reference body's MAC per source.
+//---------------------------------------------------------------------------
+
+namespace {
+
+// the block mode of block b of the nb blocks of piece pc in a class of M sources (plan 3.6)
+unsigned piece_block_mode(size_t b, size_t nb, const par::Piece& pc, size_t M)
+{
+    unsigned mode = b==0 ? kern::FIRST : 0u;
+    if( b+1==nb && pc.i1==M ) mode |= pc.whole ? kern::LAST : kern::LAST_TAIL;
+    else                      mode |= kern::MIDDLE;
+    return mode;
+}
+
+// the index of a mode in LayerBlocks (abi.h kBlockModes: (FIRST ? 1 : 0) + 2 (MIDDLE 0, LAST 1, LAST_TAIL 2))
+unsigned mode_slot(unsigned mode)
+{
+    return ((mode & kern::FIRST) ? 1u : 0u) + 2u*((mode & kern::LAST) ? 1u : (mode & kern::LAST_TAIL) ? 2u : 0u);
+}
+
+// the panels a blocked P2 layer needs: one-hot v0..3, merged 1..3 (layer 0: 2..3), L rows each
+void check_p2_panels(const AmortizedScheme::P2Layer& key, bool first, size_t L, const char* who)
+{
+    const size_t k1 = key.k0_derived ? 3 : 4, km = first ? 2 : 3;
+    if( !key.has_panels() || key.onehot_p.keys()!=k1 || key.merged_p.keys()!=km || key.onehot_p.D()!=L || key.merged_p.D()!=L ) {
+        throw std::logic_error(std::string(who) + ": the ring's MAC plan runs this layer blocked, but its keys are not packed as "
+                               "panels of " + std::to_string(k1) + " one-hot and " + std::to_string(km) + " merged keys of "
+                               + std::to_string(L) + " rows (AmortizedScheme::pack_p2_layer)");
+    }
+}
+
+// the K_0 form and the Poly keys of a layer the reference body runs
+void check_p2_key(const AmortizedScheme::P2Layer& key, const char* who)
+{
+    if( !key.poly_released && key.k0_derived!=key.onehot[0].empty() ) {
+        throw std::logic_error(std::string(who) + ": P2Layer::k0_derived does not match its keys (K_0 "
+                               + (key.onehot[0].empty() ? "not stored" : "stored") + ")");
+    }
+}
+
+void check_p2_poly(const AmortizedScheme::P2Layer& key, const char* who)
+{
+    if( key.poly_released ) {
+        throw std::runtime_error(std::string(who) + ": the reference body needs the layer's Poly keys, which were released after "
+                                 "packing (the plan ran every P2 layer type blocked at key generation; call "
+                                 "set_keep_poly_keys(true) before it)");
+    }
+}
+
+}  // namespace
+
+AmortizedScheme::LayerBlocks AmortizedScheme::p2_blocks(const kern::MacStep& st, bool first, bool derived, size_t L)
+{
+    LayerBlocks lb;
+    lb.st = &st;
+    for( unsigned mi=0; mi<kern::kBlockModes; mi++ ) {
+        const unsigned mode = ((mi & 1u) ? kern::FIRST : 0u) | ((mi >> 1)==0 ? kern::MIDDLE : (mi >> 1)==1 ? kern::LAST : kern::LAST_TAIL);
+        if( first ) lb.split[mi] = kern::split_fn(*st.set, 4, kern::KeyAccess::PanelU32, derived, mode, L);
+        else        lb.scatter[mi] = kern::scatter_fn(*st.set, 4, kern::KeyAccess::PanelU32, derived, mode, L);
+    }
+    return lb;
+}
+
+// First layer (split blocks): per block, the S sources' digit rows and monomial pairs, then one call
+template <size_t K>
+void AmortizedScheme::p2_first_blocks(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled,
+                                      const P2Layer& key, const par::Piece& pc, const LayerBlocks& lb)
+{
+    static_assert(K==4, "the split blocks of R4-2b: K = 4 one-hot keys (K = 8: Stack A)");
+    constexpr size_t S = BlkRows::kS, U = K/2, U1 = U-1;
+    PROF_CAT(prof::CAT_SIGN);
+    const helper::Gadget& g = *ring_Q.g;
+    const NttTables& tab = *ring_Q.tab;
+    const kern::MacStep& st = *lb.st;
+    const uint64_t Qr = ring_Q.Q;   // the profile's counts (by modulus)
+    (void)Qr;
+    const size_t L = g.L;
+    const size_t i0 = pc.i0, i1 = pc.i1;
+    uint64_t* head[U1];    // output i0 (unreduced, FIRST): own row if whole, else the seam row
+    uint64_t* tail[U1];    // split piece: the carry-out of its last block, or (the class's last piece) the wrapped terms
+    uint64_t* hout[U1];    // a whole class's LAST block completes output 0 into acc row 0
+    uint64_t* carry[U1];
+    uint64_t* row0[U1];    // the copy of the wrapped source's row 0
+    for( size_t u=0; u<U1; u++ ) {
+        head[u]  = pc.whole ? BlkRows::row(w, BlkRows::head(u)) : seam_row(ctx, pc, U1, false, u);
+        tail[u]  = pc.whole ? nullptr : seam_row(ctx, pc, U1, true, u);
+        hout[u]  = acc + u*N;
+        carry[u] = BlkRows::row(w, BlkRows::carry(u));
+        row0[u]  = BlkRows::row(w, BlkRows::row0(u));
+    }
+    const uint64_t* a[S*helper::kMaxTerms];
+    const uint64_t* mps[S];
+    const uint64_t* mns[S];
+    uint64_t* outs[S];
+    kern::SplitArgs A{};
+    A.a = a; A.panel = key.onehot_p.data(); A.merged = key.merged_p.data(); A.mono_pos = mps; A.mono_neg = mns;
+    A.row0 = row0; A.outs = outs; A.carry_in = carry; A.head = head; A.head_out = hout; A.tail = tail;
+    A.D = static_cast<uint32_t>(L);
+    const size_t nb = (i1 - i0)/S;
+    for( size_t b=0; b<nb; b++ ) {
+        const size_t j0 = i0 + b*S;
+        for( size_t s=0; s<S; s++ ) {
+            uint64_t* src = acc + (j0 + s)*N;
+#ifdef ENABLE_PROFILE
+            ++ep_count; ++ep_count_sign;   // P2: one shared decomposition = one "external product"
+#endif
+            uint64_t* dig = BlkRows::dig(w, s);
+            decompose_ring(ring_Q, w, src, dig, st.fwd);
+            mac_operands(src, g, dig, a + s*L);
+            outs[s] = src;
+            uint64_t* mp = BlkRows::row(w, BlkRows::mono(2*s));
+            uint64_t* mn = BlkRows::row(w, BlkRows::mono(2*s + 1));
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                tab.monomial_pair(mp, mn, scaled[j0 + s]);
+            }
+            mps[s] = mp;
+            mns[s] = mn;
+        }
+        const unsigned mode = piece_block_mode(b, nb, pc, n);
+        A.carry_out = (b+1==nb && i1<n) ? tail : carry;   // a piece that ends inside the class: its carry-out is its tail
+        PROF_SEG(prof::SEG_MAC);
+#ifdef ENABLE_PROFILE
+        // the reference body's count per source: (K or K-1) L key products, K monomial products, and for a source whose
+        // offsets wrap (s + U-1 >= n) the merged products of the wrapped offsets
+        for( size_t s=0; s<S; s++ ) {
+            const size_t i = j0 + s;
+            const size_t u_wrap = (i + U1>=n) ? n - i : U;
+            PROF_COUNT_MAC(Qr, (key.k0_derived ? K-1 : K)*L + K + (u_wrap<U ? (K - 2*u_wrap)*L : 0));
+        }
+#endif
+        lb.split[mode_slot(mode)](&A, &ring_Q.mac->red);
+    }
+}
+
+// Middle layer m >= 1 (scatter blocks): per block, the S sources' digit rows, then one call
+template <size_t K>
+void AmortizedScheme::p2_mid_blocks(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+                                    const par::Piece& pc, const LayerBlocks& lb)
+{
+    static_assert(K==4, "the scatter blocks of R4-2b: K = 4 one-hot keys (K = 8: Stack A)");
+    constexpr size_t S = BlkRows::kS, K1 = K-1;
+    PROF_CAT(prof::CAT_CMUX);
+    const helper::Gadget& g = *ring_Q.g;
+    const kern::MacStep& st = *lb.st;
+    const uint64_t Qr = ring_Q.Q;   // the profile's counts (by modulus)
+    (void)Qr;
+    const size_t L = g.L;
+    const size_t wd = size_t(1) << (2*layer-1);
+    const size_t M = n / wd;   // sources per residue class
+    const size_t r = pc.r, i0 = pc.i0, i1 = pc.i1;
+    uint64_t* head[K1];    // outputs i0 .. i0+K-2 (unreduced, FIRST): own rows if whole, else the seam rows
+    uint64_t* tail[K1];    // split piece: the carry-out of its last block, or (the class's last piece) the wrapped terms
+    uint64_t* hout[K1];    // a whole class's LAST block completes outputs 0 .. K-2 into the class's rows
+    uint64_t* carry[K1];
+    uint64_t* row0[K1];    // copies of the wrapped sources' row 0
+    for( size_t u=0; u<K1; u++ ) {
+        head[u]  = pc.whole ? BlkRows::row(w, BlkRows::head(u)) : seam_row(ctx, pc, K1, false, u);
+        tail[u]  = pc.whole ? nullptr : seam_row(ctx, pc, K1, true, u);
+        hout[u]  = acc + (r + u*wd)*N;
+        carry[u] = BlkRows::row(w, BlkRows::carry(u));
+        row0[u]  = BlkRows::row(w, BlkRows::row0(u));
+    }
+    const uint64_t* a[S*helper::kMaxTerms];
+    uint64_t* outs[S];
+    kern::ScatterArgs A{};
+    A.a = a; A.panel = key.onehot_p.data(); A.merged = key.merged_p.data(); A.row0 = row0; A.outs = outs;
+    A.carry_in = carry; A.head = head; A.head_out = hout; A.tail = tail; A.kc = st.kc;
+    A.D = static_cast<uint32_t>(L);
+    const size_t nb = (i1 - i0)/S;
+    for( size_t b=0; b<nb; b++ ) {
+        const size_t j0 = i0 + b*S;
+        for( size_t s=0; s<S; s++ ) {
+            uint64_t* src = acc + (r + (j0 + s)*wd)*N;
+#ifdef ENABLE_PROFILE
+            ++ep_count; ++ep_count_mpmul;
+#endif
+            uint64_t* dig = BlkRows::dig(w, s);
+            decompose_ring(ring_Q, w, src, dig, st.fwd);
+            mac_operands(src, g, dig, a + s*L);
+            outs[s] = src;
+        }
+        const unsigned mode = piece_block_mode(b, nb, pc, M);
+        A.carry_out = (b+1==nb && i1<M) ? tail : carry;   // a piece that ends inside the class: its carry-out is its tail
+        PROF_SEG(prof::SEG_MAC);
+#ifdef ENABLE_PROFILE
+        // the reference body's count per source: K L (stored); (K-1) L for P_1..P_{K-1} plus L per wrapped pair (derived)
+        for( size_t s=0; s<S; s++ ) {
+            const size_t i = j0 + s;
+            size_t macs = key.k0_derived ? (K-1)*L : K*L;
+            if( key.k0_derived ) for( size_t v=0; v<K; v++ ) if( i + v>=M ) macs += L;
+            PROF_COUNT_MAC(Qr, macs);
+        }
+#endif
+        lb.scatter[mode_slot(mode)](&A, &ring_Q.mac->red);
+    }
 }
 
 // First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
@@ -550,11 +827,23 @@ void AmortizedScheme::p2_layer0(const AccRing& ring, BootContext& ctx, uint64_t*
 {
     constexpr size_t K = 4;
     check_ring(ring, "p2_layer0");
+    check_p2_key(key, "p2_layer0");
+    constexpr size_t R = K/2 - 1;   // seam rows: U-1
+    // R4-2b: the split blocks where the ring's MAC plan runs this layer type blocked (it checked their bounds)
+    if( const kern::MacStep* st = ring.blocked(kern::MacPlan::p2(true, key.k0_derived), ring.g->L) ) {
+        check_p2_panels(key, true, ring.g->L, "p2_layer0");
+        const LayerBlocks lb = p2_blocks(*st, true, key.k0_derived, ring.g->L);
+        prepare_p2_ws(ctx, K, *ring.g, true);
+        const par::LayerPlan& plan = p2_plan0(ctx);
+        run_layer(ring, ctx, acc, plan, R, false,
+                  [&](ThreadWs& w, const par::Piece& pc) { p2_first_blocks<K>(ring, ctx, w, acc, scaled, key, pc, lb); });
+        return;
+    }
+    check_p2_poly(key, "p2_layer0");
     // R4-2: an output sums K products of reduced values: K (Q-1)^2 < 2^62 (fails from Q = 2^30 on)
     const std::string why = kern::ref_refusal(ring.ref, kern::RefStage::P2_LAYER0);
     if( !why.empty() ) throw std::runtime_error("p2_layer0: " + why);
     prepare_p2_ws(ctx, K, *ring.g);
-    constexpr size_t R = K/2 - 1;   // seam rows: U-1
     const par::LayerPlan& plan = p2_plan0(ctx);
     run_layer(ring, ctx, acc, plan, R, false, [&](ThreadWs& w, const par::Piece& pc) { p2_first_piece<K>(ring, ctx, w, acc, scaled, key, pc); });
 }
@@ -568,14 +857,27 @@ void AmortizedScheme::p2_layer2(const AccRing& ring, BootContext& ctx, uint64_t*
     const size_t M = n / w;   // sources per residue class
     if( M<K ) throw std::runtime_error("p2_layer2: invalid layer");
     check_ring(ring, "p2_layer2");
+    check_p2_key(key, "p2_layer2");
+    const bool k0_derived = key.k0_derived;
+    constexpr size_t R = K-1;   // seam rows
+    // R4-2b: the scatter blocks where the ring's MAC plan runs this layer type blocked: its bounds hold for every sum,
+    // the seam rows' too (head + tail < 2^62), so p2_fixup adds them without reducing them first
+    if( const kern::MacStep* st = ring.blocked(kern::MacPlan::p2(false, k0_derived), ring.g->L) ) {
+        check_p2_panels(key, false, ring.g->L, "p2_layer2");
+        const LayerBlocks lb = p2_blocks(*st, false, k0_derived, ring.g->L);
+        prepare_p2_ws(ctx, K, *ring.g, true);
+        const par::LayerPlan& plan = p2_plan2(ctx, layer);
+        run_layer(ring, ctx, acc, plan, R, false,
+                  [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_blocks<K>(ring, ctx, tw, acc, layer, key, pc, lb); });
+        return;
+    }
+    check_p2_poly(key, "p2_layer2");
     // R4-2 (design_presets 3.5 items 2, 3; replaces 40678cc's refusal of a derived K_0 for Q >= 2^26 or
     // L > 15): the ring's plan picks the in-place reductions and the reduced derivation; the layer is
     // refused only where not even one source's L products fit before a reduction
-    const bool k0_derived = key.onehot[0].empty();
     const std::string why = kern::ref_refusal(ring.ref, k0_derived ? kern::RefStage::P2_MIDDLE_DERIVED : kern::RefStage::P2_MIDDLE_STORED);
     if( !why.empty() ) throw std::runtime_error("p2_layer2: " + why);
     prepare_p2_ws(ctx, K, *ring.g);
-    constexpr size_t R = K-1;   // seam rows
     const par::LayerPlan& plan = p2_plan2(ctx, layer);
     run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(k0_derived, K),
               [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<K>(ring, ctx, tw, acc, layer, key, pc); });

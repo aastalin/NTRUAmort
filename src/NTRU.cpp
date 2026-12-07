@@ -602,7 +602,7 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
     // R4-2: the kernel back end this process asks for (NTRU_KERNELS, else the build's KERNELS), read once,
     // before any key is generated; a back end the CPU lacks throws (main() prints it and exits 1)
     const kern::Request& kr = kern::process_request();
-    apply_kernels(kr.backend, kr.source);
+    apply_kernels(kr.backend, kr.source, kern::detect());
 }
 
 
@@ -611,7 +611,7 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
 //---------------------------
 
 // what the plan's bound verdicts depend on: the gadgets (before gen_gadget_matrix(), the build's widths),
-// the one-hot keys of a layer and whether K_0 is derived
+// the one-hot keys of a layer, whether K_0 is derived, and (R4-2b) whether the automorphism is the slot reversal
 kern::Shape AmortizedScheme::kernel_shape() const
 {
     kern::Shape sh;
@@ -625,17 +625,18 @@ kern::Shape AmortizedScheme::kernel_shape() const
 #if defined(P2_DERIVE_K0)
     sh.k0_derived = true;
 #endif
+    sh.aut_reversal = ntt_tab.aut_is_reversal;
     return sh;
 }
 
 // the plan (and, when it picks one, the NTT engine built from HEXL's engine of (N, Q)): made whole
 // before either member changes, so a refused request (kern::Unavailable) leaves the scheme as it was
-void AmortizedScheme::apply_kernels(kern::Backend b, const std::string& source)
+void AmortizedScheme::apply_kernels(kern::Backend b, const std::string& source, const kern::Caps& caps)
 {
-    kern::Plan plan = kern::make_plan(b, source, kern::detect(), Q, N, kernel_shape());
+    kern::Plan plan = kern::make_plan(b, source, caps, Q, N, kernel_shape());
     std::unique_ptr<kern::AccNtt> engine;
     if( plan.ntt!=kern::NttEngine::HEXL ) {
-        engine = std::make_unique<kern::AccNtt>(*engine_Q, plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32);
+        engine = std::make_unique<kern::AccNtt>(*engine_Q, plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32, caps);
     }
     kplan = std::move(plan);
     acc_ntt = std::move(engine);
@@ -647,7 +648,85 @@ void AmortizedScheme::set_kernels(kern::Backend b)
         throw std::runtime_error(std::string("set_kernels(") + kern::name(b) + ") must come before gen_sk_key(): the kernels "
                                  "are fixed before key generation");
     }
-    apply_kernels(b, std::string("set_kernels(") + kern::name(b) + ")");
+    apply_kernels(b, std::string("set_kernels(") + kern::name(b) + ")", kern::detect());
+}
+
+kern::Plan AmortizedScheme::kernel_plan_for(kern::Backend b, const kern::Caps& caps, const std::string& source) const
+{
+    return kern::make_plan(b, source, caps, Q, N, kernel_shape());
+}
+
+// R4-2b (tests): the plan of another back end over the same keys. The panels are the same u32 words for every
+// block set (KeyPanel), so a layer keeps or gets them; the Poly keys stay as they are (none is released here).
+void AmortizedScheme::rebind_kernels_for_test(kern::Backend b, const kern::Caps* caps)
+{
+    const kern::Caps c = caps ? *caps : kern::detect();
+    const std::string source = std::string("rebind_kernels_for_test(") + kern::name(b) + ")";
+    kern::Plan plan = kern::make_plan(b, source, c, Q, N, kernel_shape());
+    // every P2 layer the new plan runs on the reference body needs its Poly keys; one it runs blocked needs panels,
+    // packed from the Poly keys if it has none: checked for every layer before anything changes
+    for( size_t k=0; k<p2_layers.size(); k++ ) {
+        for( size_t m=0; m<p2_layers[k].size(); m++ ) {
+            const P2Layer& key = p2_layers[k][m];
+            const bool blocked = plan.mac.blocked(kern::MacPlan::p2(m==0, key.k0_derived));
+            if( key.poly_released && (!blocked || !key.has_panels()) ) {
+                throw std::runtime_error(source + ": key coefficient " + std::to_string(k) + ", layer " + std::to_string(m)
+                                         + ": its Poly keys were released at key generation; call set_keep_poly_keys(true) before it");
+            }
+        }
+    }
+    std::unique_ptr<kern::AccNtt> engine;
+    if( plan.ntt!=kern::NttEngine::HEXL ) {
+        engine = std::make_unique<kern::AccNtt>(*engine_Q, plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32, c);
+    }
+    for( size_t k=0; k<p2_layers.size(); k++ ) {
+        for( size_t m=0; m<p2_layers[k].size(); m++ ) {
+            P2Layer& key = p2_layers[k][m];
+            if( plan.mac.blocked(kern::MacPlan::p2(m==0, key.k0_derived)) && !key.has_panels() ) pack_p2_layer(key, m, Q);
+        }
+    }
+    kplan = std::move(plan);
+    acc_ntt = std::move(engine);
+}
+
+void AmortizedScheme::set_keep_poly_keys(bool on)
+{
+    if( has_p2_keys() ) throw std::runtime_error("set_keep_poly_keys() must come before gen_bs_key_p2()");
+    keep_poly_keys_ = on;
+}
+
+// plan 3.5: exact gadgets: the source (row 0: P0-A folding, the key is folded) and the digit rows 1..L-1
+size_t AmortizedScheme::mac_operands(const uint64_t* src, const helper::Gadget& g, const uint64_t* dig, const uint64_t** a)
+{
+    if( g.kind==helper::Gadget::APPROX_ACC ) {
+        for( size_t j=0; j<g.L; j++ ) a[j] = dig + j*N;   // every kept digit row (Stack A)
+        return g.L;
+    }
+    a[0] = src;
+    for( size_t j=1; j<g.L; j++ ) a[j] = dig + (j-1)*N;
+    return g.L;
+}
+
+size_t AmortizedScheme::P2Layer::poly_bytes() const
+{
+    size_t b = 0;
+    for( const auto* set : { &onehot, &merged } ) {
+        for( const auto& key : *set ) for( const auto& p : key ) b += p.size()*sizeof(uint64_t);
+    }
+    return b;
+}
+
+AmortizedScheme::P2KeyBytes AmortizedScheme::p2_key_bytes() const
+{
+    P2KeyBytes b;
+    for( const auto& coeff : p2_layers ) {
+        for( const auto& layer : coeff ) {
+            b.poly += layer.poly_bytes();
+            b.panels += layer.panel_bytes();
+        }
+    }
+    for( const auto& key : p2_last ) for( const auto& p : key ) b.last += p.size()*sizeof(uint64_t);
+    return b;
 }
 
 
@@ -685,6 +764,19 @@ void AmortizedScheme::check_ring(const AccRing& ring, const char* who)
     const std::string ip = kern::ref_refusal(ring.ref, kern::RefStage::INNER_PRODUCT);
     if( !ip.empty() ) throw std::runtime_error(ip);
     helper::gadget_decompose_raw_check(*ring.g);
+    // R4-2b: the ring's MAC plan is for its modulus (its reductions' constants), and the P2 layers' lane-reversed reads
+    // need the automorphism to be the slot reversal (the plan refuses them otherwise; a ring with other tables must not
+    // carry such a plan)
+    if( ring.mac ) {
+        if( ring.mac->Q!=ring.Q || ring.mac->red.Q!=ring.Q ) {
+            throw std::logic_error(at + "the ring's MAC plan is for Q = " + std::to_string(ring.mac->Q) + ", not " + std::to_string(ring.Q));
+        }
+        bool p2_blocked = false;
+        for( bool f : { true, false } ) for( bool d : { false, true } ) p2_blocked |= ring.mac->blocked(kern::MacPlan::p2(f, d));
+        if( p2_blocked && !ring.tab->aut_is_reversal ) {
+            throw std::logic_error(at + "the ring's MAC plan runs P2 layers blocked, but its automorphism is not the slot reversal");
+        }
+    }
 }
 
 AccRing AmortizedScheme::acc_ring() const
@@ -697,6 +789,8 @@ AccRing AmortizedScheme::acc_ring() const
     r.hexl = engine_Q.get();
     r.eng = acc_ntt.get();
     r.ref = kplan.ref;
+    r.mac = &kplan.mac;   // R4-2b
+    r.g_aut = &gadget_aut;
     return r;
 }
 
@@ -713,6 +807,19 @@ void AmortizedScheme::prepare_ws(BootContext& ctx, const helper::Gadget* other) 
     for( auto& w : ctx.ws ) {
         for( auto* v : { &w.coeff, &w.t, &w.D, &w.m, &w.R, &w.KS } ) if( v->size()<N ) v->resize(N);
         if( w.dig.size()<rows*N ) w.dig.resize(rows*N);
+    }
+}
+
+// R4-2b: the blocks' rows (BlkRows) of every thread for F digit rows per source: called serially by a stage whose ring
+// runs a blocked path, never otherwise (hexl's workspaces stay as they were). Sizes only grow; the layout follows F.
+void AmortizedScheme::prepare_blk(BootContext& ctx, size_t F) const
+{
+    prepare_ws(ctx);
+    for( auto& w : ctx.ws ) {
+        if( w.blk_fwd>=F && !w.blk.empty() ) continue;
+        const size_t Fn = std::max(F, w.blk_fwd);
+        w.blk.resize(BlkRows::words(Fn));
+        w.blk_fwd = Fn;
     }
 }
 
@@ -747,13 +854,25 @@ void AmortizedScheme::init_arrays(BootContext& ctx, const uint64_t* tv_ntt, cons
 void AmortizedScheme::prepare_context(BootContext& ctx)
 {
     prepare_ws(ctx);
+    // R4-2b: the blocks' rows where the plan runs a stage of this build blocked (none under hexl)
+    const kern::MacPlan& mac = kplan.mac;
+    const size_t F = std::max(gadget_Q.fwd(), gadget_aut.fwd());
 #if defined(BLIND_ROTATION_P2)
     if( has_p2_keys() ) {
-        prepare_p2_ws(ctx, 4, gadget_Q);
+  #if defined(P2_DERIVE_K0)
+        const bool derived = true;
+  #else
+        const bool derived = false;
+  #endif
+        const bool b0 = mac.blocked(kern::MacPlan::p2(true, derived)), b2 = mac.blocked(kern::MacPlan::p2(false, derived));
+        if( !b0 || !b2 ) prepare_p2_ws(ctx, 4, gadget_Q);         // the reference bodies' rows
+        if( b0 || b2 )   prepare_p2_ws(ctx, 4, gadget_Q, true);   // the blocks' rows
+        if( p2_has_last() && mac.single(kern::SingleExtra::ADD, gadget_Q.L) ) prepare_blk(ctx, F);
         p2_plans(ctx);   // sizes the seam rows of every layer
         prepare_arrays(ctx, p2_has_last());
     }
 #elif !defined(LEGACY_BOOTSTRAP)
+    if( mac.single(kern::SingleExtra::ADD, gadget_Q.L) || mac.single(kern::SingleExtra::MUL, gadget_Q.L) ) prepare_blk(ctx, F);
     prepare_arrays(ctx, true);
 #endif
 #if !defined(LEGACY_BOOTSTRAP)
@@ -1199,6 +1318,57 @@ void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const he
     decompose_ntt_to(d_hat, g, w, w.dig.data());
 }
 
+//---------------------------
+//   R4-2b: single blocks (K = 1) of the P0 path and the odd 1-bit layer (include/kernels/abi.h)
+//---------------------------
+
+namespace {
+
+// the extra term of an external product from ep_ntt's optional arguments
+kern::SingleExtra single_extra(const uint64_t* add, const uint64_t* mul_a)
+{
+    return mul_a ? kern::SingleExtra::MUL : add ? kern::SingleExtra::ADD : kern::SingleExtra::NONE;
+}
+
+// the entry of a blocked single step for S sources of L digits (the plan made sure it exists)
+kern::SingleFn single_entry(const kern::MacStep& st, kern::SingleExtra e, size_t S, size_t L)
+{
+    return st.set->single[static_cast<unsigned>(kern::KeyAccess::RowsU64)][static_cast<unsigned>(e)][S-1][kern::d_slot(L)];
+}
+
+// one external product as a single block (S = 1): out = extra + <operand rows, key>, reduced once; the digit rows of
+// d_hat are in dig (decomposed by the caller in the step's forward mode). The reference's inner_product_lazy sums the
+// same products and reduces to [0, Q) too (any chunking): the same residue (Lemma U).
+void single_one(const kern::MacStep& st, const kern::RedData& red, const helper::Gadget& g, const uint64_t* dig, uint64_t* out,
+                const uint64_t* d_hat, const std::vector<Poly>& key, const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
+{
+    const size_t L = g.L;
+    if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
+    if( key.size()<L ) throw std::runtime_error("ep_ntt: the key has fewer rows than the gadget has digits");
+    const uint64_t* a[helper::kMaxTerms];
+    const uint64_t* keys[helper::kMaxTerms];
+    AmortizedScheme::mac_operands(d_hat, g, dig, a);
+    for( size_t j=0; j<L; j++ ) keys[j] = key[j].get_ntt_data();
+    const uint64_t* ad[1] = { add };
+    const uint64_t* mx[1] = { mul_a };
+    const uint64_t* my[1] = { mul_b };
+    uint64_t* outs[1] = { out };
+    kern::SingleArgs A{};
+    A.a = a; A.keys = keys; A.add = ad; A.mul_x = mx; A.mul_y = my; A.outs = outs;
+    A.D = static_cast<uint32_t>(L); A.S = 1;
+    single_entry(st, single_extra(add, mul_a), 1, L)(&A, &red);
+}
+
+}  // namespace
+
+AmortizedScheme::LayerBlocks AmortizedScheme::single_blocks(const kern::MacStep& st, kern::SingleExtra e, size_t L)
+{
+    LayerBlocks lb;
+    lb.st = &st;
+    for( size_t S=1; S<=kern::kMaxBlockS; S++ ) lb.single[S-1] = kern::single_fn(*st.set, kern::KeyAccess::RowsU64, e, S, L);
+    return lb;
+}
+
 void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                              const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
 {
@@ -1206,6 +1376,18 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
     ++ep_count;
 #endif
     const size_t L = g.L;
+    // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode)
+    if( const kern::MacStep* st = kplan.mac.single(single_extra(add, mul_a), L) ) {
+        if( L==0 || w.dig.size()<g.fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
+            throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
+                                     + " digits (size them with prepare_ws())");
+        }
+        decompose_ntt_to(d_hat, g, w, w.dig.data(), st->fwd);
+        PROF_SEG(prof::SEG_MAC);
+        PROF_COUNT_MAC(Q, L + (mul_a ? 1 : 0));   // the extra X^a * ACC term of the sign step included
+        single_one(*st, kplan.mac.red, g, w.dig.data(), out, d_hat, key, add, mul_a, mul_b);
+        return;
+    }
     decompose_ntt(w, d_hat, g);
     {
         PROF_SEG(prof::SEG_MAC);
@@ -1221,16 +1403,26 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
     }
 }
 
-// R4-2: ep_ntt(w, ...) at a ring: the same calls, with the ring's gadget, its decomposition engines
-// (decompose_ring) and its reducer; for the scheme's ring (acc_ring()) exactly ep_ntt(w, ..., gadget_Q, ...)
-void AmortizedScheme::ep_ring(const AccRing& ring, ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key,
-                              const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
+// R4-2: ep_ntt(w, ...) at a ring: the same calls, with the gadget g (the ring's, or its g_aut), its decomposition
+// engines (decompose_ring) and its reducer; for the scheme's ring (acc_ring()) exactly ep_ntt(w, ..., g, ...).
+// R4-2b: one single block where the ring's plan runs the step blocked for g.
+void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, ThreadWs& w, uint64_t* out, const uint64_t* d_hat,
+                              const std::vector<Poly>& key, const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
 {
 #ifdef ENABLE_PROFILE
     ++ep_count;
 #endif
-    const size_t L = ring.g->L;
-    decompose_ring(ring, w, d_hat);
+    const size_t L = g.L;
+    if( ring.mac ) {
+        if( const kern::MacStep* st = ring.mac->single(single_extra(add, mul_a), L) ) {
+            decompose_ring(ring, g, w, d_hat, w.dig.data(), st->fwd);
+            PROF_SEG(prof::SEG_MAC);
+            PROF_COUNT_MAC(ring.Q, L + (mul_a ? 1 : 0));   // the extra X^a * ACC term of the sign step included
+            single_one(*st, ring.mac->red, g, w.dig.data(), out, d_hat, key, add, mul_a, mul_b);
+            return;
+        }
+    }
+    decompose_ring(ring, g, w, d_hat, w.dig.data(), kern::FwdMode::CANON);
     {
         PROF_SEG(prof::SEG_MAC);
         if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
@@ -1252,12 +1444,21 @@ void AmortizedScheme::ep_ring(const AccRing& ring, ThreadWs& w, uint64_t* out, c
 // R4-2: at a ring, as the P2 layers (the scheme's acc_ring(): check_ring makes check_acc_config(gadget_Q)'s
 // checks there; a test's ring at another modulus runs the same code). The ring's plan refuses the step
 // where ACC (NTT(X^-a) + Q - NTT(X^a)) can reach 2^62, (Q-1)(2Q-1) >= 2^62.
+// R4-2b: where the ring's MAC plan runs the sign step blocked, the active rows of each range go through single
+// blocks of up to S rows (sign_rotate_blocks); the D rows are computed as before (the refusal above stays).
 void AmortizedScheme::sign_rotate_ntt(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
 {
     check_ring(ring, "sign_rotate_ntt");
     const std::string sign = kern::ref_refusal(ring.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
     if( !sign.empty() ) throw std::runtime_error("sign_rotate_ntt: " + sign);
     prepare_ws(ctx, ring.g);
+    if( const kern::MacStep* st = ring.blocked(kern::MacLayer::SINGLE_MUL, ring.g->L) ) {
+        if( bsk.size()<ring.g->L ) throw std::runtime_error("sign_rotate_ntt: the key has fewer rows than the gadget has digits");
+        const LayerBlocks lb = single_blocks(*st, kern::SingleExtra::MUL, ring.g->L);
+        prepare_blk(ctx, ring.g->fwd());
+        par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_blocks(ring, w, acc, scaled, bsk, k_b, k_e, lb); });
+        return;
+    }
     par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_rows(ring, w, acc, scaled, bsk, k_b, k_e); });
 }
 
@@ -1296,7 +1497,72 @@ void AmortizedScheme::sign_rotate_rows(const AccRing& ring, ThreadWs& w, uint64_
 
         // ACC^ <- ep(D^) + ACC^ * m, one reduction: out = acc_k is also the extra product's operand, which
         // inner_product_lazy reads before it stores the slot (in the chunked loop too)
-        ep_ring(ring, w, acc_k, w.D.data(), bsk, nullptr, acc_k, w.m.data());
+        ep_ring(ring, *ring.g, w, acc_k, w.D.data(), bsk, nullptr, acc_k, w.m.data());
+    }
+}
+
+// R4-2b: the sign step's active rows (a != 0, the same skip rule) gathered into single blocks of up to S rows: per row
+// m = NTT(X^a) and D^ = ACC^ (NTT(X^-a) - m) as sign_rotate_rows computes them (in the blocks' rows), its decomposition,
+// then one block per group: ACC^_k <- <operand rows of D^_k, bsk> + ACC^_k m_k, in place over ACC^_k (the block reads
+// every row of a slot vector before it stores it: the aliasing of the reference, abi.h). A range's last group may hold
+// 1..3 rows (remainders).
+void AmortizedScheme::sign_rotate_blocks(const AccRing& ring, ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
+                                         size_t k_b, size_t k_e, const LayerBlocks& lb)
+{
+    PROF_CAT(prof::CAT_SIGN);
+    constexpr size_t S = BlkRows::kS;
+    const helper::Gadget& g = *ring.g;
+    const kern::MacStep& st = *lb.st;
+    const uint64_t Qr = ring.Q;
+    const helper::LazyReducer red = ring.red;
+    const uint64_t* pw = ring.tab->psi_pow.data();
+    const uint64_t* ex = ring.tab->slot_exp.data();
+    const size_t L = g.L;
+    const uint64_t* keys[helper::kMaxTerms];
+    for( size_t j=0; j<L; j++ ) keys[j] = bsk[j].get_ntt_data();
+    const uint64_t* a[S*helper::kMaxTerms];
+    const uint64_t* mx[S];
+    const uint64_t* my[S];
+    uint64_t* outs[S];
+    kern::SingleArgs A{};
+    A.a = a; A.keys = keys; A.mul_x = mx; A.mul_y = my; A.outs = outs; A.D = static_cast<uint32_t>(L);
+    for( size_t k=k_b; k<k_e; ) {
+        size_t cnt = 0;
+        for( ; k<k_e && cnt<S; k++ ) {
+            const uint64_t av = scaled[k];
+            if( av==0 ) continue;   // same skip rule as sign_rotate() (val==0)
+            uint64_t* acc_k = acc + k*N;
+            uint64_t* m = BlkRows::row(w, BlkRows::m(cnt));
+            uint64_t* D = BlkRows::row(w, BlkRows::d(cnt));
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                // m = NTT(X^a), D^ = ACC^ * (NTT(X^-a) - m)
+                const uint64_t mask = 2*N-1;
+                for( size_t i=0; i<N; i++ ) {
+                    const uint64_t e  = ex[i]*av;
+                    const uint64_t mp = pw[e & mask];
+                    const uint64_t mn = pw[(0-e) & mask];
+                    m[i] = mp;
+                    D[i] = red.reduce(helper::mul_u32(acc_k[i], mn + Qr - mp));
+                }
+                PROF_COUNT_MAC(Qr, 1);   // D^ = ACC^ (NTT(X^-a) - NTT(X^a))
+            }
+#ifdef ENABLE_PROFILE
+            ++ep_count_sign; ++ep_count;
+#endif
+            uint64_t* dig = BlkRows::dig(w, cnt);
+            decompose_ring(ring, w, D, dig, st.fwd);
+            mac_operands(D, g, dig, a + cnt*L);
+            mx[cnt] = acc_k;
+            my[cnt] = m;
+            outs[cnt] = acc_k;
+            cnt++;
+        }
+        if( cnt==0 ) break;
+        PROF_SEG(prof::SEG_MAC);
+        PROF_COUNT_MAC(Qr, cnt*(L + 1));   // the extra X^a * ACC term included, as ep_ring counts it
+        A.S = static_cast<uint32_t>(cnt);
+        lb.single[cnt-1](&A, &ring.mac->red);
     }
 }
 
@@ -1314,19 +1580,39 @@ void AmortizedScheme::mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf
 // buf_j = CMux(bit; ACC_j, ACC_{j-rot}); entries j < rot take KS(aut(ACC_{n-rot+j})) instead.
 // R4-5: out of place (acc is only read), so the rows can be divided among owners in any way; one
 // region per layer (row ranges of par::run_rows).
-void AmortizedScheme::cmux_layer_ntt(BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
+// R4-2b: at a ring (the scheme's acc_ring(): exactly the checks and calls of before), with single blocks of up to S
+// rows where the ring's plan runs the CMux steps (and, for the rows j < rot, the ksk_aut steps) blocked.
+void AmortizedScheme::cmux_layer_ntt(const AccRing& ring, BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
 {
-    check_acc_config(gadget_Q);
-    if( rot ) check_acc_config(gadget_aut);
-    prepare_ws(ctx);
-    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t j_b, size_t j_e) { cmux_layer_rows(w, acc, buf, rot, bsk, ksk, j_b, j_e); });
+    const helper::Gadget& ga = ring.aut_gadget();
+    check_ring(ring, "cmux_layer_ntt");
+    if( rot ) {
+        if( ga.L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
+        helper::gadget_decompose_raw_check(ga);
+    }
+    prepare_ws(ctx, ring.g);
+    if( rot ) prepare_ws(ctx, &ga);
+    const kern::MacStep* sa = ring.blocked(kern::MacLayer::SINGLE_ADD, ring.g->L);
+    const kern::MacStep* sn = rot ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
+    if( sa && (!rot || sn) ) {
+        if( bsk.size()<ring.g->L || (rot && ksk.size()<ga.L) ) {
+            throw std::runtime_error("cmux_layer_ntt: a key has fewer rows than its gadget has digits");
+        }
+        const LayerBlocks la = single_blocks(*sa, kern::SingleExtra::ADD, ring.g->L);
+        const LayerBlocks ln = sn ? single_blocks(*sn, kern::SingleExtra::NONE, ga.L) : LayerBlocks{};
+        prepare_blk(ctx, std::max(ring.g->fwd(), rot ? ga.fwd() : size_t(0)));
+        par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t j_b, size_t j_e) { cmux_layer_blocks(ring, w, acc, buf, rot, bsk, ksk, j_b, j_e, ln, la); });
+        return;
+    }
+    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t j_b, size_t j_e) { cmux_layer_rows(ring, w, acc, buf, rot, bsk, ksk, j_b, j_e); });
 }
 
-void AmortizedScheme::cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
+void AmortizedScheme::cmux_layer_rows(const AccRing& ring, ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
                                       const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e)
 {
     const size_t len = n;
+    const helper::Gadget& ga = ring.aut_gadget();
     for( size_t j=j_b; j<std::min(rot, j_e); j++ ) {
         const uint64_t* acc_j = acc + j*N;
         uint64_t* out = buf + j*N;
@@ -1334,23 +1620,23 @@ void AmortizedScheme::cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t
             PROF_CAT(prof::CAT_AUTKS);
             {
                 PROF_SEG(prof::SEG_MOVE);
-                ntt_tab.automorphism(w.R.data(), acc + (len-rot+j)*N);
+                ring.tab->automorphism(w.R.data(), acc + (len-rot+j)*N);
             }
 #ifdef ENABLE_PROFILE
             ++ep_count_aut;
 #endif
-            ep_ntt(w, w.KS.data(), w.R.data(), ksk, gadget_aut);
+            ep_ring(ring, ga, w, w.KS.data(), w.R.data(), ksk, nullptr, nullptr, nullptr);
         }
 
         PROF_CAT(prof::CAT_CMUX);
         {
             PROF_SEG(prof::SEG_MOVE);
-            intel::hexl::EltwiseSubMod(w.D.data(), w.KS.data(), acc_j, N, Q);
+            intel::hexl::EltwiseSubMod(w.D.data(), w.KS.data(), acc_j, N, ring.Q);
         }
 #ifdef ENABLE_PROFILE
         ++ep_count_mpmul;
 #endif
-        ep_ntt(w, out, w.D.data(), bsk, gadget_Q, acc_j);
+        ep_ring(ring, *ring.g, w, out, w.D.data(), bsk, acc_j, nullptr, nullptr);
     }
     for( size_t j=std::max(rot, j_b); j<j_e; j++ ) {
         PROF_CAT(prof::CAT_CMUX);
@@ -1358,12 +1644,90 @@ void AmortizedScheme::cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t
         uint64_t* out = buf + j*N;
         {
             PROF_SEG(prof::SEG_MOVE);
-            intel::hexl::EltwiseSubMod(w.D.data(), acc + (j-rot)*N, acc_j, N, Q);
+            intel::hexl::EltwiseSubMod(w.D.data(), acc + (j-rot)*N, acc_j, N, ring.Q);
         }
 #ifdef ENABLE_PROFILE
         ++ep_count_mpmul;
 #endif
-        ep_ntt(w, out, w.D.data(), bsk, gadget_Q, acc_j);
+        ep_ring(ring, *ring.g, w, out, w.D.data(), bsk, acc_j, nullptr, nullptr);
+    }
+}
+
+// R4-2b: the rows [j_b, j_e) of a CMux layer in single blocks of up to S rows; a block never mixes rows j < rot with
+// rows j >= rot. Rows j < rot: R_j = aut(ACC_{n-rot+j}), its decomposition (g_aut), one ksk_aut block into S KS rows
+// (CAT_AUTKS), then D_j = KS_j - ACC_j; rows j >= rot: D_j = ACC_{j-rot} - ACC_j. Then the D rows' decompositions and
+// one CMux block: buf_j = <operand rows of D_j, bsk> + ACC_j (CAT_CMUX). Out of place: acc is only read.
+void AmortizedScheme::cmux_layer_blocks(const AccRing& ring, ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
+                                        const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e,
+                                        const LayerBlocks& lb_aut, const LayerBlocks& lb_cmux)
+{
+    constexpr size_t S = BlkRows::kS;
+    const size_t len = n;
+    const helper::Gadget& g = *ring.g;
+    const helper::Gadget& ga = ring.aut_gadget();
+    const size_t L = g.L, La = ga.L;
+    const uint64_t Qr = ring.Q;
+    const kern::RedData& red = ring.mac->red;
+    const uint64_t* kb[helper::kMaxTerms];
+    const uint64_t* kk[helper::kMaxTerms];
+    for( size_t j=0; j<L; j++ ) kb[j] = bsk[j].get_ntt_data();
+    if( rot ) for( size_t j=0; j<La; j++ ) kk[j] = ksk[j].get_ntt_data();
+    const uint64_t* a[S*helper::kMaxTerms];
+    const uint64_t* add[S];
+    uint64_t* outs[S];
+    for( size_t j0=j_b; j0<j_e; ) {
+        const bool wrapped = j0<rot;
+        const size_t j1 = std::min(j0 + S, wrapped ? std::min(rot, j_e) : j_e);
+        const size_t cnt = j1 - j0;
+        if( wrapped ) {
+            PROF_CAT(prof::CAT_AUTKS);
+            for( size_t s=0; s<cnt; s++ ) {
+                const size_t j = j0 + s;
+                uint64_t* R = BlkRows::row(w, BlkRows::r(s));
+                {
+                    PROF_SEG(prof::SEG_MOVE);
+                    ring.tab->automorphism(R, acc + (len-rot+j)*N);
+                }
+#ifdef ENABLE_PROFILE
+                ++ep_count_aut; ++ep_count;
+#endif
+                uint64_t* dig = BlkRows::dig(w, s);
+                decompose_ring(ring, ga, w, R, dig, lb_aut.st->fwd);
+                mac_operands(R, ga, dig, a + s*La);
+                outs[s] = BlkRows::row(w, BlkRows::ks(s));
+            }
+            kern::SingleArgs A{};
+            A.a = a; A.keys = kk; A.outs = outs; A.D = static_cast<uint32_t>(La); A.S = static_cast<uint32_t>(cnt);
+            PROF_SEG(prof::SEG_MAC);
+            PROF_COUNT_MAC(Qr, cnt*La);
+            lb_aut.single[cnt-1](&A, &red);
+        }
+        PROF_CAT(prof::CAT_CMUX);
+        for( size_t s=0; s<cnt; s++ ) {
+            const size_t j = j0 + s;
+            const uint64_t* acc_j = acc + j*N;
+            uint64_t* D = BlkRows::row(w, BlkRows::d(s));
+            {
+                PROF_SEG(prof::SEG_MOVE);
+                intel::hexl::EltwiseSubMod(D, wrapped ? BlkRows::row(w, BlkRows::ks(s)) : acc + (j-rot)*N, acc_j, N, Qr);
+            }
+#ifdef ENABLE_PROFILE
+            ++ep_count_mpmul; ++ep_count;
+#endif
+            uint64_t* dig = BlkRows::dig(w, s);
+            decompose_ring(ring, g, w, D, dig, lb_cmux.st->fwd);
+            mac_operands(D, g, dig, a + s*L);
+            add[s] = acc_j;
+            outs[s] = buf + j*N;
+        }
+        {
+            kern::SingleArgs A{};
+            A.a = a; A.keys = kb; A.add = add; A.outs = outs; A.D = static_cast<uint32_t>(L); A.S = static_cast<uint32_t>(cnt);
+            PROF_SEG(prof::SEG_MAC);
+            PROF_COUNT_MAC(Qr, cnt*L);
+            lb_cmux.single[cnt-1](&A, &red);
+        }
+        j0 = j1;
     }
 }
 

@@ -527,8 +527,23 @@ void print_parameter_report(AmortizedScheme& scheme)
     const double tk_b   = static_cast<double>(scheme.two_key_ksk_bytes());   // P3-A: 0 with one key
     char tk_txt[64] = "";
     if( tk_b>0 ) snprintf(tk_txt, sizeof(tk_txt), "two-key KSK %.2f MiB, ", tk_b/MiB);
-    printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, %skeys %.2f MiB\n",
-           ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, tk_txt, (bsk_b+aut_b+ksk_b+tk_b)/MiB);
+    // R4-2b: the BSK in the layout actually stored when the P2 layers hold u32 panels (the blocks' keys): the panels, the
+    // Poly keys kept next to them (if any) and the odd layer's 8-byte rows; the BITID size lines stay the parameter-derived
+    // 8-byte figures above. Without panels (hexl, P0 builds) the line is the one it always was.
+    const AmortizedScheme::P2KeyBytes p2b = scheme.p2_key_bytes();
+    if( p2b.panels==0 ) {
+        printf("  sizes (BSK, ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, BSK %.2f MiB, ksk_aut %.3f MiB, KSK %.2f MiB, %skeys %.2f MiB\n",
+               ct_b/1024.0, bsk_b/MiB, aut_b/MiB, ksk_b/MiB, tk_txt, (bsk_b+aut_b+ksk_b+tk_b)/MiB);
+    } else {
+        const double stored = static_cast<double>(p2b.panels + p2b.poly + p2b.last);
+        char parts[160];
+        snprintf(parts, sizeof(parts), "%s%s", p2b.poly ? " + the Poly keys kept as 8-byte words" : "",
+                 p2b.last ? " + the odd 1-bit layer's keys as 8-byte words" : "");
+        printf("  sizes (BSK as stored: u32 panels%s; ksk_aut: 8-byte words; KSK: 4-byte words): ciphertext %.1f KiB, "
+               "BSK %.2f MiB as u32 panels (%s; %.2f MiB as 8-byte words), ksk_aut %.3f MiB, KSK %.2f MiB, %skeys %.2f MiB\n",
+               parts, ct_b/1024.0, stored/MiB, kern::name(scheme.kernel_plan().resolved), bsk_b/MiB, aut_b/MiB, ksk_b/MiB, tk_txt,
+               (stored+aut_b+ksk_b+tk_b)/MiB);
+    }
     print_threads_report(scheme);   // R4-5
     print_kernels_report(scheme);   // R4-2
 
@@ -1602,18 +1617,26 @@ void measure_amortized(AmortizedScheme& scheme) {
     printf("  KSK            : %10zu bytes = %8.2f MB\n",
            ksk_bytes, ksk_bytes / 1024.0 / 1024.0);
 
-    size_t p2_bytes = 0;
+    size_t p2_bytes = 0, panel_bytes = 0;
     if( scheme.has_p2_keys() ) {
         for( const auto& coeff : scheme.get_p2_layers() ) {
             for( const auto& layer : coeff ) {
                 for( const auto& key : layer.onehot ) p2_bytes += poly_vec_bytes(key);
                 for( const auto& key : layer.merged ) p2_bytes += poly_vec_bytes(key);
+                panel_bytes += layer.panel_bytes();   // R4-2b: the u32 panels of the blocks
             }
         }
         p2_bytes += poly_2d_vec_bytes(scheme.get_p2_last());
     }
-    if( p2_bytes ) {
+    if( p2_bytes && !panel_bytes ) {
         printf("  bsk (P2)       : %10zu bytes = %8.2f MB\n", p2_bytes, p2_bytes / 1024.0 / 1024.0);
+    } else if( panel_bytes ) {
+        // R4-2b: the layout actually stored: u32 panels, and the Poly keys left (released ones: only their empty vectors;
+        // the odd layer's keys always)
+        printf("  bsk (P2)       : %10zu bytes = %8.2f MB (u32 panels %.2f MB, %s; Poly keys and vectors %.2f MB)\n", p2_bytes + panel_bytes,
+               (p2_bytes + panel_bytes) / 1024.0 / 1024.0, panel_bytes / 1024.0 / 1024.0, kern::name(scheme.kernel_plan().resolved),
+               p2_bytes / 1024.0 / 1024.0);
+        p2_bytes += panel_bytes;
     }
 
     size_t two_key_bytes = scheme.two_key_ksk_bytes();

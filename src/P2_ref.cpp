@@ -315,6 +315,8 @@ static inline void derive_p0_unreduced(uint64_t* p0, const uint64_t* c, const ui
 // First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
 void AmortizedScheme::p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2Layer& key)
 {
+    // R4-2b: the oracle reads the Poly keys (a layer packed and released at key generation has none left)
+    if( key.poly_released ) throw std::runtime_error("p2_layer0_ref: the layer's Poly keys were released (set_keep_poly_keys(true) before key generation)");
     RefWs rw;   // R4-5: the 7010691 members ws_* / p2_ws
     PROF_CAT(prof::CAT_SIGN);
     const size_t L = gadget_Q.L;
@@ -344,7 +346,7 @@ void AmortizedScheme::p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2L
 
         {
             PROF_SEG(prof::SEG_MAC);
-            const bool k0_derived = key.onehot[0].empty();
+            const bool k0_derived = key.k0_derived;   // R4-2b: explicit (was: onehot[0] empty)
             PROF_COUNT_MAC(Q, (k0_derived ? 3 : 4)*L);
             for( size_t u=(k0_derived ? 1 : 0); u<4; u++ ) {
                 for( size_t j=0; j<L; j++ ) b[j] = key.onehot[u][j].get_ntt_data();
@@ -399,6 +401,8 @@ void AmortizedScheme::p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2L
 // 2-bit layer m >= 1: output t selects c_{t - v w}, w = 2^(2m-1), v = 2 gap bits.
 void AmortizedScheme::p2_layer2_ref(uint64_t* acc, size_t layer, const P2Layer& key)
 {
+    // R4-2b: the oracle reads the Poly keys (a layer packed and released at key generation has none left)
+    if( key.poly_released ) throw std::runtime_error("p2_layer2_ref: the layer's Poly keys were released (set_keep_poly_keys(true) before key generation)");
     RefWs rw;   // R4-5: the 7010691 members ws_* / p2_ws
     PROF_CAT(prof::CAT_CMUX);
     const size_t L = gadget_Q.L;
@@ -412,7 +416,7 @@ void AmortizedScheme::p2_layer2_ref(uint64_t* acc, size_t layer, const P2Layer& 
     uint64_t* ring[4] = { ws+3*N, ws+4*N, ws+5*N, ws+6*N };    // outputs i..i+3 ahead of the current source
     uint64_t* rev = ws+7*N;                                    // L rows
     uint64_t* P[4] = { ws+(7+L)*N, ws+(8+L)*N, ws+(9+L)*N, ws+(10+L)*N };   // unreduced <c_s, K_v> (K_0 derived)
-    const bool k0_derived = key.onehot[0].empty();
+    const bool k0_derived = key.k0_derived;   // R4-2b: explicit (was: onehot[0] empty)
     if( k0_derived && (Q>=(uint64_t(1) << 26) || L>15) ) throw std::runtime_error("p2_layer2: bound of the unreduced K_0 derivation");
     const uint64_t K3 = 3*static_cast<uint64_t>(L)*Q*Q;   // multiple of Q above P_1 + P_2 + P_3
 

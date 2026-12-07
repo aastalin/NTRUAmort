@@ -52,7 +52,7 @@ constexpr bool inv_stage_ok(uint64_t Q, uint64_t b, unsigned beta) {
     return u128(2)*pow2_ceil(b)*Q < pow2(beta) && u128(2)*b*Q < pow2(beta);
 }
 
-// ---- the multiply-accumulate (design_kernels 5.2; used by the blocked MAC of S3b)
+// ---- the multiply-accumulate (design_kernels 5.2; the blocks of the MAC, R4-2b)
 
 // IFMA52 products (vpmadd52luq keeps the low 52 bits): an operand below A Q times a canonical
 // key word: A Q Q < 2^52 (canonical operands: Q < 2^26)

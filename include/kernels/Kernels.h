@@ -43,7 +43,9 @@ namespace kern {
 
 enum class Backend : uint8_t { HEXL, SCALAR, AVX512, IFMA, AUTO };
 enum class NttEngine : uint8_t { HEXL, U32, IFMA52 };   // the NTT of the accumulator ring
-enum class MacPath : uint8_t { HELPER };                // S3a: helper.h's lazily reduced inner products
+// the MAC of a layer type: helper.h's lazily reduced inner products (the reference bodies of src/P2.cpp and
+// src/NTRU.cpp), or the blocks of a block set (R4-2b; include/kernels/abi.h)
+enum class MacPath : uint8_t { HELPER, BLOCKED };
 
 const char* name(Backend b);      // "hexl", "scalar", "avx512", "ifma", "auto"
 const char* name(NttEngine e);    // "HEXL", "U32", "IFMA52"
@@ -131,7 +133,87 @@ struct Shape {
     size_t L_aut = 0;                  // digits of the automorphism gadget
     size_t K = 4;                      // one-hot keys of a 2-bit layer (P2), 1 on the P0 path
     bool k0_derived = false;           // P2_DERIVE_K0
+    // R4-2b: NttTables::aut_is_reversal of the ring: the automorphism c(X) -> c(X^-1) is the reversal of the
+    // slots, so the blocks read a wrapped source's rows lane-reversed (abi.h); otherwise the P2 layers run the
+    // reference bodies (the plan says so)
+    bool aut_reversal = true;
 };
+
+
+//---------------------------
+//   R4-2b: the MAC plan of a ring (design_kernels 5, 7; plan 3.5, 3.6)
+//
+//   Per layer type: the path (BLOCKED: the blocks of a block set; HELPER: the reference body, helper.h),
+//   the block set (its MAC arithmetic and reduction), the forward output mode of the digit rows the
+//   layer reads (its decomposition's consumer: TWO_Q or RAW only where every product and sum bound holds
+//   with those rows; CANON otherwise, and always for the reference bodies), and every bound verdict of the
+//   chosen block (include/kernels/Bounds.h, exact u128). A bound that fails for every block set and every
+//   forward mode sends the layer type to the reference body; the plan says why. S = kBlockS = 4 sources per
+//   block for every K = 4 layer, so the threads' alignment stays par::layer_align(4, K, M) = min(4, M).
+//   Made serially (scheme set-up, rebind_kernels_for_test(), a test's ring), read-only afterwards: the layer
+//   bodies read it inside the parallel regions.
+//---------------------------
+
+// The layer types of the plan (the P2 layers in both K_0 forms: the tests run both in every build)
+enum class MacLayer : uint8_t {
+    P2_FIRST = 0,         // P2 layer 0 (split blocks, PanelU32 keys), K_0 stored
+    P2_FIRST_DERIVED,     //   K_0 derived
+    P2_MIDDLE,            // P2 layers m >= 1 (scatter blocks, PanelU32 keys), K_0 stored
+    P2_MIDDLE_DERIVED,    //   K_0 derived
+    SINGLE_NONE,          // single blocks (RowsU64 keys): the ksk_aut step of a CMux layer (no extra term)
+    SINGLE_ADD,           //   a CMux step (the P0 CMux layers, the odd 1-bit layer of P2): + acc_j
+    SINGLE_MUL,           //   the P0 sign step: + ACC NTT(X^a), in place over ACC
+};
+constexpr unsigned kMacLayers = 7;
+const char* name(MacLayer l);   // e.g. "P2 layer 0", "P2 layers m>=1 (K_0 derived)", "sign step"
+
+// the plan of one layer type
+struct MacStep {
+    MacPath path = MacPath::HELPER;
+    const BlockSet* set = nullptr;     // BLOCKED: the blocks (abi.h BlockSet: arithmetic, reduction, sum bound)
+    FwdMode fwd = FwdMode::CANON;      // forward output mode of the digit rows the layer reads (HELPER: CANON)
+    uint64_t A = 1;                    // their bound in units of Q (1 CANON, 2 TWO_Q, 21 the engines' RAW, 4 HEXL's RAW)
+    size_t D = 0;                      // operand rows per source the bounds hold for (single blocks: the longest gadget)
+    uint64_t kc = 0;                   // derived scatter blocks: KC = (K-1) D A Q^2 (block_kc)
+    bool generic = false;              // D outside 2..8: the runtime-D body runs every block (correct, slower)
+    std::string why;                   // HELPER: why the reference body runs
+    std::vector<Verdict> verdicts;     // BLOCKED: the chosen block's bounds; HELPER: the failed bound, if one failed
+};
+
+struct MacPlan {
+    Backend backend = Backend::HEXL;   // the resolved back end it was made for (HEXL: every layer type HELPER)
+    uint64_t Q = 0;
+    NttEngine ntt = NttEngine::HEXL;   // the engine of the decompositions (HEXL's RAW is its output factor 4)
+    RedData red{};                     // the reductions' constants at Q (the blocks take them)
+    MacStep step[kMacLayers];
+
+    const MacStep& at(MacLayer l) const { return step[static_cast<unsigned>(l)]; }
+    bool blocked(MacLayer l) const { return at(l).path==MacPath::BLOCKED; }
+    // the layer type of a P2 layer: layer 0 (first) or m >= 1, with its K_0 form
+    static MacLayer p2(bool first, bool derived) {
+        return first ? (derived ? MacLayer::P2_FIRST_DERIVED : MacLayer::P2_FIRST) : (derived ? MacLayer::P2_MIDDLE_DERIVED : MacLayer::P2_MIDDLE);
+    }
+    bool any_blocked() const { for( const MacStep& s : step ) if( s.path==MacPath::BLOCKED ) return true; return false; }
+    // the single-block step of an extra term for a gadget of D digits: null when that step runs the reference
+    // body, or when D exceeds the digits its bounds were checked for (they grow with D)
+    const MacStep* single(SingleExtra e, size_t D) const {
+        const MacStep& s = step[static_cast<unsigned>(MacLayer::SINGLE_NONE) + static_cast<unsigned>(e)];
+        return (s.path==MacPath::BLOCKED && D>=1 && D<=s.D) ? &s : nullptr;
+    }
+    // the "MAC ..." part of the kernels: report line: per layer type the path, the block set, the forward mode,
+    // S and the alignment, the key access, and every bound verdict with its inequality (p2_build: the P2
+    // layers are listed first, in the build's K_0 form)
+    std::string line(bool p2_build, bool derived_build) const;
+};
+
+// The MAC plan of a ring for a resolved back end (never AUTO): Q, N (the blocks serve N = 1024), the gadgets
+// (shape: L_acc, L_aut, aut_reversal), the engine that decomposes (ntt: HEXL's forward has CANON and RAW = output factor 4 only)
+// and the block sets the CPU and the binary run (caps: hw_avx512() / hw_ifma() and the built TUs, not
+// HEXL_DISABLE_*: make_plan() honours those when it resolves the back end). Per layer type, the first
+// (block set, forward mode) whose every bound holds, block sets in the back end's order (ifma: IFMA52, then
+// U32 with Split52; avx512: U32 with DoubleMullo; scalar: SCALAR) and forward modes from the laziest (RAW,
+// TWO_Q, CANON). hexl: every layer type HELPER.
+MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const Shape& shape, NttEngine ntt);
 
 // The reference path's sums at Q (design_presets 3.5 items 1-4; critique_correctness F12(c, d)): how
 // helper.h's inner products and the P2 layers of src/P2.cpp (the MAC of every back end in S3a) keep
@@ -187,11 +269,10 @@ struct Plan {
     Shape shape;
     NttEngine ntt = NttEngine::HEXL;
     std::string ntt_note;              // why HEXL runs where the back end has an engine (a bound, N)
-    FwdMode fwd = FwdMode::CANON;      // forward output mode of the decomposition (S3a: CANON)
     InvPlan inv_u32, inv_ifma52;       // the inverse planner at beta = 32 and 52
-    MacPath mac = MacPath::HELPER;
+    MacPlan mac;                       // R4-2b: the MAC per layer type, with the forward mode of each decomposition's consumer
     RefPlan ref;                       // the reference path's sums (helper.h and the P2 layers)
-    std::vector<Verdict> verdicts;     // every bound of design_kernels 7 at this Q and shape
+    std::vector<Verdict> verdicts;     // every bound of design_kernels 7 at this Q and shape (the reference path, the engines)
 
     // the "kernels:" report line (without the leading "kernels: "): one line, never a BITID line
     std::string line() const;

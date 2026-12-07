@@ -416,14 +416,14 @@ Plan make_plan(Backend requested, const std::string& source, const Caps& caps, u
     } else if( p.resolved==Backend::SCALAR ) {
         p.ntt_note = "the scalar back end runs HEXL's NTT (design_kernels 6.1)";
     }
-    p.fwd = FwdMode::CANON;
-    p.mac = MacPath::HELPER;
+    // R4-2b: the MAC of every layer type, with the forward mode of each decomposition's consumer
+    p.mac = plan_mac(p.resolved, caps, Q, N, shape, p.ntt);
 
-    // every bound of design_kernels 7 at this Q (and this shape for the sums)
+    // every bound of design_kernels 7 at this Q (and this shape for the sums); the blocks' bounds are the MAC
+    // plan's (MacPlan::line)
     const uint64_t D  = std::max<size_t>(shape.L_acc, 1);
     const uint64_t La = std::max<size_t>(shape.L_aut, 1);
     const uint64_t K  = std::max<size_t>(shape.K, 1);
-    const uint64_t KD = K*D;
     auto add = [&](const std::string& what, const std::string& ineq, bool holds, const std::string& otherwise = "") {
         p.verdicts.push_back({ what, ineq, holds, otherwise });
     };
@@ -433,11 +433,6 @@ Plan make_plan(Backend requested, const std::string& source, const Caps& caps, u
     add("NTT U32 inverse", p.inv_u32.ok ? "2bQ<2^32 every stage, " + std::to_string(p.inv_u32.reductions()) + " reduction"
                                           + (p.inv_u32.reductions()==1 ? "" : "s") + " (" + p.inv_u32.stages() + ")"
                                         : p.inv_u32.refused, p.inv_u32.ok);
-    add("MAC IFMA52 (S3b)", "Q^2<2^52 (TWO_Q 2Q^2 " + yes(bounds::mac_ifma52_ok(Q, 2)) + ", RAW 21Q^2 "
-                            + yes(bounds::mac_ifma52_ok(Q, bounds::kFwdRawBound)) + ")", bounds::mac_ifma52_ok(Q, 1));
-    add("MAC U32 (S3b)", "KD(Q-1)^2+Q<2^62, KD=" + std::to_string(KD) + " (at most " + num(bounds::max_sum_terms(Q, 1)) + ")",
-        bounds::mac_u32_operands_ok(Q, 1) && bounds::sum_ok(KD, Q, 1));
-    if( shape.k0_derived ) add("derived K_0 block (S3b)", "Q+2(K-1)DQ^2<2^62", bounds::derived_kc_ok(K, D, Q, 1));
 
     // the reference path (helper.h and the P2 layers: the MAC of every back end in S3a; design_presets 3.5):
     // a bound that fails selects a fallback (said after NO), or the stage refuses to run
@@ -478,13 +473,13 @@ std::string Plan::line() const
         if( !ntt_note.empty() ) s += " (" + ntt_note + ")";
     } else {
         const InvPlan& inv = ntt==NttEngine::IFMA52 ? inv_ifma52 : inv_u32;
-        s += std::string(name(ntt)) + " engine (HEXL's tables, no per-stage correction): forward " + name(fwd) + ", inverse "
+        s += std::string(name(ntt)) + " engine (HEXL's tables, no per-stage correction): forward output mode per consumer (MAC), inverse "
            + std::to_string(inv.reductions()) + " sum-path reduction" + (inv.reductions()==1 ? "" : "s");
         if( inv.reductions() ) s += " (" + inv.stages() + ")";
     }
     s += "; U32 inverse plan: ";
     s += inv_u32.ok ? std::to_string(inv_u32.reductions()) + " (" + inv_u32.stages() + ")" : "refused";
-    s += " | MAC helper.h (u32 products, LazyReducer)";
+    s += " | " + mac.line(shape.K>1, shape.k0_derived);
     char head[96];
     snprintf(head, sizeof(head), " | bounds at Q=%llu (%s), D=%zu, K=%zu: ", static_cast<unsigned long long>(Q), log2s(Q).c_str(),
              shape.L_acc, shape.K);
@@ -798,6 +793,179 @@ void KeyPanel::pack(const uint64_t* const* rows, size_t nkeys, size_t D, uint64_
     w_.swap(w);
     keys_ = nkeys;
     D_ = D;
+}
+
+
+//---------------------------
+//   R4-2b: the MAC plan of a ring
+//---------------------------
+
+const char* name(MacLayer l)
+{
+    switch( l ) {
+        case MacLayer::P2_FIRST:          return "P2 layer 0";
+        case MacLayer::P2_FIRST_DERIVED:  return "P2 layer 0 (K_0 derived)";
+        case MacLayer::P2_MIDDLE:         return "P2 layers m>=1";
+        case MacLayer::P2_MIDDLE_DERIVED: return "P2 layers m>=1 (K_0 derived)";
+        case MacLayer::SINGLE_NONE:       return "ksk_aut steps";
+        case MacLayer::SINGLE_ADD:        return "CMux steps";
+        case MacLayer::SINGLE_MUL:        return "sign step";
+    }
+    return "?";
+}
+
+namespace {
+
+// the reduction of a block set and the moduli it takes ("" if Q is one of them); the sums' input bound is
+// the set's sum_bits (block_verdicts)
+std::string reduction_refusal(const BlockSet& b, uint64_t Q)
+{
+    if( b.arith==MacArith::SCALAR ) return bounds::lazy_reducer_ok(Q) ? "" : "the scalar reduction: 2^11 < Q < 2^31 fails";
+    if( b.sum_bits>=63 )            return bounds::split52_ok(Q) ? "" : "Split52: Q < 2^39 fails";
+    return bounds::doublemullo_ok(Q) ? "" : "DoubleMullo: 3*2^10 < Q < 2^31 fails";
+}
+
+bool is_p2(MacLayer l) { return static_cast<unsigned>(l)<=static_cast<unsigned>(MacLayer::P2_MIDDLE_DERIVED); }
+
+BlockKind kind_of(MacLayer l)
+{
+    if( l==MacLayer::P2_FIRST || l==MacLayer::P2_FIRST_DERIVED ) return BlockKind::SPLIT;
+    return is_p2(l) ? BlockKind::SCATTER : BlockKind::SINGLE;
+}
+
+}  // namespace
+
+MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const Shape& shape, NttEngine ntt)
+{
+    MacPlan m;
+    m.backend = resolved;
+    m.Q = Q;
+    m.ntt = ntt;
+    if( Q>=2 ) m.red = make_red_data(Q);
+    // the block sets of the back end that this CPU and this binary run, in the order they are tried
+    std::vector<const BlockSet*> sets;
+    auto take = [&](Backend b, MacArith a, bool runs) {
+        if( !runs ) return;
+        if( const BlockSet* s = block_set(b, a) ) sets.push_back(s);
+    };
+    switch( resolved ) {
+        case Backend::IFMA:
+            take(Backend::IFMA, MacArith::IFMA52, caps.hw_ifma() && caps.built_ifma);
+            take(Backend::IFMA, MacArith::U32, caps.hw_ifma() && caps.built_ifma);
+            break;
+        case Backend::AVX512: take(Backend::AVX512, MacArith::U32, caps.hw_avx512() && caps.built_avx512); break;
+        case Backend::SCALAR: take(Backend::SCALAR, MacArith::SCALAR, true); break;
+        default: break;
+    }
+    // the forward output modes of the engine that decomposes, laziest first, with the digit rows' bound A in
+    // units of Q: the kernel engines' RAW (21), TWO_Q (2), CANON; HEXL's forward has output factors 4 and 1 only
+    struct Mode { FwdMode f; uint64_t A; };
+    std::vector<Mode> modes;
+    if( ntt==NttEngine::HEXL ) modes = { { FwdMode::RAW, 4 }, { FwdMode::CANON, 1 } };
+    else                       modes = { { FwdMode::RAW, bounds::kFwdRawBound }, { FwdMode::TWO_Q, 2 }, { FwdMode::CANON, 1 } };
+    const size_t L_single = std::max(shape.L_acc, shape.L_aut);
+
+    for( unsigned i=0; i<kMacLayers; i++ ) {
+        const MacLayer l = static_cast<MacLayer>(i);
+        MacStep& st = m.step[i];
+        BlockShape b;
+        b.kind = kind_of(l);
+        if( is_p2(l) ) {
+            b.K = 4;
+            b.D = shape.L_acc;
+            b.derived = l==MacLayer::P2_FIRST_DERIVED || l==MacLayer::P2_MIDDLE_DERIVED;
+            b.seams = true;   // every P2 layer may run split pieces (threads, the [threads] tests): p2_fixup's sums too
+        } else {
+            b.K = 1;
+            b.D = L_single;
+            b.extra = static_cast<SingleExtra>(i - static_cast<unsigned>(MacLayer::SINGLE_NONE));
+            b.seams = false;
+        }
+        st.D = b.D;
+        if( resolved==Backend::HEXL ) { st.why = "the hexl back end"; continue; }
+        if( N!=kNttN ) { st.why = "N = " + std::to_string(N) + ": the blocks serve the accumulator ring N = 1024 only"; continue; }
+        if( b.D<1 || b.D>kMaxGenericD ) {
+            st.why = "D = " + std::to_string(b.D) + " operand rows per source: the blocks take 1.." + std::to_string(kMaxGenericD);
+            continue;
+        }
+        if( is_p2(l) && !shape.aut_reversal ) {
+            st.why = "the automorphism is not the reversal of the slots (NttTables::aut_is_reversal): the lane-reversed reads of "
+                     "the wrapped sources do not apply";
+            continue;
+        }
+        if( sets.empty() ) { st.why = "no block set of the " + std::string(name(resolved)) + " back end runs here"; continue; }
+        std::string refusals;   // the most permissive form (CANON digit rows) of each set that fails
+        for( const BlockSet* s : sets ) {
+            const std::string rr = reduction_refusal(*s, Q);
+            if( !rr.empty() ) { refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + rr; continue; }
+            std::string last;
+            for( const Mode& md : modes ) {
+                b.A = md.A;
+                last = block_refusal(s->arith, s->sum_bits, Q, b);
+                if( !last.empty() ) continue;
+                st.path = MacPath::BLOCKED;
+                st.set = s;
+                st.fwd = md.f;
+                st.A = md.A;
+                st.kc = block_kc(Q, b);
+                st.generic = generic_d(b.D);
+                st.verdicts = block_verdicts(s->arith, s->sum_bits, Q, b);
+                break;
+            }
+            if( st.path==MacPath::BLOCKED ) break;
+            refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + last;
+            for( const Verdict& v : block_verdicts(s->arith, s->sum_bits, Q, b) ) if( !v.holds ) st.verdicts.push_back(v);
+        }
+        if( st.path!=MacPath::BLOCKED ) st.why = "every block refused: " + refusals;
+    }
+    return m;
+}
+
+std::string MacPlan::line(bool p2_build, bool derived_build) const
+{
+    if( backend==Backend::HEXL ) return "MAC helper.h (u32 products, LazyReducer): the reference bodies of every layer type";
+    // the build's layer types first (with every verdict), then the other K_0 form of the P2 layers (the tests')
+    std::vector<MacLayer> full, brief;
+    if( p2_build ) {
+        full.push_back(p2(true, derived_build));
+        full.push_back(p2(false, derived_build));
+    }
+    full.push_back(MacLayer::SINGLE_ADD);
+    full.push_back(MacLayer::SINGLE_NONE);
+    full.push_back(MacLayer::SINGLE_MUL);
+    for( bool d : { false, true } ) {
+        for( bool f : { true, false } ) {
+            const MacLayer l = p2(f, d);
+            if( std::find(full.begin(), full.end(), l)==full.end() ) brief.push_back(l);
+        }
+    }
+    auto step_text = [&](MacLayer l) {
+        const MacStep& st = at(l);
+        std::string t = std::string(name(l)) + ": ";
+        if( st.path!=MacPath::BLOCKED ) return t + "reference body (" + st.why + ")";
+        t += std::string(name(kind_of(l))) + " blocks " + st.set->name + ", keys " + (is_p2(l) ? "u32 panels" : "8-byte rows")
+           + ", digit rows " + name(st.fwd) + " (below " + std::to_string(st.A) + "Q)";
+        if( st.kc ) t += ", KC=(K-1)DAQ^2=" + num(st.kc);
+        if( st.generic ) t += ", WARNING: D=" + std::to_string(st.D) + " runs the generic runtime-D body (correct, slower)";
+        return t;
+    };
+    std::string s = "MAC per layer type: ";
+    for( size_t i=0; i<full.size(); i++ ) s += (i ? "; " : "") + step_text(full[i]);
+    s += "; tests only: ";
+    for( size_t i=0; i<brief.size(); i++ ) s += (i ? "; " : "") + step_text(brief[i]);
+    s += "; S=" + std::to_string(kBlockS) + " sources per block, pieces aligned to min(4,M) sources (par::layer_align(4,K,M)), "
+         "wrapped sources read lane-reversed (row 0 copied)";
+    s += " | MAC bounds:";
+    for( MacLayer l : full ) {
+        const MacStep& st = at(l);
+        if( st.verdicts.empty() ) continue;
+        s += std::string(" ") + name(l) + ":";
+        for( size_t i=0; i<st.verdicts.size(); i++ ) {
+            s += std::string(i ? ";" : "") + " " + st.verdicts[i].what + " " + st.verdicts[i].inequality + " " + yes(st.verdicts[i].holds);
+        }
+        s += ".";
+    }
+    return s;
 }
 
 }  // namespace kern

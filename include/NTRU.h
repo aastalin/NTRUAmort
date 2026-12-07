@@ -44,13 +44,48 @@ struct alignas(64) ThreadWs {
     intel::hexl::AlignedVector64<uint64_t> coeff, t, dig, D, m, R, KS;
     intel::hexl::AlignedVector64<uint64_t> p2;   // P2 layer rows: (3K + L) N for K one-hot keys
     intel::hexl::AlignedVector64<uint64_t> ks;   // external key switch: gather row, accumulator, l_q digit rows ((l_q + 2) n, at q_ks)
+    intel::hexl::AlignedVector64<uint64_t> blk;  // R4-2b: the rows of the blocked MAC (BlkRows; empty where no plan runs a block)
+    size_t blk_fwd = 0;                          // R4-2b: the digit rows per source blk was laid out for
     Poly fin;                                    // finalize: one accumulator in the coefficient domain (N at Q)
 
     ThreadWs() : fin(N, Q) {}
     size_t bytes() const {
-        size_t w = coeff.size() + t.size() + dig.size() + D.size() + m.size() + R.size() + KS.size() + p2.size() + ks.size();
+        size_t w = coeff.size() + t.size() + dig.size() + D.size() + m.size() + R.size() + KS.size() + p2.size() + ks.size() + blk.size();
         return (w + fin.size())*sizeof(uint64_t);
     }
+};
+
+// R4-2b: the rows of the blocked MAC in ThreadWs::blk (include/kernels/abi.h, the blocks' contract), sized serially by
+// AmortizedScheme::prepare_blk() only where a ring's MAC plan runs a blocked path (so hexl's workspaces, and the report's
+// "context: workspaces" line, stay as they were). Rows of the accumulator ring (kNttN words, the blocks' ring), 64-byte
+// aligned. The fixed rows come first, each followed by 8 words of padding, so that consecutive rows sit 64 bytes apart
+// mod 4096: the rows one block reads and writes together are at distinct offsets mod 4096 (4K aliasing between the
+// stores of a slot vector and the loads of the next ones; S3a timing F-T7). The rows a block stores into come first
+// (carry, head, the row-0 copies; the KS outputs of a ksk_aut step), then the rows it only reads (monomials; the single
+// steps' R, D and m rows), then the digit rows of the S sources: source s's F rows are contiguous (the decomposition
+// writes N-word rows), each source's set 64 bytes further mod 4096 than the one before. The P2 layers and the single
+// steps never run at the same time on one workspace: they share the fixed rows.
+struct BlkRows {
+    static constexpr size_t kS = kern::kBlockS;          // sources per block (K = 4 layers and single blocks)
+    static constexpr size_t kR = 3;                      // carry / head / row-0 rows: K - 1 for K = 4 (layer 0 uses U - 1 = 1 of each)
+    static constexpr size_t kN = kern::kNttN;
+    static constexpr size_t kPad = 8;                    // words: a 64-byte stagger
+    static constexpr size_t kStride = kN + kPad;         // words per fixed row
+    static constexpr size_t kFixed = 3*kR + 2*kS;        // fixed rows (17)
+    // P2 layers
+    static constexpr size_t carry(size_t u) { return u; }
+    static constexpr size_t head(size_t u)  { return kR + u; }
+    static constexpr size_t row0(size_t u)  { return 2*kR + u; }
+    static constexpr size_t mono(size_t i)  { return 3*kR + i; }        // i < 2S: source s's X^a (2s) and X^-a (2s+1)
+    // single steps
+    static constexpr size_t ks(size_t s)    { return s; }               // KS outputs of a ksk_aut step
+    static constexpr size_t r(size_t s)     { return kS + s; }          // automorphisms of accumulator rows
+    static constexpr size_t d(size_t s)     { return 2*kS + s; }        // D rows (the inputs of the decompositions)
+    static constexpr size_t m(size_t s)     { return 3*kS + s; }        // NTT(X^a) of the sign step
+    static constexpr size_t words(size_t F) { return kFixed*kStride + kS*(F*kN + kPad); }
+    static uint64_t* row(ThreadWs& w, size_t i) { return w.blk.data() + i*kStride; }
+    // the w.blk_fwd digit rows of source s (N-word rows, contiguous)
+    static uint64_t* dig(ThreadWs& w, size_t s) { return w.blk.data() + kFixed*kStride + s*(w.blk_fwd*kN + kPad); }
 };
 
 struct BootContext {
@@ -197,6 +232,11 @@ inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& r
 // layer call (serially, before the layer's region); the [p4b-bounds] tests build one at another
 // modulus and gadget, and the same layer code runs there. A ring only points to objects that outlive
 // the call.
+// R4-2b: the ring's MAC plan (kern::MacPlan: per layer type the blocks or the reference body, and the forward
+// mode of each decomposition's consumer) sits next to the engine and the reference plan: the scheme's (acc_ring()
+// points to kplan.mac), or a test's for another back end over the same keys; null (the tests' rings at other
+// moduli) runs the reference body of every layer type. The CMux layers at a ring also take g_aut, the gadget of
+// their ksk_aut step (null: g).
 struct AccRing {
     uint64_t Q = 0;
     helper::LazyReducer red;
@@ -205,6 +245,16 @@ struct AccRing {
     intel::hexl::NTT* hexl = nullptr;             // HEXL's NTT at Q (ComputeForward/Inverse are not const in HEXL)
     const kern::AccNtt* eng = nullptr;            // the kernel plan's NTT engine at Q (null: HEXL's)
     kern::RefPlan ref;                            // kern::plan_reference(Q, g->L, ...)
+    const kern::MacPlan* mac = nullptr;           // R4-2b: the MAC plan (null: the reference bodies)
+    const helper::Gadget* g_aut = nullptr;        // R4-2b: the ksk_aut gadget of the CMux layers at this ring (null: g)
+
+    const helper::Gadget& aut_gadget() const { return g_aut ? *g_aut : *g; }
+    // the blocked step of a layer type for a gadget of L digits, or null (the reference body runs)
+    const kern::MacStep* blocked(kern::MacLayer l, size_t L) const {
+        if( !mac || !mac->blocked(l) ) return nullptr;
+        const kern::MacStep& s = mac->at(l);
+        return L>=1 && L<=s.D ? &s : nullptr;
+    }
 };
 
 
@@ -360,6 +410,18 @@ public:
     struct P2Layer {
         std::array<std::vector<Poly>, 4> onehot;   // EncV([digit == v])
         std::array<std::vector<Poly>, 4> merged;   // (e + g [digit == v] f_Q(X^-1)) / f_Q; empty where unused
+        // R4-2b: K_0 derived (not stored: onehot[0] empty); explicit, because released Poly keys are empty too
+        bool k0_derived = false;
+        // R4-2b: the same keys as 32-bit panels (kern::KeyPanel, design_kernels 5.3), what the blocks read: the
+        // one-hot keys v = v0..3 (v0 = 1 with K_0 derived) and the merged keys v = 1..3 (layer 0: 2..3), L rows each.
+        // Packed by pack_p2_layer() where the plan runs the layer's type blocked (and by tests).
+        kern::KeyPanel onehot_p, merged_p;
+        // R4-2b: the Poly keys were released after packing (gen_bs_key_p2, when the plan runs every P2 layer type
+        // blocked and keep_poly_keys is off): only the panels remain; the reference bodies refuse such a layer
+        bool poly_released = false;
+        bool has_panels() const { return !onehot_p.empty() && !merged_p.empty(); }
+        size_t poly_bytes() const;    // the bytes of the Poly keys' NTT rows
+        size_t panel_bytes() const { return onehot_p.bytes() + merged_p.bytes(); }
     };
 
     /* P3-C: test vector of a lookup table L: Z_p -> Z_p (messages with a padding bit) */
@@ -410,8 +472,10 @@ private:
        set_kernels(), gen_gadget_matrix()) and only read afterwards: any thread may call the engine. */
     kern::Plan kplan;
     std::unique_ptr<kern::AccNtt> acc_ntt;
-    void apply_kernels(kern::Backend b, const std::string& source);
-    kern::Shape kernel_shape() const;   // the gadgets (the build's widths before gen_gadget_matrix())
+    void apply_kernels(kern::Backend b, const std::string& source, const kern::Caps& caps);
+    kern::Shape kernel_shape() const;   // the gadgets (the build's widths before gen_gadget_matrix()), the NTT tables
+    /* R4-2b: keep the Poly keys of the P2 layers after packing their panels (set_keep_poly_keys(); tests) */
+    bool keep_poly_keys_ = false;
 
     /* R4-5: serial set-up of a context, before a stage runs (sizes only grow) */
     void check_acc_config(const helper::Gadget& g) const;                        // configuration checks before any region (R6)
@@ -419,7 +483,10 @@ private:
     // reducer, tables, engines and plan are for its modulus and gadget
     static void check_ring(const AccRing& ring, const char* who);
     void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
-    void prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g) const;   // P2 layer rows of every thread (g: the ring's gadget)
+    // P2 layer rows of every thread (g: the ring's gadget): the reference bodies' rows, or (blocked, R4-2b) the blocks' rows
+    void prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g, bool blocked = false) const;
+    // R4-2b: every thread's rows of the blocked MAC (BlkRows) for F digit rows per source (sizes only grow)
+    void prepare_blk(BootContext& ctx, size_t F) const;
     void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
     // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
@@ -440,11 +507,38 @@ private:
     // engine_Q, acc_ntt and Q; a test ring's own)
     static void decompose_at(intel::hexl::NTT& hexl, const kern::AccNtt* eng, uint64_t mod, const uint64_t* d_hat,
                              const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out, kern::FwdMode mode);
-    // decompose_ntt(w, src, g) of the P2 layers at a ring: its gadget's digit rows 1..L-1 into w.dig (CANON)
-    static void decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src);
-    // ep_ntt(w, ...) at a ring, with the ring's gadget, engines and reducer (the sign step of sign_rotate_rows)
-    void ep_ring(const AccRing& ring, ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key,
-                 const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b);
+    // decompose_ntt(w, src, g) at a ring: the digit rows 1..L-1 of its gadget (or of g) into dig_out (g.fwd() rows), in the
+    // forward output mode of their consumer (R4-2b: the plan's mode of a blocked layer type; CANON for the reference bodies)
+    static void decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src, uint64_t* dig_out, kern::FwdMode mode);
+    static void decompose_ring(const AccRing& ring, const helper::Gadget& g, ThreadWs& w, const uint64_t* src, uint64_t* dig_out,
+                               kern::FwdMode mode);
+    // ep_ntt(w, ...) at a ring with the gadget g (the ring's, or its g_aut), the ring's engines and reducer (the sign step of
+    // sign_rotate_rows, the CMux steps of cmux_layer_rows); R4-2b: one single block where the ring's plan runs the step blocked
+    void ep_ring(const AccRing& ring, const helper::Gadget& g, ThreadWs& w, uint64_t* out, const uint64_t* d_hat,
+                 const std::vector<Poly>& key, const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b);
+
+    /* R4-2b: the blocked bodies (src/P2.cpp, src/NTRU.cpp): the reference bodies' outputs bit for bit (abi.h contract).
+       The entries of one layer call (one per block mode or remainder S), looked up serially before its region. */
+    struct LayerBlocks {
+        const kern::MacStep* st = nullptr;
+        kern::ScatterFn scatter[kern::kBlockModes] = {};
+        kern::SplitFn split[kern::kBlockModes] = {};
+        kern::SingleFn single[kern::kMaxBlockS] = {};   // S = 1..4
+    };
+    static LayerBlocks p2_blocks(const kern::MacStep& st, bool first, bool derived, size_t L);
+    static LayerBlocks single_blocks(const kern::MacStep& st, kern::SingleExtra e, size_t L);
+    // P2 pieces as blocks of S = 4 sources (plan 3.6: FIRST ... MIDDLE ... LAST, LAST_TAIL or a MIDDLE whose carry-out is the tail)
+    template <size_t K>
+    void p2_first_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
+                         const par::Piece& pc, const LayerBlocks& lb);
+    template <size_t K>
+    void p2_mid_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+                       const par::Piece& pc, const LayerBlocks& lb);
+    // the rows k_b..k_e of the sign step / j_b..j_e of a CMux layer in single blocks of up to S rows (remainders S = 1..3)
+    void sign_rotate_blocks(const AccRing& ring, ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
+                            size_t k_b, size_t k_e, const LayerBlocks& lb);
+    void cmux_layer_blocks(const AccRing& ring, ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot, const std::vector<Poly>& bsk,
+                           const std::vector<Poly>& ksk, size_t j_b, size_t j_e, const LayerBlocks& lb_aut, const LayerBlocks& lb_cmux);
 
     /* R4-5: reference oracles (src/P2_ref.cpp): the 7010691 bodies with a workspace of their own */
     struct RefWs;
@@ -516,6 +610,29 @@ public:
     void set_kernels(kern::Backend b);
     const kern::Plan& kernel_plan() const { return kplan; }
     const kern::AccNtt* acc_engine() const { return acc_ntt.get(); }   // null: HEXL's NTT
+
+    /* R4-2b: the blocked MAC (the plan's MacPlan per layer type; the blocks' contract: include/kernels/abi.h) */
+    // keep the P2 layers' Poly keys after their panels are packed: before gen_bs_key_p2() (tests: the reference bodies,
+    // the P2_ref oracles and rebind_kernels_for_test() need them). Off by default: gen_bs_key_p2() then releases each
+    // layer's Poly keys right after packing it, where the plan runs every P2 layer type of the build blocked.
+    void set_keep_poly_keys(bool on);
+    bool keep_poly_keys() const { return keep_poly_keys_; }
+    // the keys of a P2 layer (layer 0: merged keys v = 2..3, else 1..3) as u32 panels, from its Poly keys (L rows each, every
+    // word < mod: checked); replaces its panels
+    static void pack_p2_layer(P2Layer& key, size_t layer, uint64_t mod);
+    // tests only: re-plan the kernels for back end b after key generation (set_kernels() refuses then), with the CPU's
+    // capabilities caps (default: kern::detect()): a new plan and NTT engine, and the panels of every P2 layer packed from
+    // its kept Poly keys where the new plan runs its type blocked (a layer whose Poly keys were released keeps its
+    // panels; one the new plan runs on the reference body needs its Poly keys: throws otherwise)
+    void rebind_kernels_for_test(kern::Backend b, const kern::Caps* caps = nullptr);
+    // the plan of back end b on a CPU with caps for this scheme's ring (tests: one AccRing per back end over the same keys)
+    kern::Plan kernel_plan_for(kern::Backend b, const kern::Caps& caps, const std::string& source) const;
+    // plan 3.5: the operand rows of a MAC into a: exact gadgets the source and the digit rows 1..L-1 (P0-A folding; dig holds
+    // g.fwd() rows); returns their number, L
+    static size_t mac_operands(const uint64_t* src, const helper::Gadget& g, const uint64_t* dig, const uint64_t** a);
+    // the P2 keys as stored: the layers' Poly keys (NTT rows), their panels, the odd layer's Poly keys (8-byte words)
+    struct P2KeyBytes { size_t poly = 0, panels = 0, last = 0; };
+    P2KeyBytes p2_key_bytes() const;
     // plan 3.5: 1 INTT of d_hat + g.fwd() forward NTTs: the digit rows j0..L-1 of g^{-1}(INTT(d_hat))
     // (g.fwd() rows of N words) into dig_out, forward-transformed in output mode `mode` (S3a: always
     // CANON), with w's coefficient and scratch rows. The NTTs run on the plan's engine (HEXL's when
@@ -562,8 +679,12 @@ public:
     void cmux_layer_ntt(const uint64_t* acc, uint64_t* buf, size_t rot,
                         const std::vector<Poly>& bsk, const std::vector<Poly>& ksk) { cmux_layer_ntt(ctx0, acc, buf, rot, bsk, ksk); }
     void cmux_layer_ntt(BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
+                        const std::vector<Poly>& bsk, const std::vector<Poly>& ksk) { cmux_layer_ntt(acc_ring(), ctx, acc, buf, rot, bsk, ksk); }
+    // R4-2b: a CMux layer at a ring (the scheme's acc_ring(), or a test's for another back end: its gadget for the CMux
+    // steps, its g_aut for the ksk_aut steps): single blocks where the ring's plan runs those steps blocked
+    void cmux_layer_ntt(const AccRing& ring, BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                         const std::vector<Poly>& bsk, const std::vector<Poly>& ksk);
-    void cmux_layer_rows(ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
+    void cmux_layer_rows(const AccRing& ring, ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
                          const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e);
 
     /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys */
