@@ -959,7 +959,12 @@ void benchmark_amortized_bootstrapping()
     if( ep_ks )    printf("  %-18s | %12lu\n", "  - extKS (l_q)", ep_ks);
     printf("  %-18s | %12.4f\n", "Amortized / slot", (double)ep_total/(double)n);
     prof::print_report(t_bs, static_cast<double>(n*iter),
-                       static_cast<double>(scheme.get_ep_count_sign()+scheme.get_ep_count_mpmul()), N, Q, n, q);
+                       static_cast<double>(scheme.get_ep_count_sign()+scheme.get_ep_count_mpmul()), N, Q, n, q,
+#if defined(LEGACY_BOOTSTRAP)
+                       nullptr);   // the original blind rotation uses no kernel
+#else
+                       scheme.acc_engine());
+#endif
 #endif
 
     printf("%s%s%s\n", BOLD_CYAN, LINE, RESET);

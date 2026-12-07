@@ -12,6 +12,7 @@
 #include <chrono>
 #include <hexl/hexl.hpp>
 #include "Profile.h"
+#include "kernels/Kernels.h"
 
 namespace prof {
 
@@ -32,10 +33,12 @@ inline const char* hexl_ntt_path(uint64_t mod) {
     return "native radix-2 (no AVX512)";
 }
 
-// Average time of one forward / inverse NTT of the given size (microseconds).
+// Average time of one forward / inverse NTT of the given size (microseconds). R4-2: on 64-byte aligned
+// rows, like the bootstrap's workspace and accumulator rows (std::vector rows before: HEXL's NTT is
+// x1.18-1.20 slower at some misalignments, R4-5), so that it compares with the kernel engine's line.
 inline void bench_hexl_ntt(size_t degree, uint64_t mod, size_t iters, double& fwd_us, double& inv_us) {
     intel::hexl::NTT engine(degree, mod);
-    std::vector<uint64_t> a(degree), b(degree);
+    intel::hexl::AlignedVector64<uint64_t> a(degree), b(degree);
     std::mt19937_64 gen(12345);
     for( auto& x : a ) x = gen() % mod;
 
@@ -51,12 +54,33 @@ inline void bench_hexl_ntt(size_t degree, uint64_t mod, size_t iters, double& fw
     inv_us = std::chrono::duration<double, std::micro>(t2-t1).count() / static_cast<double>(iters);
 }
 
+// R4-2: the same for the kernel plan's NTT engine of the accumulator ring (aligned rows, canonical output)
+inline void bench_acc_ntt(const kern::AccNtt& e, size_t iters, double& fwd_us, double& inv_us) {
+    const size_t degree = kern::kNttN;
+    const uint64_t mod = e.modulus();
+    intel::hexl::AlignedVector64<uint64_t> a(degree), b(degree);
+    std::mt19937_64 gen(12345);
+    for( auto& x : a ) x = gen() % mod;
+
+    for( int i=0; i<200; i++ ) e.forward(b.data(), a.data());   // warm-up
+
+    auto t0 = std::chrono::steady_clock::now();
+    for( size_t i=0; i<iters; i++ ) e.forward(b.data(), a.data());
+    auto t1 = std::chrono::steady_clock::now();
+    for( size_t i=0; i<iters; i++ ) e.inverse(a.data(), b.data());
+    auto t2 = std::chrono::steady_clock::now();
+
+    fwd_us = std::chrono::duration<double, std::micro>(t1-t0).count() / static_cast<double>(iters);
+    inv_us = std::chrono::duration<double, std::micro>(t2-t1).count() / static_cast<double>(iters);
+}
+
 // Print the counters collected since the last prof::reset().
 //   t_bs_us : wall-clock time of the measured bootstraps (microseconds)
 //   slots   : number of messages they produced (n * iterations)
 //   eps_main: number of accumulator external products (sign + CMux) in that time
+// acc_engine: the accumulator ring's kernel engine of the run (R4-2; null: HEXL's NTT runs)
 inline void print_report(double t_bs_us, double slots, double eps_main,
-                         size_t N, uint64_t Q, size_t n, uint64_t q)
+                         size_t N, uint64_t Q, size_t n, uint64_t q, const kern::AccNtt* acc_engine = nullptr)
 {
     const double tpu = ticks_per_us();
 
@@ -126,6 +150,13 @@ inline void print_report(double t_bs_us, double slots, double eps_main,
     bench_hexl_ntt(N, Q, 20000, fwd_us, inv_us);
     printf("  HEXL NTT (N=%zu, Q=%lu): forward %.3f us, inverse %.3f us, path %s\n",
            N, Q, fwd_us, inv_us, hexl_ntt_path(Q));
+    if( acc_engine ) {
+        bench_acc_ntt(*acc_engine, 20000, fwd_us, inv_us);
+        printf("  kernel NTT (%s engine, N=%zu, Q=%lu): forward %.3f us, inverse %.3f us (the accumulator ring's NTT in this run)\n",
+               kern::name(acc_engine->arith()), N, Q, fwd_us, inv_us);
+    } else {
+        printf("  kernel NTT: none (the accumulator ring's NTT in this run is HEXL's)\n");
+    }
     bench_hexl_ntt(n, q, 2000, fwd_us, inv_us);
     printf("  HEXL NTT (n=%zu, q=%lu): forward %.3f us, inverse %.3f us, path %s\n",
            n, q, fwd_us, inv_us, hexl_ntt_path(q));
