@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <tuple>
@@ -1977,6 +1979,493 @@ inline void test_threads_exceptions(AmortizedScheme& scheme)
 }
 
 //---------------------------
+//   R4-2: kernels (include/kernels/Kernels.h). Every back end the hardware runs is tested, whatever
+//   NTRU_KERNELS or HEXL_DISABLE_* say (they choose the scheme's back end, not what is tested here).
+//---------------------------
+
+namespace kt {
+
+using u128 = unsigned __int128;
+
+// An independent model of the NTT engines (design_kernels 4.2, 4.3), written from the design and not
+// from include/kernels/impl.h: HEXL's network on HEXL's tables, Shoup products with beta-bit quotients
+// (q = floor(floor(w 2^beta / Q) y / 2^beta), T = w y - q Q), the forward without any correction, the
+// inverse with a reduction planner of its own. Its raw outputs equal the engine's bit for bit, so the
+// largest values it records are the ones the engine meets: the planner's stage bounds are checked
+// against them.
+struct NttModel {
+    static constexpr size_t kN = 1024;
+    uint64_t Q;
+    unsigned beta;
+    std::vector<uint64_t> W, V;
+    uint64_t R;                                  // floor(2^beta / Q)
+    // the model's own inverse plan: b_s, c_s (units of Q), reductions, or refused
+    bool plan_ok = true;
+    uint32_t reduce = 0;
+    uint64_t b[10] = {}, c[10] = {};
+    // the largest values met
+    uint64_t fwd_val[11] = {};                   // after forward stage s (0: the input)
+    uint64_t fwd_mult[10] = {};                  // multiplicand of forward stage s
+    uint64_t inv_in[10] = {};                    // a value entering inverse stage s
+    uint64_t inv_mult[10] = {};                  // X - Y + c Q of inverse stage s
+    uint64_t inv_sum[10] = {};                   // X + Y of inverse stage s (before a reduction)
+    bool overflow = false;                       // a multiplicand or a Barrett input reached 2^beta
+
+    NttModel(const intel::hexl::NTT& h, unsigned beta_)
+        : Q(h.GetModulus()), beta(beta_), W(h.GetRootOfUnityPowers().begin(), h.GetRootOfUnityPowers().end()),
+          V(h.GetInvRootOfUnityPowers().begin(), h.GetInvRootOfUnityPowers().end()),
+          R(static_cast<uint64_t>((u128(1) << beta) / Q))
+    {
+        // design_kernels 4.3: b_0 = 1, b_{s+1} = max(2 b_s, 2); reduce the sum path after stage s when
+        // stage s+1 would break 2 c Q < 2^beta or 2 b Q < 2^beta (c = the power of two >= b)
+        auto c_of = [](uint64_t x) { uint64_t r = 1; while( r<x ) r *= 2; return r; };
+        auto fits = [&](uint64_t bb) { return u128(2)*c_of(bb)*Q < (u128(1) << beta) && u128(2)*bb*Q < (u128(1) << beta); };
+        uint64_t bb = 1;
+        for( unsigned s=0; s<10; s++ ) {
+            if( !fits(bb) ) { plan_ok = false; return; }
+            b[s] = bb;
+            c[s] = c_of(bb);
+            uint64_t nb = std::max<uint64_t>(2*bb, 2);
+            if( s<9 && !fits(nb) ) { reduce |= 1u << s; nb = 2; }
+            bb = nb;
+        }
+    }
+    uint64_t mul(uint64_t y, uint64_t w) {
+        if( y>>beta ) overflow = true;
+        const uint64_t wp = static_cast<uint64_t>((u128(w) << beta) / Q);
+        const uint64_t qq = static_cast<uint64_t>((u128(wp)*y) >> beta);
+        return static_cast<uint64_t>(u128(w)*y - u128(qq)*Q);
+    }
+    uint64_t barrett(uint64_t x) {
+        if( x>>beta ) overflow = true;
+        return x - static_cast<uint64_t>((u128(x)*R) >> beta)*Q;
+    }
+    // mode 0 / 1 / 2: CANON / TWO_Q / RAW
+    void forward(uint64_t* a, int mode) {
+        for( size_t k=0; k<kN; k++ ) fwd_val[0] = std::max(fwd_val[0], a[k]);
+        unsigned s = 0;
+        for( size_t m=1, t=kN/2; m<kN; m*=2, t/=2, s++ ) {
+            for( size_t i=0; i<m; i++ ) {
+                const uint64_t w = W[m+i];
+                for( size_t j=2*i*t; j<2*i*t+t; j++ ) {
+                    const uint64_t X = a[j], Y = a[j+t];
+                    fwd_mult[s] = std::max(fwd_mult[s], Y);
+                    const uint64_t T = mul(Y, w);
+                    a[j] = X + T;
+                    a[j+t] = X + 2*Q - T;
+                }
+            }
+            for( size_t k=0; k<kN; k++ ) fwd_val[s+1] = std::max(fwd_val[s+1], a[k]);
+        }
+        if( mode<2 ) {
+            for( size_t k=0; k<kN; k++ ) {
+                a[k] = barrett(a[k]);
+                if( mode==0 && a[k]>=Q ) a[k] -= Q;
+            }
+        }
+    }
+    void inverse(uint64_t* a) {
+        size_t idx = 1;
+        for( unsigned s=0; s<10; s++ ) {
+            const size_t t = size_t(1) << s, m = kN/(2*t);
+            const uint64_t cQ = c[s]*Q;
+            for( size_t i=0; i<m; i++ ) {
+                const bool last = (s==9);
+                for( size_t j=2*i*t; j<2*i*t+t; j++ ) {
+                    const uint64_t X = a[j], Y = a[j+t];
+                    inv_in[s] = std::max({ inv_in[s], X, Y });
+                    const uint64_t T = X + cQ - Y, S = X + Y;
+                    inv_mult[s] = std::max(inv_mult[s], T);
+                    inv_sum[s] = std::max(inv_sum[s], S);
+                    if( last ) {
+                        // HEXL's last stage: the sum times N^-1, the difference times W_last N^-1
+                        const uint64_t ninv = mulmod_pow(kN % Q, Q - 2), nw = static_cast<uint64_t>(u128(ninv)*V[kN-1] % Q);
+                        uint64_t u = mul(S, ninv), v = mul(T, nw);
+                        a[j] = u>=Q ? u - Q : u;
+                        a[j+t] = v>=Q ? v - Q : v;
+                    } else {
+                        a[j] = ((reduce >> s) & 1u) ? barrett(S) : S;
+                        a[j+t] = mul(T, V[idx+i]);
+                    }
+                }
+            }
+            idx += m;
+        }
+    }
+    uint64_t mulmod_pow(uint64_t x, uint64_t e) const {
+        uint64_t r = 1 % Q;
+        while( e ) { if( e & 1 ) r = static_cast<uint64_t>(u128(r)*x % Q); x = static_cast<uint64_t>(u128(x)*x % Q); e >>= 1; }
+        return r;
+    }
+};
+
+inline std::string units(uint64_t v, uint64_t Q) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.2fQ", static_cast<double>(v)/static_cast<double>(Q));
+    return buf;
+}
+
+inline std::string pow2s(uint64_t v) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "2^%.2f", std::log2(static_cast<double>(std::max<uint64_t>(v, 1))));
+    return buf;
+}
+
+// a prime = 1 mod 2048 at or above x (deterministic, HEXL's primality test)
+inline uint64_t ntt_prime_from(uint64_t x) {
+    uint64_t c = (x/2048)*2048 + 1;
+    if( c<x ) c += 2048;
+    while( !intel::hexl::IsPrime(c) ) c += 2048;
+    return c;
+}
+
+// One engine at one modulus against HEXL (T1): 2N basis vectors x {1, Q-1}, all-(Q-1), alternating,
+// 150 random and 150 small signed digits; forward CANON == HEXL ComputeForward(.,.,1,1), TWO_Q / RAW
+// == HEXL mod Q below 2Q / 21Q, inverse == HEXL ComputeInverse(.,.,1,1); out of place and in place,
+// aligned and unaligned rows; the model reproduces the engine's raw forward and its inverse; the
+// planner's stage bounds hold for every value the model meets.
+inline void engine_case(intel::hexl::NTT& h, const kern::AccNtt& e, const char* what)
+{
+    const size_t N1 = NttModel::kN;
+    const uint64_t Qm = h.GetModulus();
+    const unsigned bt = kern::beta(e.arith());
+    NttModel model(h, bt);
+    intel::hexl::AlignedVector64<uint64_t> x(N1), rf(N1), ri(N1), y(N1), z(N1), ubuf(2*N1 + 16);
+    uint64_t* ua = ubuf.data() + 1;              // 8 bytes past a 64-byte boundary: unaligned rows
+    uint64_t* ub = ubuf.data() + N1 + 9;
+    std::vector<uint64_t> m(N1);
+    std::mt19937_64 gen(Qm ^ 0x4b45524e);       // the test's own stream (no sampler is touched)
+    size_t inputs = 0, bad_basis = 0, bad_other = 0, bad_lazy = 0, bad_place = 0, bad_model = 0;
+    uint64_t raw_max = 0, two_max = 0;
+    const size_t total = 2*N1 + 2 + 300;
+    for( size_t it=0; it<total; it++ ) {
+        if( it<2*N1 ) { std::fill(x.begin(), x.end(), 0); x[it/2] = (it & 1) ? Qm-1 : 1; }
+        else if( it==2*N1 )   std::fill(x.begin(), x.end(), Qm-1);
+        else if( it==2*N1+1 ) for( size_t k=0; k<N1; k++ ) x[k] = (k & 1) ? Qm-1 : 0;
+        else if( it % 2 )     for( auto& v : x ) v = gen() % Qm;
+        else                  for( auto& v : x ) v = (gen() % 128 + Qm - 64) % Qm;   // small signed digits
+        inputs++;
+        size_t& bad = it<2*N1 ? bad_basis : bad_other;
+        h.ComputeForward(rf.data(), x.data(), 1, 1);
+        h.ComputeInverse(ri.data(), x.data(), 1, 1);
+        // out of place, aligned
+        e.forward(y.data(), x.data(), kern::FwdMode::CANON);
+        bad += !std::equal(y.begin(), y.end(), rf.begin());
+        e.inverse(z.data(), x.data());
+        bad += !std::equal(z.begin(), z.end(), ri.begin());
+        // lazy modes: the NTT mod Q, below their bound
+        e.forward(y.data(), x.data(), kern::FwdMode::TWO_Q);
+        for( size_t k=0; k<N1; k++ ) { bad_lazy += (y[k]>=2*Qm || y[k] % Qm!=rf[k]); two_max = std::max(two_max, y[k]); }
+        e.forward(y.data(), x.data(), kern::FwdMode::RAW);
+        for( size_t k=0; k<N1; k++ ) { bad_lazy += (y[k]>=21*Qm || y[k] % Qm!=rf[k]); raw_max = std::max(raw_max, y[k]); }
+        // the model: raw forward and inverse equal the engine's
+        std::copy(x.begin(), x.end(), m.begin());
+        model.forward(m.data(), 2);
+        bad_model += !std::equal(m.begin(), m.end(), y.begin());
+        std::copy(x.begin(), x.end(), m.begin());
+        model.inverse(m.data());
+        bad_model += !std::equal(m.begin(), m.end(), z.begin());
+        // in place (aligned), and unaligned rows: out of place, in place, and mixed
+        std::copy(x.begin(), x.end(), y.begin());
+        e.forward(y.data(), y.data(), kern::FwdMode::CANON);
+        bad_place += !std::equal(y.begin(), y.end(), rf.begin());
+        std::copy(x.begin(), x.end(), y.begin());
+        e.inverse(y.data(), y.data());
+        bad_place += !std::equal(y.begin(), y.end(), ri.begin());
+        std::copy(x.begin(), x.end(), ua);
+        e.forward(ub, ua, kern::FwdMode::CANON);
+        bad_place += !std::equal(ub, ub + N1, rf.begin());
+        e.inverse(ub, ua);
+        bad_place += !std::equal(ub, ub + N1, ri.begin());
+        e.forward(ua, ua, kern::FwdMode::CANON);
+        bad_place += !std::equal(ua, ua + N1, rf.begin());
+        std::copy(x.begin(), x.end(), ua);
+        e.inverse(ua, ua);
+        bad_place += !std::equal(ua, ua + N1, ri.begin());
+        e.forward(ub, x.data(), kern::FwdMode::CANON);   // aligned input, unaligned output
+        bad_place += !std::equal(ub, ub + N1, rf.begin());
+        e.inverse(y.data(), ub);                           // unaligned input, aligned output: back to x
+        bad_place += !std::equal(y.begin(), y.end(), x.begin());
+    }
+    // the planner's stage bounds against the largest values met (forward: (1 + 2s) Q after stage s and
+    // below 2^beta for every multiplicand; inverse: below b_s Q entering stage s, X - Y + c Q below
+    // 2 c_s Q and X + Y below 2 b_s Q, all below 2^beta)
+    const kern::InvPlan& ip = e.inv_plan();
+    bool bounds_ok = !model.overflow && model.plan_ok && ip.ok && ip.reduce==model.reduce;
+    for( unsigned s=0; s<=10; s++ ) bounds_ok &= model.fwd_val[s] < kern::bounds::fwd_stage_bound(s)*Qm;
+    for( unsigned s=0; s<10; s++ ) {
+        bounds_ok &= model.fwd_mult[s] < (u128(1) << bt);
+        bounds_ok &= ip.b[s]==model.b[s] && ip.c[s]==model.c[s];
+        bounds_ok &= model.inv_in[s] < ip.b[s]*Qm;
+        bounds_ok &= model.inv_mult[s] < 2*ip.c[s]*Qm && model.inv_mult[s] < (u128(1) << bt);
+        bounds_ok &= model.inv_sum[s] < 2*ip.b[s]*Qm;
+    }
+    bounds_ok &= raw_max < kern::bounds::kFwdRawBound*Qm && two_max < 2*Qm;
+    uint64_t inv_mult_max = 0;
+    for( unsigned s=0; s<10; s++ ) inv_mult_max = std::max(inv_mult_max, model.inv_mult[s]);
+    const bool ok = bad_basis==0 && bad_other==0 && bad_lazy==0 && bad_place==0 && bad_model==0 && bounds_ok;
+    std::string msg = std::string(what) + " Q=" + std::to_string(Qm) + " (" + pow2s(Qm) + "), " + std::to_string(inputs)
+        + " inputs (2N basis x {1,Q-1}, all-(Q-1), alternating, 150 random, 150 small digits): mismatches basis "
+        + std::to_string(bad_basis) + ", others " + std::to_string(bad_other) + ", TWO_Q/RAW " + std::to_string(bad_lazy)
+        + ", in place / unaligned " + std::to_string(bad_place) + ", model " + std::to_string(bad_model)
+        + "; inverse plan " + std::to_string(ip.reductions()) + " reductions (" + ip.stages() + ")"
+        + (ip.reduce==model.reduce ? " = the model's" : " != the model's")
+        + "; max raw forward " + units(raw_max, Qm) + " < 21Q, TWO_Q " + units(two_max, Qm) + " < 2Q, forward multiplicand "
+        + units(model.fwd_mult[9], Qm) + " < 19Q, inverse multiplicand " + pow2s(inv_mult_max) + " < 2^" + std::to_string(bt)
+        + (bounds_ok ? ", every stage within its bound" : ", A STAGE BOUND FAILS");
+    check(ok, msg.c_str());
+}
+
+}  // namespace kt
+
+// T1 [kern-ntt]: the NTT engines against HEXL, their refusals, the dispatcher's plans, and the scheme's
+// decomposition under every back end
+inline void test_kern_ntt(AmortizedScheme& scheme)
+{
+    const kern::Caps caps = kern::detect();
+    const bool run_ifma = caps.hw_ifma() && caps.built_ifma, run_u32 = caps.hw_avx512() && caps.built_avx512;
+    printf("  [kern-ntt] NTT engines (N=1024) against HEXL; CPU %s, %s; IFMA52 engine %s, U32 engine %s\n",
+           caps.cpu_flags().c_str(), caps.env().c_str(), run_ifma ? "tested" : "skipped (hardware or build)",
+           run_u32 ? "tested" : "skipped (hardware or build)");
+    const size_t N1 = kern::kNttN;
+
+    // the moduli: paper, VAR2, VAR4, VAR8, item 4's 2^26.7, the largest U32 prime of plan C1 (2^27.6),
+    // the build's Q, and a 2^29 prime the IFMA52 engine takes and the U32 engine must refuse
+    std::vector<uint64_t> Qs = { 925697, 5308417, 11778049, 25417729, 108986369, 203274241 };
+    if( N==N1 && std::find(Qs.begin(), Qs.end(), Q)==Qs.end() ) Qs.push_back(Q);
+    const uint64_t Q29 = 536881153;
+    Qs.push_back(Q29);
+    bool primes = true;
+    for( uint64_t Qm : Qs ) primes &= intel::hexl::IsPrime(Qm) && Qm % 2048==1;
+    check(primes, "every test modulus is a prime = 1 mod 2048 (HEXL's primality test)");
+    for( uint64_t Qm : Qs ) {
+        intel::hexl::NTT h(N1, Qm);
+        for( kern::Arith a : { kern::Arith::IFMA52, kern::Arith::U32 } ) {
+            if( !(a==kern::Arith::IFMA52 ? run_ifma : run_u32) ) continue;
+            const unsigned bt = kern::beta(a);
+            const bool expect = kern::bounds::fwd_mult_ok(Qm, bt) && kern::bounds::fwd_final_ok(Qm, bt);
+            std::unique_ptr<kern::AccNtt> e;
+            std::string refused;
+            try { e = std::make_unique<kern::AccNtt>(h, a); }
+            catch( const kern::BoundError& ex ) { refused = ex.what(); }
+            if( !e ) {
+                const std::string msg = std::string(kern::name(a)) + " Q=" + std::to_string(Qm) + ": refused, as 19Q < 2^"
+                                      + std::to_string(bt) + " fails (" + refused + ")";
+                check(!expect && refused.find("19 Q < 2^" + std::to_string(bt) + " fails")!=std::string::npos, msg.c_str());
+                continue;
+            }
+            if( !expect ) { check(false, (std::string(kern::name(a)) + " Q=" + std::to_string(Qm) + ": accepted although a forward bound fails").c_str()); continue; }
+            kt::engine_case(h, *e, kern::name(a));
+        }
+    }
+
+    // refusals and the bounds at their boundaries: 21Q < 2^32 holds at Q = 204,522,252 and fails at
+    // 204,522,253 (critique_feasibility 6.7: accepts 203,274,241); the IFMA52 forward refuses a prime
+    // above 2^52/21; N != 1024 is refused; the inverse planner refuses where even a reduced sum path
+    // breaks 2 b Q < 2^beta (U32: Q >= 2^30)
+    {
+        namespace kb = kern::bounds;
+        bool ok = kb::fwd_final_ok(204522252, 32) && !kb::fwd_final_ok(204522253, 32) && kb::fwd_final_ok(203274241, 32)
+               && kb::fwd_mult_ok(226050910, 32) && !kb::fwd_mult_ok(226050911, 32)
+               && kb::fwd_final_ok(214457125112880, 52) && !kb::fwd_final_ok(214457125112881, 52);
+        std::string seen;
+        // a prime with 19 Q < 2^52 <= 21 Q: only the final Barrett step's bound fails
+        const uint64_t Qbig = kt::ntt_prime_from(214457125112881);
+        ok &= kb::fwd_mult_ok(Qbig, 52) && !kb::fwd_final_ok(Qbig, 52);
+        if( run_ifma ) {
+            intel::hexl::NTT hb(N1, Qbig);
+            const bool t = throws_with([&] { kern::AccNtt e(hb, kern::Arith::IFMA52); }, "21 Q < 2^52 fails");
+            ok &= t;
+            seen += "IFMA52 at " + std::to_string(Qbig) + " (19Q < 2^52 <= 21Q) " + (t ? "refused" : "NOT REFUSED AS EXPECTED") + "; ";
+        }
+        if( run_u32 ) {
+            intel::hexl::NTT h512(512, 25417729);
+            const bool t = throws_with([&] { kern::AccNtt e(h512, kern::Arith::U32); }, "N = 1024 only");
+            ok &= t;
+            seen += std::string("N=512 ") + (t ? "refused" : "NOT REFUSED AS EXPECTED") + "; ";
+        }
+        const kern::InvPlan p30 = kern::plan_inverse((uint64_t(1) << 30) + 1, 32), p29 = kern::plan_inverse((uint64_t(1) << 30) - 1, 32);
+        ok &= !p30.ok && p30.refused.find("2 c Q < 2^32")!=std::string::npos && p29.ok;
+        const kern::InvPlan pi = kern::plan_inverse(Q29, 52), p8 = kern::plan_inverse(25417729, 32), p26 = kern::plan_inverse(108986369, 32);
+        ok &= pi.ok && pi.reduce==0 && p8.reductions()==1 && p26.reductions()==2;
+        seen += "U32 inverse plans: 2^30+1 refused (" + p30.refused + "), 2^30-1 " + std::to_string(p29.reductions())
+              + " reductions, VAR8 " + std::to_string(p8.reductions()) + ", 108986369 " + std::to_string(p26.reductions())
+              + "; IFMA52 at 2^29: " + std::to_string(pi.reductions());
+        check(ok, ("bounds at their boundaries (21Q<2^32 at 204522252/204522253, 19Q<2^32 at 226050910/226050911, "
+                   "21Q<2^52 at 214457125112880/1) and the refusals: " + seen).c_str());
+    }
+
+    // the dispatcher: AUTO picks the CPU's best (ifma, else avx512, else scalar) and says why; a forced
+    // back end the CPU, HEXL_DISABLE_* or the build lacks throws kern::Unavailable (never a silent
+    // fallback); a bound that fails at Q, or N != 1024, gives HEXL's NTT with a note
+    {
+        const kern::Shape sh{ 4, 4, 4, false };
+        kern::Caps none, dq, all;
+        dq.avx512f = dq.avx512dq = dq.avx512vl = dq.os_avx512 = dq.built_avx512 = dq.built_ifma = true;
+        all = dq;
+        all.avx512ifma = true;
+        kern::Caps noifma = all, nodq = all, unbuilt = all;
+        noifma.disable_ifma = true;
+        nodq.disable_dq = true;
+        unbuilt.built_ifma = false;
+        auto resolved = [&](const kern::Caps& c) { return kern::make_plan(kern::Backend::AUTO, "test", c, 25417729, N1, sh).resolved; };
+        bool ok = resolved(all)==kern::Backend::IFMA && resolved(dq)==kern::Backend::AVX512 && resolved(none)==kern::Backend::SCALAR
+               && resolved(noifma)==kern::Backend::AVX512 && resolved(nodq)==kern::Backend::SCALAR && resolved(unbuilt)==kern::Backend::AVX512;
+        auto unavailable = [&](kern::Backend b, const kern::Caps& c, const char* needle) {
+            try { kern::make_plan(b, "test", c, 25417729, N1, sh); }
+            catch( const kern::Unavailable& ex ) { return std::string(ex.what()).find(needle)!=std::string::npos; }
+            return false;
+        };
+        ok &= unavailable(kern::Backend::IFMA, dq, "lacks AVX-512 IFMA") && unavailable(kern::Backend::AVX512, none, "lacks AVX-512")
+           && unavailable(kern::Backend::IFMA, noifma, "HEXL_DISABLE_AVX512IFMA") && unavailable(kern::Backend::AVX512, nodq, "HEXL_DISABLE_AVX512DQ")
+           && unavailable(kern::Backend::IFMA, unbuilt, "no ifma kernel TU");
+        const kern::Plan pq = kern::make_plan(kern::Backend::AVX512, "test", all, Q29, N1, sh);
+        const kern::Plan pn = kern::make_plan(kern::Backend::IFMA, "test", all, 25417729, 2048, sh);
+        const kern::Plan pi = kern::make_plan(kern::Backend::IFMA, "test", all, 25417729, N1, sh);
+        const kern::Plan ph = kern::make_plan(kern::Backend::HEXL, "test", all, 25417729, N1, sh);
+        ok &= pq.resolved==kern::Backend::AVX512 && pq.ntt==kern::NttEngine::HEXL && pq.ntt_note.find("19 Q < 2^32 fails")!=std::string::npos;
+        ok &= pn.ntt==kern::NttEngine::HEXL && pn.ntt_note.find("N = 2048")!=std::string::npos;
+        ok &= pi.ntt==kern::NttEngine::IFMA52 && ph.ntt==kern::NttEngine::HEXL && pi.fwd==kern::FwdMode::CANON;
+        ok &= pi.line().rfind("ifma (requested ifma by test)", 0)==0;
+        check(ok, "dispatch: auto -> ifma / avx512 (no IFMA, HEXL_DISABLE_AVX512IFMA, no ifma TU) / scalar (no AVX-512, "
+                  "HEXL_DISABLE_AVX512DQ); forcing a back end that is not offered throws kern::Unavailable with the reason; "
+                  "U32 at 2^29 and N=2048 fall back to HEXL's NTT with the violated bound in the plan");
+    }
+
+    // the scheme: set_kernels() before key generation, refused after it; the decomposition
+    // (decompose_ntt_to) of every back end this process may use gives hexl's digit rows bit for bit
+    // (CANON), and TWO_Q / RAW rows equal to them mod Q below 2Q / 21Q
+    {
+        const bool late = throws_with([&] { scheme.set_kernels(kern::Backend::HEXL); }, "must come before gen_sk_key()");
+        std::vector<kern::Backend> bs = { kern::Backend::HEXL, kern::Backend::SCALAR };
+        if( caps.avx512() ) bs.push_back(kern::Backend::AVX512);
+        if( caps.ifma() )   bs.push_back(kern::Backend::IFMA);
+        bs.push_back(kern::Backend::AUTO);
+        const bool at_q = ks_qbits!=0;
+        std::mt19937_64 gen(0x6b65726e);
+        const size_t rows = 8;
+        intel::hexl::AlignedVector64<uint64_t> src(rows*N), ref, dig;
+        for( auto& v : src ) v = gen() % Q;
+        bool same = true, lazy = true;
+        std::string names;
+        for( kern::Backend b : bs ) {
+            AmortizedScheme s;
+            s.set_kernels(b);
+            s.gen_gadget_matrix(at_q ? paper_ks_bq : amortized_bq, at_q ? paper_ks_dropq : amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+            for( const helper::Gadget* g : { &s.gadget_Q, &s.gadget_aut } ) {
+                const size_t L1 = g->fwd();
+                std::vector<uint64_t> canon(rows*L1*N);
+                dig.assign(L1*N, 0);
+                for( size_t r=0; r<rows; r++ ) {
+                    s.decompose_ntt_to(src.data() + r*N, *g, s.context().ws[0], dig.data());
+                    std::copy(dig.begin(), dig.end(), canon.begin() + r*L1*N);
+                    for( kern::FwdMode md : { kern::FwdMode::TWO_Q, kern::FwdMode::RAW } ) {
+                        s.decompose_ntt_to(src.data() + r*N, *g, s.context().ws[0], dig.data(), md);
+                        const uint64_t bound = kern::AccNtt::fwd_bound(md)*Q;
+                        for( size_t k=0; k<L1*N; k++ ) lazy &= dig[k]<bound && dig[k] % Q==canon[r*L1*N + k];
+                    }
+                }
+                if( b==kern::Backend::HEXL ) ref.insert(ref.end(), canon.begin(), canon.end());
+            }
+            if( b!=kern::Backend::HEXL ) {
+                // the same rows, gadget_Q then gadget_aut, as hexl's
+                std::vector<uint64_t> again;
+                for( const helper::Gadget* g : { &s.gadget_Q, &s.gadget_aut } ) {
+                    const size_t L1 = g->fwd();
+                    dig.assign(L1*N, 0);
+                    for( size_t r=0; r<rows; r++ ) {
+                        s.decompose_ntt_to(src.data() + r*N, *g, s.context().ws[0], dig.data());
+                        again.insert(again.end(), dig.begin(), dig.end());
+                    }
+                }
+                same &= again.size()==ref.size() && std::equal(again.begin(), again.end(), ref.begin());
+            }
+            names += std::string(names.empty() ? "" : ", ") + kern::name(b) + " -> " + kern::name(s.kernel_plan().resolved)
+                   + " (NTT " + kern::name(s.kernel_plan().ntt) + ")";
+        }
+        const std::string msg = "set_kernels() after gen_sk_key() is refused; decompose_ntt_to of gadget_Q and gadget_aut on "
+                                + std::to_string(rows) + " random rows under " + names
+                                + ": CANON digit rows identical to hexl's, TWO_Q / RAW rows == them mod Q below 2Q / 21Q";
+        check(late && same && lazy, msg.c_str());
+    }
+}
+
+// T2 [kern-red]: the reductions of a 64-bit sum (Split52, DoubleMullo, the scalar path) against x mod Q
+// on edge values (0, Q-1, Q, 2^51 +- 1, 2^52 +- 1, 2^62 - 1, kQ +- 2 for k from 1 to floor((2^62-1)/Q):
+// the first and last 4096, the powers of two and their neighbours, 100,000 random k) and 4M random
+// values below 2^62; Split52 also on [2^62, 2^63). Every hardware path runs, whatever NTRU_KERNELS says.
+inline void test_kern_red()
+{
+    const kern::Caps caps = kern::detect();
+    const kern::Table* ts = kern::table(kern::Backend::SCALAR);
+    const kern::Table* ta = (caps.hw_avx512() && caps.built_avx512) ? kern::table(kern::Backend::AVX512) : nullptr;
+    const kern::Table* ti = (caps.hw_ifma() && caps.built_ifma) ? kern::table(kern::Backend::IFMA) : nullptr;
+    printf("  [kern-red] reductions of 64-bit sums: scalar, DoubleMullo %s, Split52 %s\n",
+           ta ? "(avx512)" : "skipped (hardware or build)", ti ? "(ifma)" : "skipped (hardware or build)");
+    std::vector<uint64_t> Qs = { 925697, 5308417, 11778049, 25417729, 108986369, 203274241 };
+    if( std::find(Qs.begin(), Qs.end(), Q)==Qs.end() ) Qs.push_back(Q);
+    const uint64_t lim62 = (uint64_t(1) << 62) - 1, lim63 = (uint64_t(1) << 63) - 1;
+    for( uint64_t Qm : Qs ) {
+        const kern::RedData rd = kern::make_red_data(Qm);
+        std::mt19937_64 gen(Qm * 0x9E3779B97F4A7C15ULL);
+        // values for every path (x < 2^62), then the extra Split52 range [2^62, 2^63)
+        auto edges = [&](uint64_t lim, std::vector<uint64_t>& v) {
+            for( uint64_t x : { uint64_t(0), uint64_t(1), Qm-1, Qm, Qm+1, 2*Qm-1, 2*Qm, (uint64_t(1) << 51) - 1, uint64_t(1) << 51,
+                                (uint64_t(1) << 51) + 1, (uint64_t(1) << 52) - 1, uint64_t(1) << 52, (uint64_t(1) << 52) + 1, lim62, lim } ) {
+                if( x<=lim ) v.push_back(x);
+            }
+            const uint64_t kmax = lim/Qm;
+            auto around = [&](uint64_t k) {   // kQ - 2 .. kQ + 2, those within the bound
+                const unsigned __int128 kq = static_cast<unsigned __int128>(k)*Qm;
+                for( unsigned d=0; d<=4; d++ ) {
+                    const unsigned __int128 x = kq + d;
+                    if( k>=1 && x>=2 && x - 2<=lim ) v.push_back(static_cast<uint64_t>(x - 2));
+                }
+            };
+            for( uint64_t k=1; k<=4096 && k<=kmax; k++ ) around(k);
+            for( uint64_t k=(kmax>4096 ? kmax-4096 : 1); k<=kmax; k++ ) around(k);
+            for( unsigned j=0; j<64 && (uint64_t(1) << j)<=kmax; j++ ) { around((uint64_t(1) << j) - 1); around(uint64_t(1) << j); around((uint64_t(1) << j) + 1); }
+            for( int i=0; i<100000; i++ ) around(1 + gen() % kmax);
+        };
+        std::vector<uint64_t> v62, v63;
+        edges(lim62, v62);
+        for( int i=0; i<(1 << 22); i++ ) v62.push_back(gen() & lim62);
+        edges(lim63, v63);
+        for( int i=0; i<(1 << 20); i++ ) v63.push_back(gen() & lim63);
+        std::vector<uint64_t> out;
+        auto run = [&](kern::RedRowFn f, const std::vector<uint64_t>& v) {
+            out.assign(v.size(), 0);
+            f(&rd, out.data(), v.data(), v.size());
+            size_t bad = 0;
+            for( size_t k=0; k<v.size(); k++ ) bad += out[k]!=v[k] % Qm;
+            // in place, and an odd length (the vector kernels' masked tail)
+            std::vector<uint64_t> w(v.begin(), v.begin() + 1001);
+            f(&rd, w.data(), w.data(), w.size());
+            for( size_t k=0; k<w.size(); k++ ) bad += w[k]!=v[k] % Qm;
+            return bad;
+        };
+        std::string msg = "Q=" + std::to_string(Qm) + ": " + std::to_string(v62.size()) + " values below 2^62 (edges, kQ+-2, 4M random)";
+        bool ok = kern::bounds::lazy_reducer_ok(Qm) && kern::bounds::doublemullo_ok(Qm) && kern::bounds::split52_ok(Qm);
+        const size_t bs = run(ts->red_scalar, v62);
+        ok &= bs==0;
+        msg += ": scalar " + std::to_string(bs) + " wrong";
+        if( ta ) { const size_t b = run(ta->red_doublemullo, v62); ok &= b==0; msg += ", DoubleMullo " + std::to_string(b) + " wrong"; }
+        if( ti ) {
+            const size_t b = run(ti->red_split52, v62) + run(ti->red_split52, v63);
+            ok &= b==0;
+            msg += ", Split52 " + std::to_string(b) + " wrong (also " + std::to_string(v63.size()) + " values below 2^63)";
+        }
+        check(ok, msg.c_str());
+    }
+    namespace kb = kern::bounds;
+    check(kb::split52_ok((uint64_t(1) << 39) - 1) && !kb::split52_ok(uint64_t(1) << 39) && kb::doublemullo_ok(3073) && !kb::doublemullo_ok(3072)
+          && kb::doublemullo_ok((uint64_t(1) << 31) - 1) && !kb::doublemullo_ok(uint64_t(1) << 31)
+          && kb::lazy_reducer_ok(2049) && !kb::lazy_reducer_ok(2048) && kb::lazy_reducer_ok((uint64_t(1) << 31) - 1) && !kb::lazy_reducer_ok(uint64_t(1) << 31),
+          "the reductions' modulus bounds at their boundaries: Split52 Q < 2^39, DoubleMullo 3*2^10 < Q < 2^31, LazyReducer 2^11 < Q < 2^31");
+}
+
+
+//---------------------------
 //   R4-0: FIXED_SEED
 //---------------------------
 
@@ -2004,6 +2493,7 @@ inline int run_all()
 {
     printf("\nTests: n=%lu, q=%lu, N=%lu, Q=%lu, h=%lu, l_pos=%zu\n", n, q, N, Q, hamming, l_pos);
     AmortizedScheme scheme;   // keys below, once the group filter is known to be valid
+    printf("  kernels: %s\n", scheme.kernel_plan().line().c_str());   // R4-2: the back end of the tests' schemes
 
 #ifdef NTRU_FIXED_SEED
     const char* seed_skip = nullptr;
@@ -2026,6 +2516,8 @@ inline int run_all()
         { "ksraise", [&]{ test_raised_ks(); } },
         { "threads", [&]{ test_threads_planner(); test_threads_layers(scheme); test_threads_rows(scheme); test_threads_finalize_ks(scheme);
                           test_threads_robustness(scheme); test_threads_exceptions(scheme); test_threads_end_to_end(scheme); } },
+        { "kern-ntt", [&]{ test_kern_ntt(scheme); } },
+        { "kern-red", [&]{ test_kern_red(); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
 
