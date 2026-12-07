@@ -122,6 +122,19 @@ inline bool in_parallel() {
 #endif
 }
 
+// The team an (empty) region of T threads gets here and now: T, unless OMP_THREAD_LIMIT, OMP_DYNAMIC
+// (which follows the machine's load) or an enclosing region gives fewer; 1 without OpenMP. For the
+// reports only: every stage deals its work over the actual team of its own region (rule R7).
+inline int probe_team(int T) {
+    int team = 1;
+    (void)T;
+    PAR_OMP(parallel num_threads(T) if(T>1))
+    {
+        if( thread_id()==0 ) team = team_size();
+    }
+    return team;
+}
+
 // Rule R4: no random number is drawn inside a parallel region. The samplers keep static generators
 // (include/Util.h), which are not thread-safe, and the order in which they are called defines the
 // keys of a FIXED_SEED build. Every sampler calls this first; in an OpenMP build a call from inside

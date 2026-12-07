@@ -64,6 +64,9 @@ struct BootContext {
     std::deque<par::LayerPlan> plans;                 // cached layer plans (deque: references stay valid)
     std::vector<std::exception_ptr> err;              // one slot per thread (rule R6, for the parallel regions)
     int last_team = 0;                                // actual team size of the last region (set by its thread 0)
+    int max_team = 0;                                 // largest actual team of the regions since a caller last set it
+                                                      // to 0 (the reports' core-time: OpenMP may give fewer threads
+                                                      // than team(), e.g. under OMP_THREAD_LIMIT or OMP_DYNAMIC)
 
     // tests only (simulated pieces in any build): force P owners, and run the owners in reverse order
     int plan_owners = 0;
@@ -134,7 +137,10 @@ inline void region(BootContext& ctx, int units1, bool dynamic, U1&& unit1, int u
     {
         const int tid = thread_id();
         ThreadWs& w = ctx.ws[static_cast<size_t>(tid)];
-        if( tid==0 ) ctx.last_team = team_size();
+        if( tid==0 ) {
+            ctx.last_team = team_size();
+            ctx.max_team = std::max(ctx.max_team, ctx.last_team);
+        }
         deal(units1, dynamic, ctx.err, [&](int u) { unit1(w, u); });
         if( units2>0 ) {
             PAR_OMP(barrier)
@@ -445,7 +451,9 @@ public:
     int threads() const { return ctx0.threads; }
     void set_schedule(par::Sched s) { ctx0.sched = s; }
     par::Sched schedule() const { return ctx0.sched; }
-    void prepare_ws(BootContext& ctx) const;   // accumulator-ring rows of every thread, sized for the gadgets
+    // accumulator-ring rows of every thread, sized for gadget_Q and gadget_aut, and for a gadget of
+    // L_other digits when one is given (the public decompose_ntt / ep_ntt wrappers take any gadget)
+    void prepare_ws(BootContext& ctx, size_t L_other = 0) const;
     // R4-5: size everything a bootstrap of this build needs in ctx, for ctx's thread count and schedule:
     // every thread's workspace (accumulator-ring, P2 and key-switch rows), the accumulator arrays, the
     // finalize rows, the key-switch partial sums, the plans of the P2 layers and their seam rows.
@@ -456,14 +464,16 @@ public:
     std::vector<const par::LayerPlan*> p2_plans(BootContext& ctx);
 
     // out = <g^{-1}(INTT(d_hat)), key> + add + mul_a*mul_b   (add, mul_a/mul_b optional; reduced once)
-    // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT)
-    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g) { prepare_ws(ctx0); decompose_ntt(ctx0.ws[0], d_hat, g); }
+    // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT).
+    // The wrappers without a workspace take any gadget g and size thread 0's digit rows for it; the
+    // ThreadWs kernels refuse a workspace whose digit rows do not fit g (sized by prepare_ws()).
+    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g) { prepare_ws(ctx0, g.L); decompose_ntt(ctx0.ws[0], d_hat, g); }
     void decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g);
     const uint64_t* digit_ntt(size_t j) const { return ctx0.ws[0].dig.data() + (j-1)*N; }   // j >= 1, after decompose_ntt()
     void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                 const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr) {
         check_acc_config(g);
-        prepare_ws(ctx0);
+        prepare_ws(ctx0, g.L);
         ep_ntt(ctx0.ws[0], out, d_hat, key, g, add, mul_a, mul_b);
     }
     void ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,

@@ -615,13 +615,14 @@ void AmortizedScheme::check_acc_config(const helper::Gadget& g) const
 }
 
 // Every thread's accumulator-ring rows: N words each, and the digit rows 1..L-1 of the longest of
-// gadget_Q and gadget_aut (a scheme before gen_gadget_matrix() has none). Sizes only grow.
-void AmortizedScheme::prepare_ws(BootContext& ctx) const
+// gadget_Q, gadget_aut (a scheme before gen_gadget_matrix() has none) and, when L_other > 0, the
+// gadget of L_other digits a caller of the public wrappers passes. Sizes only grow.
+void AmortizedScheme::prepare_ws(BootContext& ctx, size_t L_other) const
 {
     const size_t T = static_cast<size_t>(ctx.team());
     if( ctx.ws.size()<T ) ctx.ws.resize(T);
     if( ctx.err.size()<T ) ctx.err.resize(T);
-    const size_t L = std::max<size_t>({ gadget_Q.L, gadget_aut.L, size_t(1) });
+    const size_t L = std::max<size_t>({ gadget_Q.L, gadget_aut.L, L_other, size_t(1) });
     for( auto& w : ctx.ws ) {
         for( auto* v : { &w.coeff, &w.t, &w.D, &w.m, &w.R, &w.KS } ) if( v->size()<N ) v->resize(N);
         if( w.dig.size()<(L-1)*N ) w.dig.resize((L-1)*N);
@@ -1054,6 +1055,13 @@ void AmortizedScheme::restore_legacy_keys()
 void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g)
 {
     const size_t L = g.L;
+    // the rows are sized before (prepare_ws(): for gadget_Q and gadget_aut, and the wrappers for their
+    // g); a gadget they do not fit is refused here instead of written past (inside a region the
+    // exception is rethrown after it, rule R6)
+    if( L==0 || w.dig.size()<(L-1)*N || w.coeff.size()<N || w.t.size()<N ) {
+        throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
+                                 + " digits (size them with prepare_ws())");
+    }
     auto engine = engine_Q.get();
 
     {

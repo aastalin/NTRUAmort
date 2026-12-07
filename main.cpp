@@ -141,15 +141,23 @@ std::string mib(size_t bytes)
 
 // The "threads:" lines of the BOOTSTRAP and FAILURE_PROBABILITY reports: the thread count of this
 // run's bootstraps and where it came from, the schedule, how the stages are divided, the OpenMP
-// placement variables and the affinity mask, and the memory of the bootstrap context. The context is
-// sized here (prepare_context), so the bootstraps that follow allocate nothing.
+// placement and wait-policy variables and the affinity mask, and the memory of the bootstrap context.
+// The context is sized here (prepare_context), so the bootstraps that follow allocate nothing.
 void print_threads_report(AmortizedScheme& scheme)
 {
     BootContext& ctx = scheme.context();
     scheme.prepare_context(ctx);
     const par::ThreadDefaults d = par::thread_defaults();
     const int T = ctx.team();
-    const std::string from = (ctx.threads==d.threads) ? d.threads_from : "set by the program";
+    std::string from = (ctx.threads==d.threads) ? d.threads_from : "set by the program";
+    // OpenMP may give a region fewer threads than T (OMP_THREAD_LIMIT, OMP_DYNAMIC): the stages then
+    // deal their work over the actual team (rule R7). The line says so, and the warning below counts
+    // the actual team.
+    const int team = par::probe_team(T);
+    if( team!=T ) {
+        from += "; OpenMP gives a region of " + std::to_string(T) + " threads a team of " + std::to_string(team) + " here ("
+              + env_or("OMP_THREAD_LIMIT", "unset") + ", " + env_or("OMP_DYNAMIC", "unset") + "): the work is dealt over the actual team";
+    }
 
     std::string layers;
 #if defined(LEGACY_BOOTSTRAP)
@@ -187,12 +195,13 @@ void print_threads_report(AmortizedScheme& scheme)
 
     const int cpus = affinity_cpus();
     const size_t wn = std::max<size_t>(1, ctx.ws.size());
-    printf("    %s, %s, affinity %d CPU%s; context: workspaces %zu x %s, arrays %s, seams %s\n",
-           env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), cpus, cpus==1 ? "" : "s",
+    printf("    %s, %s, %s, affinity %d CPU%s; context: workspaces %zu x %s, arrays %s, seams %s\n",
+           env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), env_or("OMP_WAIT_POLICY", "unset").c_str(),
+           cpus, cpus==1 ? "" : "s",
            ctx.ws.size(), mib(ctx.workspace_bytes()/wn).c_str(), mib(ctx.array_bytes()).c_str(), mib(ctx.seam_bytes()).c_str());
-    if( cpus>0 && T>cpus ) {
+    if( cpus>0 && team>cpus ) {
         printf("  %sWARNING: %d threads on %d CPU%s: oversubscribed threads are slow (try OMP_WAIT_POLICY=passive, or fewer threads)%s\n",
-               RED, T, cpus, cpus==1 ? "" : "s", RESET);
+               RED, team, cpus, cpus==1 ? "" : "s", RESET);
     }
 }
 
@@ -685,8 +694,10 @@ void print_parameter_report(AmortizedScheme& scheme)
 // listed thread count, interleaved round by round for BENCH_ITERS rounds (each round runs every count
 // once, in the listed order), then one row per count: latency mean / sd / min / max, amortized,
 // throughput, core-time per message (T x latency / n), speed-up and efficiency against T = 1 (or the
-// first entry). The counts are explicit: OMP_NUM_THREADS does not change them. Every output is compared
-// with this run's CIPHERTEXT_HASH. Timing only: nothing here enters a BITID line.
+// first entry). Core-time and efficiency count the largest team OpenMP actually gave the count's
+// bootstraps (fewer than T under OMP_THREAD_LIMIT or OMP_DYNAMIC; the row then shows "T (team)").
+// The counts are explicit: OMP_NUM_THREADS does not change them. Every output is compared with this
+// run's CIPHERTEXT_HASH. Timing only: nothing here enters a BITID line.
 template <class Boot>
 void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
 {
@@ -697,7 +708,8 @@ void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
     const par::ThreadDefaults d = par::thread_defaults();
     printf("\n%sThread sweep (BENCH_THREADS=%s): schedule %s (%s), %d round%s, thread counts interleaved, same keys and input%s\n",
            BOLD_WHITE, list.c_str(), par::sched_name(scheme.schedule()), d.sched_from.c_str(), iter, iter==1 ? "" : "s", RESET);
-    printf("  %s, %s, affinity %d CPUs\n", env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(), affinity_cpus());
+    printf("  %s, %s, %s, affinity %d CPUs\n", env_or("OMP_PROC_BIND", "unset").c_str(), env_or("OMP_PLACES", "unset").c_str(),
+           env_or("OMP_WAIT_POLICY", "unset").c_str(), affinity_cpus());
 
     // every count's context is sized before anything is timed (a count's first bootstrap then allocates nothing)
     for( int T : Ts ) {
@@ -711,11 +723,12 @@ void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
     for( int r=0; r<iter; r++ ) {
         for( size_t c=0; c<C; c++ ) {
             scheme.set_threads(Ts[c]);
+            scheme.context().max_team = 0;
             const auto t0 = std::chrono::steady_clock::now();
             const Poly out = boot();
             const auto t1 = std::chrono::steady_clock::now();
             lat[c].push_back(std::chrono::duration<double, std::micro>(t1-t0).count());
-            team[c] = std::max(team[c], scheme.context().last_team);
+            team[c] = std::max(team[c], scheme.context().max_team);
             CoeffHash h;
             h.add(out);
             if( h.h!=ref_hash ) {
@@ -731,6 +744,7 @@ void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
     for( size_t c=0; c<C; c++ ) if( Ts[c]==1 ) { ref = c; break; }
     auto mean_of = [](const std::vector<double>& v) { double s = 0; for( double x : v ) s += x; return s/static_cast<double>(v.size()); };
     const double ref_mean = mean_of(lat[ref]);
+    const double ref_team = static_cast<double>(std::max(1, team[ref]));
     printf("  %-8s | %10s %9s %10s %10s | %12s | %12s | %12s | %8s | %10s\n", "T (team)", "latency ms", "sd", "min", "max",
            "amortized ms", "messages/s", "core-time ms", "speed-up", "efficiency");
     for( size_t c=0; c<C; c++ ) {
@@ -739,15 +753,16 @@ void thread_sweep(AmortizedScheme& scheme, Boot&& boot, uint64_t ref_hash)
         for( double x : lat[c] ) { v += (x-m)*(x-m); lo = std::min(lo, x); hi = std::max(hi, x); }
         const double sd = std::sqrt(v/static_cast<double>(lat[c].size()));
         const double sp = ref_mean/m;
+        const double tc = static_cast<double>(std::max(1, team[c]));   // the threads that actually ran
         char tt[32];
         if( team[c]!=Ts[c] ) snprintf(tt, sizeof(tt), "%d (%d)", Ts[c], team[c]);
         else                 snprintf(tt, sizeof(tt), "%d", Ts[c]);
         printf("  %-8s | %10.1f %9.1f %10.1f %10.1f | %12.4f | %12.1f | %12.4f | %8.2f | %10.2f\n", tt, m/1000.0, sd/1000.0,
-               lo/1000.0, hi/1000.0, m/n/1000.0, static_cast<double>(n)/(m*1e-6), Ts[c]*m/n/1000.0, sp,
-               sp*static_cast<double>(Ts[ref])/static_cast<double>(Ts[c]));
+               lo/1000.0, hi/1000.0, m/n/1000.0, static_cast<double>(n)/(m*1e-6), tc*m/n/1000.0, sp, sp*ref_team/tc);
     }
     printf("  (latency per bootstrap of n = %lu messages; amortized = latency / n; core-time = T x latency / n; speed-up and "
-           "efficiency against T = %d%s; team = the actual OpenMP team when it differs from T)\n",
+           "efficiency against T = %d%s; team = the largest actual OpenMP team when it differs from T, and then the T of "
+           "core-time and efficiency)\n",
            n, Ts[ref], Ts[ref]==1 ? "" : ", the first entry (no T = 1 in the list)");
     if( differ.empty() ) {
         printf("%sciphertexts identical across thread counts: yes (hash %016llx = CIPHERTEXT_HASH, %zu bootstraps)%s\n", GREEN,
@@ -842,6 +857,7 @@ void benchmark_amortized_bootstrapping()
     };
 
     std::vector<double> t_iter;
+    scheme.context().max_team = 0;   // R4-5: the largest team OpenMP gives the timed bootstraps (core-time below)
     const double cpu0 = process_cpu_us();
     auto t5 = timer.GetElapsedMicroseconds();
     for( size_t i=0; i<iter; i++ ) {
@@ -895,12 +911,20 @@ void benchmark_amortized_bootstrapping()
     }
     {
         // R4-5: messages per second, core-time per message (threads x latency / n: the number to set
-        // against single-thread results) and the process CPU time per message (all threads, waiting included)
-        const int T = scheme.context().team();
-        const double core = static_cast<double>(T)*t_bs/(static_cast<double>(n)*iter);
+        // against single-thread results) and the process CPU time per message (all threads, waiting included).
+        // The threads of core-time are the largest team OpenMP actually gave the timed bootstraps, which
+        // OMP_THREAD_LIMIT or OMP_DYNAMIC can make smaller than the T asked for.
+        const int T  = scheme.context().team();
+        const int Ta = std::max(1, scheme.context().max_team);
+        const double core = static_cast<double>(Ta)*t_bs/(static_cast<double>(n)*iter);
         const double cpu  = t_cpu/(static_cast<double>(n)*iter);
         printf("  %-18s | %12.1f messages/s (n x %d runs / wall time)\n", "Throughput", static_cast<double>(n)*iter/(t_bs*1e-6), iter);
-        printf("  %-18s | %12.2f | %12.4f   (T x latency / n, T = %d thread%s)\n", "Core-time / msg", core, core/1000.0, T, T==1 ? "" : "s");
+        if( Ta==T ) {
+            printf("  %-18s | %12.2f | %12.4f   (T x latency / n, T = %d thread%s)\n", "Core-time / msg", core, core/1000.0, T, T==1 ? "" : "s");
+        } else {
+            printf("  %-18s | %12.2f | %12.4f   (T x latency / n, T = %d thread%s: the largest team OpenMP gave, %d asked for)\n",
+                   "Core-time / msg", core, core/1000.0, Ta, Ta==1 ? "" : "s", T);
+        }
         printf("  %-18s | %12.2f | %12.4f   (process CPU time / (n x %d runs), waiting threads included)\n", "CPU time / msg",
                cpu, cpu/1000.0, iter);
     }
