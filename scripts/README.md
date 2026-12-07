@@ -216,7 +216,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 - `layer = k[/(A|E)L]`，逗號分隔，從第一層寫到最後一層；k ∈ {1, 2, 3}，L ∈ 2..15，不能有空白。
 - 第一層 k = 2（符號和 gap 的第 0 位；k_0 = 2，critique feas §9 第 5 點）；k = 1 是 CMux 尾層，只能在最後；各層的位元數加起來是 ℓ_pos + 1（n = 2048／4096／8192 是 8／10／11）。
 - `E<L>` 是 Q 的平衡 L 位精確 gadget（`balanced_widths`，寬的在低位）；`A<L>` 是同一個 gadget 捨去最低位（APPROX_ACC：存 D = L − 1 位，捨去的 W 位做零平均的捨入）。VAR8：E4 = 7,6,6,6、E5 = 5,5,5,5,5、A4 = 捨 7｜6,6,6、A5 = 捨 5｜5,5,5,5。
-- 沒標的層用預設 gadget（`gadget_Q`，也就是 `--widths` 等給的 accumulator gadget）。加 `--acc-drop-bits W`（CMake `ACC_DROP_BITS`）時改用它的近似形式：W 必須等於它最低位的寬度、它至少要有 2 位，其餘各位照舊保留（不重新平衡）。只給 `--acc-drop-bits` 時是今天的排法，每一層都近似。
+- 沒標的層用預設 gadget（`gadget_Q`，也就是 `--widths` 等給的 accumulator gadget）。加 `--acc-drop-bits W`（CMake `ACC_DROP_BITS`）時改用它的近似形式：W 是 1..20 的整數（和 CMake 相同，0 也報錯），必須等於它最低位的寬度、它至少要有 2 位，其餘各位照舊保留（不重新平衡）。只給 `--acc-drop-bits` 時是今天的排法，每一層都近似。
 - 錯誤訊息和 C++ 相同，例如 `P2_SCHEDULE='3,3,2': layer 0: a 3-bit first layer is not supported (k_0 = 2, critique_feasibility 9 item 5)`；層號從 0 數，和報表相同；每一層依序檢查語法、k、L、位置，最後檢查位元總數。
 
 **每層的雜訊模型**（和 `include/NoiseModel.h` 同一個式子、同樣的加總順序）：
@@ -262,7 +262,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 - 多一張每層的表：層、k、位元、shift w、gadget、transform、列數、one-hot、合併金鑰、單位、digit 雜訊、捨去雜訊、合計，最後是加總；下面一行 `P2 schedule terms (h x sum over layers, before (q/Q)^2): E_layers ...`（和 C++ 報表的寫法相同）。
 - 計數表的 P2 欄用 profile 的算法，多兩列：第 0 層 wrap 的乘積和每個金鑰係數的列數。`--cost segments` 每一層一個 plan（`layer m`，有尾層時加 `aut`）；`--kernels panel32` 只把跑 block 的層算成 panel。
 - `--json` 多 `params.schedule`／`acc_drop`、P2 模型的 `E_layers`／`E_dropped`、`counts.mac_wrap_extra`／`rows_per_coeff`，以及 `schedule`（每層的表和加總）。沒有 schedule 時這些都不出現。
-- 沒有 `--p2` 時報錯（CMake 的兩個選項都要 `ENABLE_P2`）；`--blocks` 只能和 schedule 一起用。
+- 沒有 `--p2` 時報錯（CMake 的兩個選項都要 `ENABLE_P2`）；`--blocks` 只能和 schedule 一起用；`--acc-drop-bits` 不在 1..20 時報錯（`lut` 也一樣）。
 
 **`lut --schedule S [--acc-drop-bits W]`**：P2 那幾列用這個 schedule（每層模型，有尾層時 E_ksaut 算一次）。沒給 `--n` 時只列 ℓ_pos + 1 等於 schedule 位元數的 n；加 `--acc-drop-bits W` 時只列最低位是 W 位的 accumulator 組，其他的印一行原因。成本欄是同一個 schedule 下，相對二元版本（預設 KS gadget）的比值。
 
@@ -294,7 +294,7 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 每層的 digit／捨去項和 n=2048 2^-100 點的數字（2^-110.0832、σ 4790.30、644／3,496（+0.1797）、36 EncV／129 列、BSK 48,611,328 B、KSK 64 MiB）。
 - 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）。
 - S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64。
-- EncV（3-bit 中間層 15），parser 的每一種拒絕（訊息和 C++ 相同），S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
+- EncV（3-bit 中間層 15），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
 - 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），全 digit 的 block 上限，K_0 推出的拒絕。
 - 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
 - 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）；均一的列也是候選（`--blocks current`、KS 在 q、KSK 上限：n=2048 的 2^-100、2^-120，n=4096 的 2^-120，n=8192 的 2^-100，每組的 winner 都不比那組今天的列貴；n=4096 2^-120 的 `kernels-vm` winner 就是今天的列，均一 E5、`ACC_WIDTHS=5,5,5,5,5`、沒有 `P2_SCHEDULE`，×1.000 [Mod]；沒有排法列兩次）。

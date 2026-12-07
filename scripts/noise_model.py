@@ -1097,6 +1097,7 @@ def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_der
 # ---------------------------------------------------------------------------
 
 SCHED_MIN_L, SCHED_MAX_L = 2, 15   # E<L> / A<L>: L in 2..15 (CMake P2_SCHEDULE; L + 1 <= helper::kMaxTerms = 16)
+ACC_DROP_BITS_MAX = 20             # CMake ACC_DROP_BITS: ^[1-9][0-9]?$ and <= 20
 STACKA_BLOCKS = False              # S4a: S3b's blocks run only exact K = 4 layers ("current" is the S4a rule); S4b
                                    # sets True and "current" becomes "all" (every layer on its own blocks)
 BLOCK_MODES = ("current", "all")
@@ -1224,8 +1225,8 @@ def parse_schedule(spec: str, Q: int, l_pos: int, default_widths, drop_bits: int
             continue
         try:
             w = balanced_widths(Q, L)
-        except ValueError as e:
-            raise InputError(f"{lm}{t[2:]} at Q = {Q}: {e}") from None
+        except ValueError as e:            # C++ helper::balanced_widths names itself in its message
+            raise InputError(f"{lm}{t[2:]} at Q = {Q}: balanced_widths: {e}") from None
         out.append(LayerSpec(k, w[1:], w[0]) if t[2] == "A" else LayerSpec(k, w, 0))
     if sum(s.k for s in out) != bits:
         raise InputError(f"{at}the bits sum to {sum(s.k for s in out)}, l_pos + 1 = {bits} (the sign and the l_pos gap "
@@ -1267,6 +1268,17 @@ def check_schedule(p: Params) -> None:
             raise InputError(f"{where}: an approximate gadget drops 1..{B - 1} bits of Q (W < bit_width(Q - 1))")
         if s.drop + sum(s.widths) < B:
             raise InputError(f"{where}: covers {s.drop + sum(s.widths)} < {B} bits of Q = {p.Q:,}")
+
+
+def acc_drop_bits_arg(w) -> int:
+    """--acc-drop-bits W as CMake accepts ACC_DROP_BITS: not given (None) -> 0, else an integer in 1..20 (CMake refuses
+    0 and anything above 20 before it compares W with the default gadget's lowest width)."""
+    if w is None:
+        return 0
+    if not 1 <= w <= ACC_DROP_BITS_MAX:
+        raise InputError(f"--acc-drop-bits must be an integer in 1..{ACC_DROP_BITS_MAX} like CMake's ACC_DROP_BITS, the "
+                         f"width of the default gadget's lowest digit (got {w}; leave it out for no dropped digit)")
+    return w
 
 
 def check_schedule_k0(sched, k0_derived: bool) -> None:
@@ -2850,6 +2862,7 @@ def cmd_eval(a) -> int:
         raise InputError("--unit-costs gives the unit costs of --cost segments")
     if a.cost == "segments" and not a.p2:
         raise InputError("--cost segments models the P2 blind rotation: add --p2")
+    acc_drop_bits_arg(a.acc_drop_bits)                              # R4-3: CMake's range 1..20 (0 is not "unset")
     if (a.schedule is not None or a.acc_drop_bits) and not a.p2:   # R4-3: CMake needs ENABLE_P2 for either option
         raise InputError("--schedule / --acc-drop-bits shape the P2 layers: add --p2 (P0 and the legacy path keep the "
                          "exact gadget)")
@@ -3680,7 +3693,7 @@ def cmd_lut(a) -> int:
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
     lname = "l'" if raised else "l_q"
-    spec, acc_drop = a.schedule, a.acc_drop_bits or 0
+    spec, acc_drop = a.schedule, acc_drop_bits_arg(a.acc_drop_bits)
     if spec is not None or acc_drop:      # R4-3
         if spec and not a.n:
             nbits = sum(int(t[0]) for t in spec.split(",") if t and "0" <= t[0] <= "9")
@@ -4430,9 +4443,14 @@ def selftest_stacka(expect) -> None:
     rej += [d for d, words in ((5, "the default gadget's lowest digit is 7 bits"),)
             if not raises(lambda dd=d: parse_schedule("2,3,3", Q8, 7, A8, dd), f"ACC_DROP_BITS={d}", words)]
     rej += ["one digit"] if not raises(lambda: parse_schedule("", Q8, 7, (25,), 25), "has one digit") else []
+    rej += ["E15 at Q = 12289"] if not raises(lambda: parse_schedule("2,2/E15", 12_289, 3, (7, 7)),
+                                              "layer 1: E15 at Q = 12289: balanced_widths: cannot split 14 bits") else []
+    rej += [f"--acc-drop-bits {w}" for w in (0, 21, -1) if not raises(lambda ww=w: acc_drop_bits_arg(ww), "1..20")]
+    rej += ["--acc-drop-bits 1 / 20 / unset"] if [acc_drop_bits_arg(w) for w in (1, 20, None)] != [1, 20, 0] else []
     expect(not rej, "parser rejections with the C++ messages (Schedule::parse): bit sum, 1-bit layer not last, 3-bit "
                     "and 1-bit first layer, k = 4, L > 15, A1, E1, empty layer, bad tags, spaces, ACC_DROP_BITS != the "
-                    "lowest width, a one-digit default gadget" + (f" (not refused as expected: {rej})" if rej else ""))
+                    "lowest width, a one-digit default gadget, a tag that cannot split Q's bits; --acc-drop-bits in "
+                    "CMake's 1..20" + (f" (not refused as expected: {rej})" if rej else ""))
     a4 = parse_schedule("2,3,3", Q8, 7, A8, 7)
     expect(parse_schedule("2/A5,3/A4,3/A5", Q8, 7, A8)
            == (LayerSpec(2, (5,) * 4, 5), LayerSpec(3, (6, 6, 6), 7), LayerSpec(3, (5,) * 4, 5))
