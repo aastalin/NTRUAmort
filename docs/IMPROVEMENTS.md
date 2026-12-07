@@ -50,7 +50,7 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `KS_PARAM` | `PAPER`、`SHORT`（PAPER） | P1 的短 external key switch，只建議搭配 VAR8，用在 2^-64 目標 |
 | `KS_BQ`、`KS_DROP` | 2 的冪次（2–1024）、非負整數（無） | 直接指定 external key switch 的 gadget：base 和捨去的低位 bit 數，l_q = ⌈(log2 q − KS_DROP)／log2 KS_BQ⌉。兩個要一起給，不能和 `KS_PARAM=SHORT` 同時用；KS_DROP 超過 log2 q 時執行時報錯。用在 `docs/COMPARISON.md` 的 2-bit 對等設定，例如 n=2048 的 (4,8,4) 是 `-DKS_BQ=4 -DKS_DROP=4`；`noise_model.py eval` 用 `--Bq 4 --drop 4`。R4-1：有 `KS_QBITS` 時，這兩個是 **Q′ 上的** gadget（見下一列） |
 | `KS_QBITS` | 22–30（不設） | R4-1：external key switch 改在升高的模數 Q′（2^b 以下最大、≡ 1 mod 2^14 的質數）上、用 dense 金鑰 F 做（第 3 節 R4-1）。只限 amortized 參數組，而且要 `TWO_KEY=ON`；不能和 `KS_PARAM=SHORT` 同時用。Q′ 必須大於參數組的 q（n=8192 不能用 b = 22），也不能等於 `ACC_Q`，否則 cmake 報錯。有 `KS_BQ`／`KS_DROP` 時它們是 Q′ 上的 gadget：l′ = ⌈(b − KS_DROP)／log2 KS_BQ⌉ 超過 4、或 KS_DROP ≥ b 時 cmake 報錯；沒給時用 `include/Param.h` 的預設 gadget（兩位）。沒有 `P_FAIL_CLAIM`、也沒有 `TWO_KEY_SIGMA` 時 cmake 會警告 |
-| `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位 |
+| `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位。R4-2：`ACC_Q` 是沒有前導 0、< 2^31 的十進位數（cmake 檢查；質數和 ≡ 1 mod 2N 在執行時檢查），Q ≥ 2^26 也可以用（第 3 節 R4-2 第二部分的上限規劃）；只給 `ACC_Q` 時兩個 gadget 的寬度也要蓋住 log2 Q（`-DACC_WIDTHS`、`-DAUT_WIDTHS`） |
 | `ENABLE_P2` | `ON`／`OFF`（OFF） | P2 的 2-bit 選擇，金鑰格式不同；要搭配 VAR8（或 VAR4） |
 | `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 不儲存，用到時以 c − P_1 − P_2 − P_3 推出（每層雜訊 6 個單位） |
 | `MSG_BITS` | 1–9（1） | P3-C：k ≥ 2 時，BOOTSTRAP 和 FAILURE_PROBABILITY 改跑 Z_p（p = 2^k）上的隨機查表；1 是原本的 NAND |
@@ -174,7 +174,7 @@ python3 scripts/noise_model.py twokey
 文件「注意事項」裡的兩點也做了：
 - 依 w 的同餘類走訪。一個輸出從第一次被寫入起，再經過四個 source 就算完，然後寫回它所取代的 source 的位置，所以不需要第二份 n×N 的 accumulator 陣列。
 - `-DP2_DERIVE_K0=ON`：K_0 不儲存，也不在載入時推出，而是在用到的地方推：gadget 精確，所以 ⟨g⁻¹(c), g⟩ = c，⟨g⁻¹(c), K_0⟩ = c − P_1 − P_2 − P_3（P_v = ⟨g⁻¹(c), K_v⟩，模 Q 精確）。每個 2-bit 層每個 coefficient 少存 1 個 EncV（第一層 6 → 5，其他層 7 → 6），雜訊是每層 6 個單位。n=2048／4096／8192 每個 coefficient 從 27／34／35 個 EncV 降到 23／29／30 個；n=2048 VAR8 的 BSK 從 38.81 MiB 降到 33.06 MiB。第一輪的做法是 keygen 時算出 K_0 留在記憶體，這一輪改成不存。
-  - 第一版的推導每個元素多做 4 次取模，比存 K_0 慢約 30%。在 2-bit 層，P_v 只會被累加到輸出，所以現在全部不取模：P_0 = c + 3LQ² − P_1 − P_2 − P_3（3LQ² 是 Q 的倍數，結果模 Q 不變），每個輸出累加到 6LQ² + Q < 2^59 才取模一次。第一層的 P_v 要乘單項式，仍然先取模。
+  - 第一版的推導每個元素多做 4 次取模，比存 K_0 慢約 30%。在 2-bit 層，P_v 只會被累加到輸出，所以現在全部不取模：P_0 = c + 3LQ² − P_1 − P_2 − P_3（3LQ² 是 Q 的倍數，結果模 Q 不變），每個輸出累加到 6LQ² + Q < 2^59 才取模一次（Q < 2^26 時；R4-2 起 Q ≥ 2^26 也可以用，那時的上限和取模後的推導見第 3 節 R4-2 第二部分）。第一層的 P_v 要乘單項式，仍然先取模。
   - 修正後是存 K_0 的 ×1.16／1.04／0.83（n=2048／4096／8192，第 5 節）。n=2048 慢約 16%，profile 裡也重現；n=8192 反而快。是真實差異還是這台 VM 的效應，要在論文機器上用 100 次平均確認。
 
 金鑰同樣以折疊形式保存（P0-A），每個輸出只取模一次（P0-B）。每一層的金鑰由同一個函式 `make_p2_layer` 建立，keygen 和測試共用。
@@ -473,7 +473,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
   - K − 1 列 tail：它最後幾個 source 對後面輸出的貢獻；類別的最後一個 piece 則是繞回到輸出 0..K−2 的項（merged 金鑰，automorphism）。
   - 第一層只有 U − 1 = 1 列 head 和 tail（U = K/2 個位移）。
 - 所有 piece 都算完之後（多執行緒時是一個 barrier 之後），每個 split piece 把列 i0 .. i0+K−2 寫成 reduce(head + 前一個 piece 的 tail)。前一個 piece 是同類別裡結束在 i0 的那個；i0 = 0 時是類別的最後一個 piece。
-- head 和 tail 是同一個輸出的部分和，加起來仍在原本的上限內（存 K_0 時 < 4LQ²，推出 K_0 時 < 6LQ² + Q < 2^59 [Mod]），所以取模後相同。
+- head 和 tail 是同一個輸出的部分和，加起來仍在原本的上限內（存 K_0 時 < 4LQ²，推出 K_0 時 < 6LQ² + Q < 2^59 [Mod]，Q < 2^26 時；更大的 Q 見第 3 節 R4-2 第二部分：每個部分和都 < 2^62，需要時 fix-up 先把兩個部分和各自取模），所以取模後相同。
 - split piece 至少有 K − 1 個 source，所以它每一列 head、tail 的第一個貢獻都來自它自己的 source（在那裡指定，之後累加），一個 seam 只牽涉兩個 piece。
 - `p2_first_piece<K>`、`p2_mid_piece<K>` 以 K 為模板參數，目前只用 K = 4（`P2Layer` 只有 4 把 one-hot 金鑰）；K = 8 在 Stack A 那一步加。推出 K_0（`P2_DERIVE_K0`）也一樣用 piece 算。
 - 每層的 plan 只看 (n, w, P, A)，快取在 context 裡。
@@ -639,7 +639,7 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 - 為什麼快了約 15%：7010691 的工作區（`ws_coeff`、`ws_dig`、`p2_ws` 等）是 `std::vector`，malloc 只保證 16-byte 對齊，落在 64-byte 邊界的哪個位置由每個 build 的配置順序決定。用 gdb 看 HEXL NTT 拿到的緩衝區（inverse NTT 的輸出列／digit 列的位址 mod 64）：7010691 的 n=2048 對等設定 48／16、n=2048 preset 48／32、n=8192 對等設定 0／0（剛好對齊）、n=8192 對等設定加 `TWO_KEY` 0／32、n=8192 preset 0／48，重跑幾次都一樣；40678cc 的 `ThreadWs` 都是 64-byte 對齊，這五個 build 都是 0／0。HEXL 的 NTT（N = 1024）在沒有對齊的緩衝區上慢 ×1.18–1.20（微基準：位址 mod 64 是 0、16、32、48 的四個緩衝區交錯量）。n=2048 對等設定的 profile（各 3 次）：計數完全相同，transform 段 ×0.840、乘加段 ×0.885、分解段 ×0.872，搬移段不變。
 - R4-1 留下的問題（n=8192 兩把金鑰比一把慢）：40678cc 的序列 build，對等設定加 `TWO_KEY=ON` ÷ 對等設定是 ×0.985（0.974–1.004，4 對，`BENCH_ITERS=2`），差距不見了；同一天 7010691 的同一對是 ×1.107（1.097–1.117）。n=8192 的 preset ÷ 對等設定在 40678cc 是 ×0.982（0.966–1.026，4 對），和模型的 ×1.0 一致（R4-1 是 ×1.148）。所以那個差距來自工作區沒有對齊，不是 two-key 模式；第二輪「two-key 比較慢、計數相同」的 2%–16% 可能也是同一個原因 [Inf，那幾個 build 沒有重新檢查]。之後的步驟（kernel、Stack A）交給 HEXL 或乘加的緩衝區都要 64-byte 對齊，否則成對的比較會混進這個效應。
 - 報表的兩個小問題（不影響輸出、`BITID` 行和雜湊）：
-  - 用 `OMP_PROC_BIND=close OMP_PLACES=cores` 時，`threads:` 第二行寫 `affinity 1 CPU`，並印出紅字 `WARNING: 4 threads on 1 CPU: oversubscribed threads are slow ...`。這個警告是錯的：`affinity_cpus()` 用 `sched_getaffinity(0)` 讀到的是主執行緒的 mask，而 libgomp 啟動時已經把主執行緒綁到第一個 place（一個 core）；同一批執行的 T = 4 是 ×3.5–4.0。
+  - （R4-2 第二部分已修正，見第 3 節 R4-2「報表的 CPU 數」。）用 `OMP_PROC_BIND=close OMP_PLACES=cores` 時，`threads:` 第二行寫 `affinity 1 CPU`，並印出紅字 `WARNING: 4 threads on 1 CPU: oversubscribed threads are slow ...`。這個警告是錯的：`affinity_cpus()` 用 `sched_getaffinity(0)` 讀到的是主執行緒的 mask，而 libgomp 啟動時已經把主執行緒綁到第一個 place（一個 core）；同一批執行的 T = 4 是 ×3.5–4.0。
   - GCC 13 的 `OMP_DISPLAY_ENV=true` 對沒設的變數印出預設值（`OMP_NUM_THREADS = '1'`、`OMP_WAIT_POLICY = 'PASSIVE'`），實際上程式拿到 4 個執行緒（`omp_get_max_threads()`），等待方式也是先空轉；紀錄以報表的 `threads:` 行為準。
 
 ### R4-2 Kernel，第一部分：back end、CPU dispatch、不需逐層修正的 NTT（`include/kernels/`、`src/kernels/`、`include/NTRU.h`、`src/NTRU.cpp`、`main.cpp`、`include/Tests.h`、`CMakeLists.txt`、`scripts/bitid.sh`、`scripts/check_isa.sh`）
@@ -752,6 +752,83 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 - CMake：`KERNELS=FOO`、`KERNELS=auto`（小寫）報錯；`KERNELS=IFMA` 而編譯器不接受 IFMA、`KERNELS=AVX512` 而不接受 AVX-512 VL（都用 cache 裡的檢查結果模擬）報錯；`KERNELS=AUTO` 配 `LEGACY_BOOTSTRAP` 警告；同一個 build 目錄重跑 cmake 不帶 `KERNELS` 就回到 `HEXL`（cache 裡沒有 `KERNELS`）。
 - 這一部分沒有計時；速度在之後的計時階段量（plan 6.3）。
 
+**第二部分：Q ≥ 2^26 的上限規劃、`ACC_Q`、`[p4b-bounds]`、報表的 CPU 數、c8a 的原型**（`include/kernels/Bounds.h`、`include/kernels/Kernels.h`、`src/kernels/dispatch.cpp`、`include/helper.h`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`src/P2_ref.cpp`、`include/Threads.h`、`main.cpp`、`include/Tests.h`、`CMakeLists.txt`、`scripts/experiments/kernels/`）
+
+40678cc 在 Q ≥ 2^26 時直接拒絕：`inner_product_lazy` 和 `check_acc_config` 丟例外，推出 K_0 的 2-bit 層在 Q ≥ 2^26 或 L > 15 時也丟例外。這一部分換成精確的上限（design_presets 3.5 第 1–4 點；critique_correctness F12(c)(d)）：每個和在取模之前都 < 2^62（`helper::LazyReducer::reduce` 的輸入上限）；上限不成立的地方改走另一條同樣精確的路，只有連一個 source 都放不下時才拒絕。這一步每個 back end 的乘加都是 `helper.h` 這條參照路徑，所以這些判斷和 back end 無關。Q < 2^26 時（gadget 最多 15 位）每個條件都成立，跑的就是 40678cc 的程式：預設 build 的輸出和每一行 `BITID` 都不變（驗證見本部分最後）。
+
+為什麼仍然精確：從一個已取模的值（加數、進位、原位取模後的列，都 < Q）開始，加上 t 個標準剩餘的乘積，和最多是 Q − 1 + t(Q−1)²；所以每個條件都寫成「… + Q < 2^62」，也就是把取模後的值算成一項（F12(d)，和 `keySwitching` 的寫法相同）。取模是 mod Q 的精確運算：多取幾次、在哪裡取，結果都是同一個標準剩餘（第一部分的引理 U）[P]。
+
+| 位置 | 條件（`include/kernels/Bounds.h`，128-bit 整數精確計算） | 成立 | 不成立 |
+| --- | --- | --- | --- |
+| `inner_product_lazy`（P0 的 sign step、CMux；P2 第一層的 P_v、繞回的項；取模後的 K_0 推導） | L(Q−1)² + Q < 2^62（L 是乘積數；sign step 是 L + 1） | template kernel，最後取模一次（和 40678cc 相同的指令） | 分段：每 T = ⌊(2^62 − 1 − Q)/(Q−1)²⌋ 個乘積取模一次（每個 Q < 2^31 都有 T ≥ 1） |
+| P2 中間層，K_0 存的 | src_per_reduce = ⌊(2^62 − 1 − Q)/(L(Q−1)²)⌋ ≥ 4 | 每個輸出收齊 4 個貢獻後取模一次（和以前相同） | 1–3：每一列（ring 列，以及 split piece 的 head、tail seam 列）從它第一個、指定的貢獻算起，每 src_per_reduce 個貢獻原位取模一次；fix-up 把 head 和前一個 piece 的 tail 各自取模再相加。0：拒絕 |
+| P2 中間層，K_0 推出 | 3LQ² + 3L(Q−1)² + Q < 2^62 | 不取模的推導（K3 = 3LQ²），每個輸出取模一次（和以前相同） | 取模後的推導：P_1..P_3 用 `inner_product_lazy`，P_0 = c − P_1 − P_2 − P_3 取模（第一層的做法）。繞回的項仍是 L 個不取模的乘積，所以 src_per_reduce < 4 時照上一列原位取模，= 0 時拒絕 |
+| P2 第一層 | 4(Q−1)² < 2^62（每個輸出是 4 個取模後的值的乘積和） | 照常 | 拒絕（Q > 2^30） |
+| P0 sign step | (Q−1)(2Q−1) < 2^62（ACC·(NTT(X^−a) + Q − NTT(X^a)) 之後取模一次） | 照常 | 拒絕（Q > 1,518,500,250 ≈ 2^30.5） |
+| `LazyReducer`、`mul_u32` | 2^11 < Q < 2^31 | | scheme 無法建立；cmake 拒絕 ≥ 2^31 的 `ACC_Q` |
+
+- 推出 K_0 的條件和 design_presets 3.5 的 6L(Q−1)² + Q < 2^62 不同：程式的 K3 = 3LQ² 比 P_1 + P_2 + P_3 的上限 3L(Q−1)² 多 3L(2Q−1)，所以一個輸出最大是 Q − 1 + 3LQ² + 3L(Q−1)²。這裡用精確的那個（比設計的嚴一點，不會更鬆）；兩種寫法在 `[p4b-bounds]` 的 4 個 Q、L = 1..64 共 256 組裡判斷都相同 [M]，差別不到 Q 的一個單位。這是第一部分 `Bounds.h` 的寫法，這裡一併修正。
+- 拒絕是在階段開始之前（任何平行區域之前，R6）丟出 `std::runtime_error`，訊息寫出違反的不等式和數字，例如 `p2_layer2: stored K_0: L (Q-1)^2 + Q < 2^62 fails at Q = 872132609 (2^29.700) with L = 7 (L (Q-1)^2 + Q = 5324307002430304257): not even one source's L products fit before a reduction (src_per_reduce = 0)`。
+- 這些判斷在設定時算一次（`kern::plan_reference`，存在 kernel plan 的 `RefPlan`：scheme 建構時，以及 `gen_gadget_matrix()` 依真正的 gadget 重算 plan 時），之後只讀；layer 的程式在平行區域裡讀它。
+
+**每個 Q 跑什麼**（L 是 accumulator gadget 的位數，最多 15；每個邊界和邊界外一步都由 `[p4b-bounds]` 用 128-bit 整數另外算過 [P]）：
+
+| Q | inner_product_lazy 一次取模到 L =（之後每 T 個） | P2 中間層，存 K_0 | P2 中間層，推 K_0 | P2 第一層 | P0 sign step | NTT（第一部分） |
+| --- | --- | --- | --- | --- | --- | --- |
+| < 2^26（論文、VAR2、VAR4、VAR8） | 1,024 以上 | 一次取模 | 不取模 | 照常 | 照常 | IFMA52、U32 都不需修正 |
+| 106,524,673（2^26.67） | 406 | 一次（L ≤ 101） | 不取模（L ≤ 67） | 照常 | 照常 | 同上；U32 inverse 2 次 reduction |
+| 108,986,369（2^26.70，critique F3 的 build） | 388 | 一次（L ≤ 97） | 不取模（L ≤ 64） | 照常 | 照常 | 同上 |
+| 203,274,241（2^27.60） | 111 | 一次（L ≤ 27） | 不取模（L ≤ 18） | 照常 | 照常 | 同上（U32 到 204,522,252 為止） |
+| 403,150,849（2^28.59） | 28 | L ≤ 7 一次；8–9 每 3 個、10–14 每 2 個、15 每 1 個 source 原位取模 | L ≤ 4 不取模；5 起取模後推導（8 起繞回的項也原位取模） | 照常 | 照常 | IFMA52 不需修正；U32 拒絕 → HEXL |
+| 872,132,609（2^29.70） | 6 | L = 1 一次；2 每 3 個、3 每 2 個、4–6 每 1 個；L ≥ 7 拒絕 | L = 1 不取模；2–6 取模後推導；L ≥ 7 拒絕 | 照常 | 照常 | 同上 |
+| 2^30 – 2^30.5（例：1,416,849,409 = 2^30.40） | 2 | L = 1 每 2 個、2 每 1 個；L ≥ 3 拒絕 | 取模後推導（L ≤ 2；L ≥ 3 拒絕） | 拒絕，所以 P2 不能跑 | 照常，P0 可以跑 | 同上 |
+| 2^30.5 – 2^31 | 1–2 | 同上或拒絕 | 同上或拒絕 | 拒絕 | 拒絕 | 同上 |
+| ≥ 2^31 | — | — | — | — | — | cmake 拒絕 `ACC_Q`（`LazyReducer`） |
+
+- Q < 2^27.6（design_presets 3.4 的 VAR16、VAR32、VAR64 的候選 Q，包括 203,274,241）時每一欄都是「一次取模／不取模」：和 40678cc 同樣的程式路徑。原位取模和取模後的推導只在 2^28.5 以上、L 夠大時出現（VAR128 和更大的 ς²）。
+- design_kernels 第 7 節表上的 MAC 兩欄（`MAC IFMA52`、`MAC U32`）是下一步 blocked MAC 的上限；這裡是 `helper.h` 參照路徑的上限，S3a 的每個 back end 都用它。
+
+**程式。**
+- `include/helper.h`：`inner_product_lazy` 先判斷 L(Q−1)² + Q < 2^62（每次呼叫一次 128-bit 的乘法和比較，不在迴圈裡）；成立時就是原本的 template kernel（L > 10 時是原本的迴圈）。不成立時是新的 `inner_product_chunked`：一段一段地加（每段最多 T 個乘積），每段結束取模；第一段先讀完 `a[0]` 和 `add`（`out` 可以和它們是同一個陣列）才寫 `out`。`helper::ip_lazy_chunk(L, Q)` 傳回走哪一條（0 是一次取模，否則是 T），測試用它確認邊界兩邊各走哪一條。原本「too many terms」的例外拿掉了：Q < 2^26 時它不會發生，Q ≥ 2^26 時由分段取代。
+- `src/P2.cpp`：第一層和中間層的程式以 `AccRing`（`include/NTRU.h`：模數和 reducer、gadget、NTT 表、分解用的 HEXL engine 和 kernel engine、上面的 `RefPlan`）為參數。scheme 自己的是 `acc_ring()`，原本的 `p2_layer0(ctx, …)`／`p2_layer2(ctx, …)` 用它；測試可以在另一個模數上建一個 ring，用同一份 layer 程式跑（`[p4b-bounds]`）。中間層每加一個貢獻就知道那一列已經收到幾個（從指定的那一個算起：head 列 i − i0 + 1，ring 和 tail 列 K − v，整個類別的繞回項 t − M + 1 + K − v），計數到 src_per_reduce 的倍數而且還沒收齊時原位取模。Q < 2^26 時 src_per_reduce ≥ 4，這個判斷每次都是「不取模」，乘加和取模的呼叫和 40678cc 相同。
+- `src/NTRU.cpp`：`check_acc_config` 不再拒絕 Q ≥ 2^26，改成檢查分段的前提 (Q−1)² + Q < 2^62（Q < 2^31 都成立）；`sign_rotate_ntt` 在 (Q−1)(2Q−1) ≥ 2^62 時拒絕。分解的本體 `decompose_ntt_to` 改成呼叫靜態的 `decompose_at`（同樣的呼叫，engine 和模數由參數給），ring 的分解也用它。
+- 參照實作（`src/P2_ref.cpp`，R4-5 的規則：共用的 `helper.h` 函式改了，參照實作就保留原本的版本）：它們改用 40678cc 的 `inner_product_lazy` 的複製（`inner_product_lazy_r45`，呼叫只改名）。40678cc 在 Q ≥ 2^26 丟例外的地方，這份複製改用 128-bit 的和再取 %（和新的分段程式無關，結果是同樣的剩餘）。`p2_layer2_ref` 其餘不變，所以它仍拒絕 Q ≥ 2^26 的推出 K_0：`[threads]` T2 在參照實作不適用的 build（推出 K_0 而 Q ≥ 2^26；存 K_0 而 src_per_reduce < 4；第一層而 4(Q−1)² ≥ 2^62）改和逐項計算的模型比（`include/Tests.h` 的 `lm::`：每個乘積和用 128-bit 加總、最後取一次 %，digit 列用 HEXL 和 `gadget_decompose_raw` 算），check 那一行寫出用的是哪一個。
+- `kernels:` 行：參照路徑的判斷印成「條件 yes」或「條件 NO（改走什麼／refused）」，例如 Q = 403,150,849、L = 8 的 P2 build：`P2 stored K_0 src_per_reduce=floor((2^62-1-Q)/(L(Q-1)^2))=3>=4 NO (rows reduced in place every 3 sources)`；P2 build 另有 `P2 layer 0 4(Q-1)^2<2^62`，推出 K_0 的 build 有 `derived K_0 unreduced 3LQ^2+3L(Q-1)^2+Q<2^62`，P0 build 有 `P0 sign step (Q-1)(2Q-1)<2^62`。這仍是報表行，不是 `BITID` 行。
+
+**`ACC_Q`**（cmake）：必須是不帶正負號、沒有前導 0 的十進位數（`^[1-9][0-9]*$`；前導 0 在 C++ 裡是八進位），最多 10 位而且 < 2147483648 = 2^31，否則 FATAL_ERROR，訊息寫出原因。原本「Q < 2^26」的註解拿掉。質數和 Q ≡ 1 mod 2N 照舊在執行時檢查。和其他選項一樣只在傳入的那次 cmake 有效。
+
+**測試 `[p4b-bounds]`**（每個 TEST build，排在 `[kern-red]` 之後；只用測試自己的產生器，不碰其他群組的金鑰）：
+1. 每個上限在邊界上、和邊界外一步：Q = 106,524,673、203,274,241、403,150,849、872,132,609，用 128-bit 整數另外算一次（不呼叫 `Bounds.h`），和 `Bounds.h`、`kern::plan_reference`、`kern::ref_refusal` 的判斷都相同；第一層在 2^30／2^30 + 1、sign step 在 1,518,500,250／1,518,500,251；F12(d)：Q = 140,086,388（只做算術，不必是質數）時把取模後的值算成一項會少放一個乘積（234 而不是 235），4 個測試質數上看不出這個差別。
+2. `inner_product_lazy`：每個 Q、L = 1、4、15、T − 1、T、T + 1、T + 2、2T + 3、4T + 8（最後一個若只在最後取模一次會超過 2^64），全部 Q − 1 和隨機的運算元、有沒有加數、in place，和逐項 `mul_mod_u64` 的和相同；L ≤ T 走一次取模、L > T 走分段。
+3. P2 的層：在每個 Q 上建一個 ring（gadget 1–15 位，金鑰在 [Q − Q/16, Q) 裡，讓和接近上限），用 scheme 的 layer 程式跑第 1 層（存的和推出的 K_0），L 取在每個邊界的兩側（上表），owner 1、7（反向）、n/A（OpenMP build 另加一個真的 4 執行緒 team），新的 context 和工作列填了舊值的 context，HEXL 的 NTT 和硬體能跑的每個 engine：和逐項計算的模型逐位元相同；每次跑完，工作區和 seam 列留下的每個部分和都 < 2^62，不先取模的 fix-up 的 head + tail 也 < 2^62；src_per_reduce = 0 的 L 被拒絕，訊息寫出不等式。第一層用每個 Q 最大的 L（872,132,609 時 L = 15 > T，P_v 走分段）。
+4. 到 2^30.4：`LazyReducer`（另外到 2^31 以下最大的 ≡ 1 mod 2048 質數）、`mul_u32`、modulus switch（double；到 q 和 Q′ 的表 2^22..2^30，包括離捨入的 tie 最近的輸入）、HEXL 的 NTT（round trip，以及和 128-bit schoolbook 比的負循環乘積）。
+
+`LazyReducer::reduce` 在 Q ≥ 2^26 時其實到 2^64 都算得對（商的誤差 < 3·2^−53·2^38），所以少一次取模在這些 Q 不會讓輸出出錯，輸出的比對看不出來；因此第 3 項另外檢查程式留下的每一列，第 2 項用只取模一次就會超過 2^64 的長度。測試抓不抓得到錯（在 repository 外的副本裡一次改壞一處，`NTRU_TESTS=p4b-bounds`）[M]：拿掉原位取模，15 項中 2 項失敗（403,150,849 和 872,132,609 的列 ≥ 2^62）；`inner_product_lazy` 不分段，4 項失敗（每個 Q 的 L = 4T + 8）；src_per_reduce 不把取模後的值算成一項（F12(d) 的錯），1 項失敗（Q = 140,086,388 的檢查）。
+
+**報表的 CPU 數**（R4-5 計時階段的發現 F-T1）：`threads:` 第二行的 `affinity N CPUs` 和超額的紅字警告，以前用主執行緒自己的 `sched_getaffinity(0)`，而設了 `OMP_PROC_BIND` 時 libgomp 啟動時就把主執行緒綁到第一個 place，所以 `OMP_PROC_BIND=close OMP_PLACES=cores` 會印出 `affinity 1 CPU` 和錯的警告。現在是 `par::team_cpus(T)`：開一個 T 個執行緒的區域，每個執行緒讀自己的 mask，取聯集，也就是這個 team 可以用的 CPU。`BENCH_THREADS` 的那一行也一樣。真的超額時照樣警告 [M]（`THREADS=4`、n=2048 VAR8 P2，這台 VM 4 個 core、每 core 1 個執行緒）：
+
+| 執行方式（`OMP_NUM_THREADS=4`） | `affinity` | 警告 |
+| --- | --- | --- |
+| `OMP_PROC_BIND=close OMP_PLACES=cores` | 4 CPUs（以前是 1） | 沒有（以前有，是錯的） |
+| 沒有綁定 | 4 CPUs | 沒有 |
+| `OMP_PROC_BIND=spread OMP_PLACES=threads` | 4 CPUs | 沒有 |
+| `OMP_PROC_BIND=master OMP_PLACES=cores`（4 個執行緒都綁在主執行緒的 core） | 1 CPU | `WARNING: 4 threads on 1 CPU` |
+| `taskset -c 0` | 1 CPU | `WARNING: 4 threads on 1 CPU` |
+
+**c8a 的原型**（`scripts/experiments/kernels/`）：design_kernels 的原型 `smallntt.h`、`ntt_proto.cpp`、`blockmac.h`、`mac_proto.cpp`、`layer_proto.cpp` 和 `build_and_run.sh`（沒有 binary、沒有結果檔）。script 從 repository 的任何位置都能跑：HEXL 的位置用 `--hexl DIR` 或 `HEXL_DIR`（預設 `/usr/local`，和 `CMakeLists.txt` 相同），binary 編到 repository 外面的 `--out` 目錄，開頭印出機器的資訊。使用者在 c8a.xlarge 上的跑法和要送回來的東西見 `scripts/README.md` 的 `experiments/` 一節；關卡 G-K0 是 `layer_proto 2048 15 5` 的 C 列 median/A ≤ 0.85（plan 8.2）。
+
+**驗證（第二部分，開發機）[M]：**
+- `[p4b-bounds]`：15 項全部通過（n=2048 VAR8 P2，約 45 秒）。四個 Q 的門檻就是上表；`inner_product_lazy` 在 L ≤ T 一次取模、L > T 分段，兩邊都等於逐項的和；P2 的層：403,150,849 的 L = 8／10／15 每 3／2／1 個 source 原位取模，L = 5、7、8、10、15 取模後推導；872,132,609 的 L = 2／3／4／6 每 3／2／1／1 個，L = 7、15 被拒絕（存的和推出的 K_0）；第一層在 872,132,609 的 L = 15 用分段的 P_v；全部和模型逐位元相同，留下的每一列 < 2^62。到 2^30.4：`LazyReducer` 在 132 萬個值、modulus switch 在 132,432 個輸入上都正確（其中 2,100 個離 tie 不到 2^-21，有 100 個捨入到另一邊，這在 double 的誤差以內，40678cc 起就是這樣，和 back end 無關）。
+- TEST（全部群組）：n=2048 VAR8 P2 序列 build 在 `NTRU_KERNELS=hexl` 和 `auto`（→ ifma）各 147 項，n=2048 VAR8 P2 `P2_DERIVE_K0` 在 `hexl` 和 `auto` 各 147 項，全部通過；`THREADS=4` 的 n=2048 VAR8 P2 在 `OMP_NUM_THREADS=4 NTRU_KERNELS=auto` 下 152 項全部通過（`[p4b-bounds]` 的層另外在真的 4 執行緒 team 上跑，`[threads]` 的實際 team 最大是 4）。（驗證時一度在改過 `CMakeLists.txt` 之後直接 `make`：cmake 自動重跑時沒有帶原本的 `-D` 選項（選項不留在 cache），那幾個 build 變成預設的論文參數；重新用完整的選項設定後重跑，上面是重跑的結果。改了 `CMakeLists.txt` 之後要用完整的選項重跑 cmake。）
+- critique F3 的 build（`-DACC_Q=108986369 -DACC_WIDTHS=7,7,7,6 -DAUT_WIDTHS=7,7,7,6`，有和沒有 `ENABLE_P2`）：整個 TEST 在 `hexl` 和 `auto` 下各 147 項，全部通過，沒有例外（第一部分時停在 `[lazy]`）。唯一一個只因為 Q 而會失敗的檢查是 `[threads]` T2 的推出 K_0：7010691 的 `p2_layer2_ref` 在 Q ≥ 2^26 拒絕推出 K_0（在 repository 外的副本裡強制用它，整個 TEST 停在 `error: p2_layer2: bound of the unreduced K_0 derivation`）。修正在測試裡：這種 build 改和逐項計算的模型比，沒有放寬任何上限。plan 在這個 Q 寫出 `inner_product_lazy ... L=4 yes`、`P2 stored K_0 src_per_reduce=...=97>=4 yes`（P0 build：`L=5 yes`、`P0 sign step ... yes`）：Q = 2^26.7 仍走 40678cc 的程式路徑。
+- 逐位元（`scripts/bitid.sh check S2_40678cc.txt --quick`）：預設 build 10 組 PASS，沒有改變、缺少或新增的行（`kernels=hexl in 10 runs`）；同一個 build 目錄加 `--env 'NTRU_KERNELS=auto'`：10 組 PASS，每一行都相同（`kernels=ifma in 10 runs`）。整份報表和 40678cc 比（n=2048 VAR8 P2，`FIXED_SEED=7`）：FAILURE_PROBABILITY 只多出 `kernels:` 一行，BOOTSTRAP 另外只有計時的數字不同。
+- Profile（n=2048 對等設定 `-DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=5,5,5,5,5 -DKS_BQ=4 -DKS_DROP=4 -DMSG_BITS=2`，`FIXED_SEED=7`）：40678cc、這一版的 `hexl` 和 `auto` 的計數表完全相同（每個 message 920 次主迴圈 transform、3,864.22 次乘加），`CIPHERTEXT_HASH` 都是 `130a55edc5127671`。
+- `ACC_Q`：108986369、2147483647 通過 cmake；2147483648、4294967296、99999999999 報「must be below 2147483648」；abc、0925697、-5、1e5 報「decimal number without sign or leading zeros」；選項不留在 cache。
+- 報表的 CPU 數：上表的五種執行方式。
+- `scripts/experiments/kernels/build_and_run.sh`（`--quick` 約 20 秒，完整的版本約 40 秒，都含編譯，`--out` 是 repository 外的目錄）：`ALL BIT-EXACT`、每個乘加 kernel `bit-exact`、每次執行 exit 0，repository 裡沒有留下檔案。VM 上的數字（有其他工作在跑）不代表 c8a。
+- `scripts/check_isa.sh`：PASS。`-Wall -Wextra`：新的程式沒有警告。
+- 這一部分沒有計時。
+
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
@@ -774,14 +851,15 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
 | `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
-| `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（23,256 個 plan 的不變量，含有空 owner 的 2n/A 和 4096 個 owner，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同；T2、T4、T5 的每個情況先在新的 context、再在工作列都填上舊值的同一個 context 上各跑一次。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；`ep_ntt` 拿到 15 位的 gadget 時把執行緒 0 的 digit 列配置到夠用、結果等於直接分解的，digit 列放不下 gadget 的工作區被拒絕；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
+| `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（23,256 個 plan 的不變量，含有空 owner 的 2n/A 和 4096 個 owner，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同（R4-2：7010691 的 layer 不適用這個 build 的 Q 時，例如推出 K_0 而 Q ≥ 2^26，改和逐項計算的模型比，check 那一行寫出用的是哪一個）；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同；T2、T4、T5 的每個情況先在新的 context、再在工作列都填上舊值的同一個 context 上各跑一次。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；`ep_ntt` 拿到 15 位的 gadget 時把執行緒 0 的 digit 列配置到夠用、結果等於直接分解的，digit 列放不下 gadget 的工作區被拒絕；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
 | `[kern-ntt]` | R4-2，每個 TEST build 都跑，測硬體能跑的每個 engine（和 `NTRU_KERNELS`、`HEXL_DISABLE_*` 無關；第 3 節 R4-2）：IFMA52 和 U32 engine 在 Q = 925,697、5,308,417、11,778,049、25,417,729、108,986,369、203,274,241、這個 build 的 Q，以及 536,881,153（2^29，只有 IFMA52；U32 必須拒絕）。每個 Q：全部 2N 個基底向量 ×｛1, Q−1｝、全部 Q−1、交錯、150 個隨機和 150 個小的有號 digit，forward CANON 和 inverse 等於 HEXL `ComputeForward`／`ComputeInverse(., ., 1, 1)`，TWO_Q／RAW ≡ HEXL mod Q 且 < 2Q／21Q，in place 和 out of place、對齊和沒對齊的列都相同。另寫一個 engine 的模型（照設計寫，有自己的 reduction 規劃器），它的 RAW forward 和 inverse 和 engine 逐位元相同，每個 stage 看到的最大值都在規劃器的上限以內，兩邊的 reduction 規劃也相同。上限在邊界上的判斷（21Q < 2^32 在 204,522,252／204,522,253，19Q < 2^32、21Q < 2^52 同樣）、IFMA52 拒絕 19Q < 2^52 ≤ 21Q 的質數、N = 512 被拒絕、U32 的 inverse 在 Q > 2^30 無法規劃；dispatcher：`auto` 的選擇、`HEXL_DISABLE_*`、指定不能用的 back end 丟 `kern::Unavailable` 並寫出原因、上限不成立時改用 HEXL 並寫出不等式；scheme：`gen_sk_key()` 之後 `set_kernels()` 被拒絕，每個可用的 back end 的 `decompose_ntt_to` 給出和 `hexl` 相同的 digit 列 |
 | `[kern-red]` | R4-2：Split52、DoubleMullo 和 scalar 的取模，在每個 preset 的 Q、108,986,369、203,274,241 和這個 build 的 Q：邊界值（0、Q−1、Q、2^51 ± 1、2^52 ± 1、2^62 − 1）、kQ ± 2（k 從 1 到 ⌊(2^62−1)/Q⌋ 的頭尾各 4,096 個、2 的冪次和相鄰的值、10 萬個隨機的 k）和 4M 個 < 2^62 的隨機值都等於 x mod Q（Split52 另外到 2^63），也測 in place 和不是 8 的倍數的長度；以及三種取模對 Q 的限制在邊界上的判斷 |
+| `[p4b-bounds]` | R4-2 第二部分，每個 TEST build：參照路徑（`helper.h` 的內積、P2 的層）在 Q = 106,524,673、203,274,241、403,150,849、872,132,609 的上限。每個上限在邊界上和邊界外一步用 128-bit 整數另外算，和 `Bounds.h`、plan、拒絕訊息相同（另有第一層 2^30、sign step 1,518,500,250、F12(d) 的 Q = 140,086,388）；`inner_product_lazy` 在一次取模和分段的兩側（到 4T + 8 個乘積）等於逐項 `mul_mod_u64`；scheme 的 layer 程式在每個 Q 的 ring 上（L 在原位取模、取模後的推導、拒絕的邊界兩側，存的和推出的 K_0，owner 1、7 反向、n/A，新的和填了舊值的 context，HEXL 和每個能跑的 engine）和逐項計算的模型逐位元相同，留下的每一列 < 2^62，該拒絕的 L 被拒絕；到 2^30.4 的 `LazyReducer`、`mul_u32`、modulus switch 和 HEXL 的 NTT（第 3 節 R4-2 第二部分） |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
 
-R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。R4-2 的 `[kern-ntt]` 在每個 build 加 18 項（這個 build 的 Q 不在列出的 Q 裡時多一項；CPU 沒有 IFMA 或沒有 AVX-512 時，那個 engine 的項目略過）、`[kern-red]` 加 7 項（同樣，這個 build 的 Q 不在列出的 Q 裡時多一項）：n=2048 VAR8 P2 序列 build 共 132 個，`THREADS=4` 的 build 137 個。兩個群組排在 `[threads]` 之後，不抽亂數（只用測試自己的產生器），所以其他群組的金鑰不變；TEST 開頭多一行 `kernels:`。
+R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。R4-2 的 `[kern-ntt]` 在每個 build 加 18 項（這個 build 的 Q 不在列出的 Q 裡時多一項；CPU 沒有 IFMA 或沒有 AVX-512 時，那個 engine 的項目略過）、`[kern-red]` 加 7 項（同樣，這個 build 的 Q 不在列出的 Q 裡時多一項）：n=2048 VAR8 P2 序列 build 共 132 個，`THREADS=4` 的 build 137 個。兩個群組排在 `[threads]` 之後，不抽亂數（只用測試自己的產生器），所以其他群組的金鑰不變；TEST 開頭多一行 `kernels:`。R4-2 第二部分的 `[p4b-bounds]` 在每個 build 加 15 項（它的 Q 是固定的四個，和 build 無關），排在 `[kern-red]` 之後，同樣不抽亂數：n=2048 VAR8 P2 序列 build 共 147 個，`THREADS=4` 的 build 152 個。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；
@@ -1007,11 +1085,13 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 - **P3-C 與 GP25 的比較**：2-bit LUT 的功能已經對等，比較表要在論文機器上用同一組 2-bit 參數重跑。3-bit 除了 n=8192 VAR8 換長 KS gadget 之外，都需要更大的 q，這裡沒有做。
 - **R4-1 的安全度（S4 與 f_s）**：`KS_QBITS` 的 preset 只有在原版 DvW estimator 和 Lattice Estimator 對 S4（使用者金鑰 F 在 Q′）和 f_s（σ_e = 1）都通過之後才能宣稱；輸入見第 3 節 R4-1 的「安全度的關卡」和 `docs/estimator_inputs.md`。n=2048 的 S4 先跑。
 - **R4-5 多執行緒的速度**：開發 VM 上只有成對的倍數，論文要用的數字要在 c8a 上量（design_threads 第 13 節）：
-  - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，例如 `OMP_NUM_THREADS = '1'`；執行緒數以報表的 `threads:` 行為準。用 `OMP_PROC_BIND` 綁定時報表的 `affinity 1 CPU` 和超額警告是錯的，見第 3 節 R4-5「VM 計時 [M]」）。
+  - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，例如 `OMP_NUM_THREADS = '1'`；執行緒數以報表的 `threads:` 行為準。報表的 `affinity` 從 R4-2 起是整個 team 可以用的 CPU 數，用 `OMP_PROC_BIND` 綁定時也正確，見第 3 節 R4-2「報表的 CPU 數」）。
   - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）；報表的 `threads:` 行要寫出 T 個執行緒，沒有「OpenMP gives ... a team of」的註記。
   - 吞吐量：4 個單執行緒的 process 同時跑，每個用 `taskset` 綁一個 core。
   - 16 vCPU 以上的機器：T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）；n=8192 在多執行緒時可能受記憶體頻寬限制（design_threads 8.2 [Inf]）。
   - 論文的主要比較仍是單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式，並報 core-time per message。
+
+- **R4-2 kernel 的關卡 G-K0（c8a.xlarge，plan 8.2）**：在 repository 的根目錄跑 `sh scripts/experiments/kernels/build_and_run.sh > results_c8a.txt 2>&1`（開發 VM 上約 40 秒，含編譯；HEXL 不在 `/usr/local` 時加 `--hexl DIR`），把整個 `results_c8a.txt` 送回來（`scripts/README.md` 的 `experiments/` 一節）。門檻是 `layer_proto 2048 15 5` 的 C 列 median/A ≤ 0.85；結果決定下一步 blocked MAC 的 back end、forward 的輸出模式，以及 `KERNELS` 的預設要不要改成 `AUTO`（plan 8.3 第 1 點，你決定）。
 
 ## 8. Commit 清單
 

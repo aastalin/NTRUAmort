@@ -134,6 +134,38 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - 這兩個檔案在開發機上只做過編譯檢查，沒有執行；原因見 `docs/COMPARISON.md`。
 - `layers.py`：BatchBoot 每個 batch 的 EMPmul 層數模型：artifact 原本的結構、`bb_fair fixed` 的結構，以及金鑰涵蓋整個環時的結構（接受機率和 δ 用精確計數；只用標準函式庫）。
 
+`kernels/`：R4-2 kernel 的設計原型（design_kernels 第 4、5、11 節），也就是使用者在 c8a.xlarge 上要跑的關卡 G-K0（plan 8.2）。這些不在 CMake build 裡；repository 裡真正的實作在 `include/kernels/`、`src/kernels/`（`docs/IMPROVEMENTS.md` 第 3 節 R4-2）。
+
+- `smallntt.h`：不需逐層修正的 NTT（IFMA52 和 U32 兩種算術、inverse 的 reduction 規劃器）；`ntt_proto.cpp`：它和 HEXL `ComputeForward`／`ComputeInverse(., ., 1, 1)` 逐位元比對（每個 preset 的 Q、108,986,369 和一個 2^29 的質數；全部基底向量、極端值和隨機輸入），再和 HEXL 的 NTT 計時。
+- `blockmac.h`：register blocking 的乘加（S × K × D 的 block、Split52 和 DoubleMullo）；`mac_proto.cpp`：它和 `helper.h` 的 kernel 逐位元比對，再計時（VAR8 和論文的 Q）。
+- `layer_proto.cpp`：一個 P2 2-bit 層的一步，in situ（每個 source：INTT、分解、3 次 forward NTT、乘加、寫回）：A 是今天的程式，B 換成 blocked IFMA 乘加，C 再換成不需修正的 IFMA NTT，U 全部用 U32（沒有 IFMA 指令）。
+- `build_and_run.sh`：把三個原型編到 repository 外面的目錄並執行，先印出機器的資訊。
+
+在 c8a.xlarge 上，從 repository 的根目錄：
+
+```sh
+sh scripts/experiments/kernels/build_and_run.sh > results_c8a.txt 2>&1                      # 開發 VM 上約 40 秒（含編譯）
+sh scripts/experiments/kernels/build_and_run.sh --hexl /opt/hexl > results_c8a.txt 2>&1      # HEXL 不在 /usr/local 時
+```
+
+| 參數 | 預設 | 作用 |
+| --- | --- | --- |
+| `--hexl DIR` | 環境變數 `HEXL_DIR`，否則 `/usr/local`（和 `CMakeLists.txt` 相同） | HEXL 的安裝位置：`DIR/include/hexl/hexl.hpp`、`DIR/lib/libhexl.*` |
+| `--out DIR` | 環境變數 `OUT`，否則 `${TMPDIR:-/tmp}/ntru_kernel_proto` | binary 放的目錄；不能在 script 自己的目錄裡，repository 裡不會留下 binary |
+| `--cpu N` | 環境變數 `CPU`，否則 2 | 每次執行用 `taskset -c N` 固定在這個 CPU；沒有 `taskset` 時不固定 |
+| `--quick` | — | 短的版本：逐位元比對照樣完整，計時的輪數和層數較少（開發 VM 上約 20 秒），只用來確認能編譯、能跑 |
+
+- 需要 C++20 的編譯器（環境變數 `CXX`，預設 `g++`）和 AVX-512 F/DQ/VL；IFMA 的列需要 AVX-512 IFMA（c8a 的 Zen 5 有）。編譯用 `-O3 -march=native -mprefer-vector-width=512`。
+- 執行順序：`ntt_proto`（逐位元比對和計時）、`HEXL_DISABLE_AVX512IFMA=1` 的 `ntt_proto bench`（HEXL 沒有 IFMA 的路徑）、`mac_proto`（VAR8）、`mac_proto 925697`（論文的 Q）、`layer_proto` 在 n=2048 L4、n=2048 L5、n=8192 L4，以及關掉 HEXL IFMA 的 n=2048 L4。任何一個逐位元比對失敗時，那一次的 exit code 不是 0，最後一行寫出來，script 也 exit 1。
+- 輸出開頭是機器的資訊：日期、`uname`、`lscpu`、`lscpu -C`、SMT 是否開啟、CPU 的 AVX-512 旗標、編譯器版本、HEXL 的位置、repository 的 commit（原型被改過時會註明）。
+
+**要送回來的**：整個 `results_c8a.txt`（包括開頭的機器資訊；不要只抄部分數字）。我們會讀：
+- `ntt_proto`：`ALL BIT-EXACT`，以及 HEXL、IFMA52、U32 的 forward／inverse 時間（含 HEXL 關掉 IFMA 的那一次）：自己的 NTT 在 Zen 5 上有沒有比 HEXL 快。
+- `mac_proto`：每一列的時間：IFMA52 和 U32 的乘加在 Zen 5 上差多少、S = 4 的 block、金鑰放在暫存器或從 L1 讀。
+- `layer_proto 2048 15 5` 裡 `C B + correction-free IFMA NTTs` 那一列的 `median/A`：**G-K0 的門檻是 ≤ 0.85**。它和 B、U 兩列一起決定下一步（乘加，S3b）用哪個 back end、forward 用哪個輸出模式，以及 `KERNELS` 的預設要不要改成 `AUTO`（plan 8.3 第 1 點，使用者決定）。
+
+開發 VM 上 `--quick` 和完整的版本都跑過（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 第二部分）；那只是確認 script 能用，VM 的數字不代表 c8a。
+
 ## `tables` 的比對規則
 
 - σ 相差 0.1% 以內；log2 p_fail 相差 max(0.15, 文件最後一位的半個單位)；其他數字完全相等，或在文件顯示的精度內四捨五入相同。
@@ -278,7 +310,7 @@ scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 
 - `-DFIXED_SEED=s`（cmake，非負整數，預設不設）：程式裡每個取樣器第一次使用時建立自己的亂數產生器；第 k 個建立的用 `seed_seq{s, k}` 初始化（`include/Util.h` 的 `make_seeded_rng()`）。整個執行過程（金鑰、密文、雜訊）因此可以重現。cmake 會出 warning，BOOTSTRAP 和 FAILURE_PROBABILITY 的報表也會印一行紅字：**只能用來做比對，絕不能用來產生真正的金鑰**。沒有設定時，程式和原本完全相同（256 bit 的 `random_device` 種子）。
 - `CIPHERTEXT_HASH <16 位十六進位>`：BOOTSTRAP 在計時迴圈之後，對 bootstrap 輸出的 n 個係數依序做雜湊。`FAILURE_HASH`：同一個雜湊函式依序套用到 FAILURE_PROBABILITY 每一次試驗的輸出（所有金鑰組，依試驗順序）。兩行在每個 build 都會印出。
 - `BITID <名稱> <值>`：執行結束時一起印出，一行一個值，浮點數用 `%.17g`（可以逐位元還原）。包括 `param.*`（R4-1 起含 `param.q_ks`，key switch 的模數）、`gadget.*`、`blind_rotation.*`、`size.*`（位元組）、`model.*`（各 E 項、σ、log2 p_fail）、`two_key.*`、`lut.*`、`claim.*`、`ks.*`（R4-1，只在升高模式：Q′、Q′ 上的 gadget、KSK、E_ms1／E_ms2 和兩個 E_ks 項）、`sec.*`、`ciphertext_hash`、`verification`，以及 FAILURE_PROBABILITY 的 `failure_hash`、`fail.*`（每組金鑰和合併的 count、mean、rms、max，失敗數、r、SE、由實測 RMS 算出的 p_fail）、`probe.*`（每個 probe 的每組金鑰和合併統計）。人看的報表內容不變，只是多了這些行。
-- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`kern-ntt`、`kern-red`（R4-2）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
+- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`kern-ntt`、`kern-red`、`p4b-bounds`（R4-2）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
 
 ## `check_isa.sh`：kernel TU 的指令集與 ODR 檢查（R4-2，T8）
 
