@@ -348,10 +348,26 @@ if(NOT P_FAIL_CLAIM STREQUAL "" AND TWO_KEY AND KS_QBITS STREQUAL "")
 endif()
 
 # Optional overrides of single accumulator parameters (empty = use the preset)
-run_option(ACC_Q      "")   # override Q (prime, Q = 1 mod 2N, Q < 2^26)
+run_option(ACC_Q      "")   # override Q: a prime Q = 1 mod 2N below 2^31 (both checked at run time)
 run_option(ACC_NOISE  "")   # override bsk/ksk_aut noise: TERNARY, UNIFORM<B> (values -B..B) or CBD<eta>
 run_option(ACC_WIDTHS "")   # override accumulator gadget digit widths, low to high, e.g. 6,6,6,6
 run_option(AUT_WIDTHS "")   # override automorphism gadget digit widths
+# R4-2: ACC_Q is a decimal number below 2^31 (helper::LazyReducer, the 32-bit products of the inner
+# products); from 2^26 on the reference path keeps its sums below 2^62 by the exact bounds of
+# design_presets 3.5 (chunked inner products, in-place reductions of the P2 layers, the reduced K_0
+# derivation), and the kernels: report line says what runs. Primality and Q = 1 mod 2N stay run-time
+# checks. No leading zero: the value becomes a C++ literal, where a leading 0 means octal.
+if(NOT ACC_Q STREQUAL "")
+    if(NOT ACC_Q MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "ACC_Q must be a decimal number without sign or leading zeros (got '${ACC_Q}'): a prime "
+                            "Q = 1 mod 2N below 2147483648 = 2^31")
+    endif()
+    string(LENGTH "${ACC_Q}" _acc_q_digits)
+    if(_acc_q_digits GREATER 10 OR ACC_Q GREATER_EQUAL 2147483648)
+        message(FATAL_ERROR "ACC_Q=${ACC_Q} must be below 2147483648 = 2^31 (helper::LazyReducer and the 32-bit products "
+                            "of the inner products take Q < 2^31)")
+    endif()
+endif()
 # R4-1: Q' must differ from Q (AmortizedScheme::set_ks_modulus() counts transforms by modulus); no preset Q
 # is a prime of the Q' table, so only ACC_Q can collide
 if(NOT KS_QBITS STREQUAL "" AND ACC_Q AND ACC_Q EQUAL _ks_mod)

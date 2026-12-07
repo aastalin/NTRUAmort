@@ -657,11 +657,28 @@ void AmortizedScheme::set_kernels(kern::Backend b)
 
 // The checks a stage makes once, before any of its rows is computed (rule R6): the kernels inside
 // then meet no configuration they would refuse. Same conditions and messages as the kernels' own.
+// R4-2: inner_product_lazy takes every modulus the reducer takes (design_presets 3.5 item 1: one
+// reduction while L (Q-1)^2 + Q < 2^62, else the chunked loop); what remains to check is that one
+// product fits on top of a reduced value, (Q-1)^2 + Q < 2^62 (always, for Q < 2^31).
 void AmortizedScheme::check_acc_config(const helper::Gadget& g) const
 {
     if( g.L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
-    if( red_Q.mod>=(1ULL<<26) ) throw std::runtime_error("inner_product_lazy: modulus must be below 2^26");
+    const std::string ip = kern::ref_refusal(kplan.ref, kern::RefStage::INNER_PRODUCT);
+    if( !ip.empty() ) throw std::runtime_error(ip);
     helper::gadget_decompose_raw_check(g);
+}
+
+AccRing AmortizedScheme::acc_ring() const
+{
+    AccRing r;
+    r.Q = Q;
+    r.red = red_Q;
+    r.g = &gadget_Q;
+    r.tab = &ntt_tab;
+    r.hexl = engine_Q.get();
+    r.eng = acc_ntt.get();
+    r.ref = kplan.ref;
+    return r;
 }
 
 // Every thread's accumulator-ring rows: N words each, and the digit rows 1..L-1 of the longest of
@@ -712,7 +729,7 @@ void AmortizedScheme::prepare_context(BootContext& ctx)
     prepare_ws(ctx);
 #if defined(BLIND_ROTATION_P2)
     if( has_p2_keys() ) {
-        prepare_p2_ws(ctx, 4);
+        prepare_p2_ws(ctx, 4, gadget_Q.L);
         p2_plans(ctx);   // sizes the seam rows of every layer
         prepare_arrays(ctx, p2_has_last());
     }
@@ -1114,29 +1131,36 @@ void AmortizedScheme::restore_legacy_keys()
 void AmortizedScheme::decompose_ntt_to(const uint64_t* d_hat, const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out,
                                        kern::FwdMode mode)
 {
+    decompose_at(*engine_Q, acc_ntt.get(), Q, d_hat, g, w, dig_out, mode);
+}
+
+// the body of decompose_ntt_to on given engines at modulus mod (R4-2: also the P2 layers of a ring at
+// another modulus, AccRing)
+void AmortizedScheme::decompose_at(intel::hexl::NTT& hexl, const kern::AccNtt* eng, uint64_t mod, const uint64_t* d_hat,
+                                   const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out, kern::FwdMode mode)
+{
     if( g.L==0 || w.coeff.size()<N || w.t.size()<N ) {
         throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(g.L)
                                  + " digits (size them with prepare_ws())");
     }
-    const kern::AccNtt* eng = acc_ntt.get();
     {
-        PROF_COUNT_INV(Q, 1);
+        PROF_COUNT_INV(mod, 1);
         PROF_SEG(prof::SEG_NTT);
         if( eng ) eng->inverse(w.coeff.data(), d_hat);
-        else      engine_Q->ComputeInverse(w.coeff.data(), d_hat, 1, 1);
+        else      hexl.ComputeInverse(w.coeff.data(), d_hat, 1, 1);
     }
     {
-        PROF_COUNT_DECOMP(Q, 1);
+        PROF_COUNT_DECOMP(mod, 1);
         PROF_SEG(prof::SEG_DECOMP);
-        helper::gadget_decompose_raw(dig_out, w.coeff.data(), N, Q, g, g.j0(), w.t.data());
+        helper::gadget_decompose_raw(dig_out, w.coeff.data(), N, mod, g, g.j0(), w.t.data());
     }
     const size_t rows = g.fwd();
     for( size_t r=0; r<rows; r++ ) {
         uint64_t* dj = dig_out + r*N;
-        PROF_COUNT_FWD(Q, 1);
+        PROF_COUNT_FWD(mod, 1);
         PROF_SEG(prof::SEG_NTT);
         if( eng ) eng->forward(dj, dj, mode);
-        else      engine_Q->ComputeForward(dj, dj, 1, mode==kern::FwdMode::RAW ? 4 : 1);
+        else      hexl.ComputeForward(dj, dj, 1, mode==kern::FwdMode::RAW ? 4 : 1);
     }
 }
 
@@ -1184,6 +1208,8 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
 void AmortizedScheme::sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
 {
     check_acc_config(gadget_Q);
+    const std::string sign = kern::ref_refusal(kplan.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
+    if( !sign.empty() ) throw std::runtime_error("sign_rotate_ntt: " + sign);
     prepare_ws(ctx);
     par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_rows(w, acc, scaled, bsk, k_b, k_e); });
 }

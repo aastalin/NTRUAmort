@@ -76,21 +76,44 @@ constexpr bool derived_kc_ok(uint64_t K, uint64_t D, uint64_t Q, uint64_t A = 1)
     return Q + 2*derived_kc(K, D, Q, A) < pow2(62);
 }
 
-// ---- the reference path (helper.h, src/P2.cpp; design_presets 3.5 items 1-4)
+// ---- the reference path (helper.h, src/P2.cpp; design_presets 3.5 items 1-4, critique F12(c, d))
+//
+// helper::LazyReducer::reduce takes x < 2^62. A running sum that starts from a reduced value (an
+// addend, a carry, a row reduced in place: below Q) and adds `terms` products of canonical residues
+// stays at or below Q - 1 + terms (Q-1)^2: hence the "+ Q" of the sums below. Below Q = 2^26 every
+// condition holds for every gadget (L <= 15), so the code paths of 40678cc run unchanged.
 
-// inner_product_lazy: L products of canonical residues plus an addend below Q, reduced once
+// inner_product_lazy: L products of canonical residues plus an addend below Q, reduced once (the
+// template kernels); otherwise the chunked loop reduces the running sum every max_sum_terms(Q)
+// products (above, A = 1: floor((2^62 - 1 - Q) / (Q-1)^2), at least 1 for every Q < 2^31)
 constexpr bool ip_lazy_ok(uint64_t L, uint64_t Q) { return u128(L)*(Q - 1)*(Q - 1) + Q < pow2(62); }
 // p2_layer2, stored K_0: the sources whose L products may enter an output before it must be
-// reduced, the reduced residue counted as one term (critique_correctness F12(d))
+// reduced, the reduced residue counted as one term (critique_correctness F12(d)); 0 if not even
+// one source fits (L (Q-1)^2 + Q >= 2^62). Below K (the contributions of one output) the rows
+// are reduced in place every src_per_reduce contributions.
 constexpr uint64_t src_per_reduce(uint64_t L, uint64_t Q) {
     return uint64_t((pow2(62) - 1 - Q) / (u128(L)*(Q - 1)*(Q - 1)));
 }
-// derived K_0 without reductions: an output sums at most 6 L (Q-1)^2 + Q
-constexpr bool derived_k0_unreduced_ok(uint64_t L, uint64_t Q) { return u128(6)*L*(Q - 1)*(Q - 1) + Q < pow2(62); }
+// derived K_0 without reductions (src/P2.cpp derive_p0_unreduced): P_0 = c + K3 - P_1 - P_2 - P_3
+// with K3 = 3 L Q^2 (a multiple of Q above P_1 + P_2 + P_3) is below Q + 3 L Q^2, and an output
+// sums P_0 of one source and P_1, P_2, P_3 (or wrapped products) of three others: at most
+// Q - 1 + 3 L Q^2 + 3 L (Q-1)^2. (design_presets 3.5 writes 6 L (Q-1)^2 + Q, which leaves out
+// the 3 L (2Q - 1) by which K3 exceeds 3 L (Q-1)^2.) Otherwise the reduced derivation runs.
+constexpr u128 derived_k3(uint64_t L, uint64_t Q) { return u128(3)*L*Q*Q; }
+constexpr bool derived_k0_unreduced_ok(uint64_t L, uint64_t Q) {
+    return derived_k3(L, Q) + u128(3)*L*(Q - 1)*(Q - 1) + Q < pow2(62);
+}
+// P2 layer 0 (p2_first_piece): an output sums K products of reduced values (K/2 offsets, two
+// monomial products each), its first contribution assigned: K (Q-1)^2 < 2^62 (fails from 2^30)
+constexpr bool layer0_ok(uint64_t K, uint64_t Q) { return u128(K)*(Q - 1)*(Q - 1) < pow2(62); }
+// the P0 sign step (sign_rotate_rows): ACC (NTT(X^-a) + Q - NTT(X^a)) multiplies a residue by a
+// value below 2Q before one reduction: (Q-1)(2Q-1) < 2^62 (fails from about 2^30.5)
+constexpr bool sign_step_ok(uint64_t Q) { return u128(Q - 1)*(u128(2)*Q - 1) < pow2(62); }
 
 // ---- reductions of a 64-bit sum to [0, Q) (design_kernels 5.2)
 
-// helper::LazyReducer (and the scalar kernels): x < 2^62, 2^11 < Q < 2^31
+// helper::LazyReducer (and the scalar kernels): x < 2^62, 2^11 < Q < 2^31 (the operands of
+// helper::mul_u32 are then below 2^32, the sign step's value below 2Q too)
 constexpr bool lazy_reducer_ok(uint64_t Q) { return Q>(uint64_t(1) << 11) && Q<(uint64_t(1) << 31); }
 // Split52 (IFMA): x < 2^63; x = hi 2^51 + lo, lo + hi (2^51 mod Q) < 2^51 + 2^12 Q < 2^52 needs Q < 2^39
 constexpr bool split52_ok(uint64_t Q) { return Q>1 && Q<(uint64_t(1) << 39); }

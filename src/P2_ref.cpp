@@ -16,12 +16,53 @@
 //   [threads] tests (pieces, seams, row splits, owner partial sums) and of
 //   the later kernel and Stack A steps. Keep the bodies as they are: a
 //   change belongs in the new code, which the tests compare with these.
+//
+//   R4-2: a helper.h function the oracles share with the new code and a
+//   later step changes stays as it was for them (the R4-5 rule):
+//   inner_product_lazy_r45 below is helper::inner_product_lazy of 40678cc,
+//   whose calls here are renamed to it. The 40678cc version refused moduli
+//   from 2^26 on; there the copy computes the same residues with 128-bit
+//   sums and %, independently of helper.h's new chunked loop. The other
+//   bodies keep their 7010691 conditions, e.g. p2_layer2_ref still refuses
+//   the derived K_0 from Q = 2^26 on (the tests then use their term-by-term
+//   model of the layer instead).
 //---------------------------------------------------------------------------
 
 struct AmortizedScheme::RefWs {
     std::vector<uint64_t> coeff, t, dig, D, m, R, KS, p2;
     RefWs() { for( auto* w : { &coeff, &t, &D, &m, &R, &KS } ) w->assign(N, 0); }   // dig, p2: on first use
 };
+
+// helper::inner_product_lazy as of 40678cc (out may alias a[0] or add), for the oracles of this file
+static void inner_product_lazy_r45(uint64_t* out, const uint64_t* const* a, const uint64_t* const* b,
+                                   size_t L, const uint64_t* add, size_t len, const helper::LazyReducer& red)
+{
+    if( red.mod >= (1ULL<<26) ) {
+        // R4-2: 40678cc threw here ("modulus must be below 2^26"); exact 128-bit sums instead
+        for( size_t k=0; k<len; k++ ) {
+            unsigned __int128 s = add ? add[k] : 0;
+            for( size_t j=0; j<L; j++ ) s += static_cast<unsigned __int128>(a[j][k])*b[j][k];
+            out[k] = static_cast<uint64_t>(s % red.mod);
+        }
+        return;
+    }
+#define IP_CASE(l) case l: \
+        if( add ) helper::inner_product_kernel<l, true >(out, a, b, add, len, red); \
+        else      helper::inner_product_kernel<l, false>(out, a, b, add, len, red); \
+        return;
+    switch( L ) {
+        IP_CASE(1) IP_CASE(2) IP_CASE(3) IP_CASE(4) IP_CASE(5)
+        IP_CASE(6) IP_CASE(7) IP_CASE(8) IP_CASE(9) IP_CASE(10)
+        default: break;
+    }
+#undef IP_CASE
+    if( L+1 > red.max_terms() ) throw std::runtime_error("inner_product_lazy: too many terms");
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = add ? add[k] : 0;
+        for( size_t j=0; j<L; j++ ) s += helper::mul_u32(a[j][k], b[j][k]);
+        out[k] = red.reduce(s);
+    }
+}
 
 // ct is read through the const overloads only: the non-const Poly::data() would clear the NTT
 // flags of every input row (a write, and a data race once several threads gather from the rows)
@@ -144,7 +185,7 @@ void AmortizedScheme::ep_ntt_ref(RefWs& rw, uint64_t* out, const uint64_t* d_hat
         for( size_t j=1; j<L; j++ ) { a[t] = rw.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(Q, t);   // the extra X^a * ACC term of the sign step included
-        helper::inner_product_lazy(out, a, b, t, add, N, red_Q);
+        inner_product_lazy_r45(out, a, b, t, add, N, red_Q);
     }
 }
 
@@ -307,7 +348,7 @@ void AmortizedScheme::p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2L
             PROF_COUNT_MAC(Q, (k0_derived ? 3 : 4)*L);
             for( size_t u=(k0_derived ? 1 : 0); u<4; u++ ) {
                 for( size_t j=0; j<L; j++ ) b[j] = key.onehot[u][j].get_ntt_data();
-                helper::inner_product_lazy(P[u], a, b, L, nullptr, N, red_Q);
+                inner_product_lazy_r45(P[u], a, b, L, nullptr, N, red_Q);
             }
             if( k0_derived ) derive_p0(P[0], src, P[1], P[2], P[3], N, red_Q);
         }
@@ -322,7 +363,7 @@ void AmortizedScheme::p2_layer0_ref(uint64_t* acc, const Poly& scaled, const P2L
             for( size_t j=0; j<L; j++ ) ar[j] = rev + j*N;
             for( size_t u=0; u<2; u++ ) {
                 for( size_t j=0; j<L; j++ ) b[j] = key.merged[2+u][j].get_ntt_data();
-                helper::inner_product_lazy(R[u], ar, b, L, nullptr, N, red_Q);
+                inner_product_lazy_r45(R[u], ar, b, L, nullptr, N, red_Q);
             }
         }
         {

@@ -187,6 +187,28 @@ inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& r
 
 
 //---------------------------
+//   R4-2: the accumulator ring as the P2 layer bodies see it (design_presets 3.5)
+//---------------------------
+//
+// The modulus and its reducer, the accumulator gadget, the NTT tables (automorphism, monomials), the
+// engines of the decomposition and the reference path's plan of the sums (kern::RefPlan: the chunked
+// inner products, the in-place reductions of the middle layers below 4 sources per reduction, the
+// reduced K_0 derivation, the refusals). AmortizedScheme::acc_ring() is the scheme's own, made per
+// layer call (serially, before the layer's region); the [p4b-bounds] tests build one at another
+// modulus and gadget, and the same layer code runs there. A ring only points to objects that outlive
+// the call.
+struct AccRing {
+    uint64_t Q = 0;
+    helper::LazyReducer red;
+    const helper::Gadget* g = nullptr;            // the accumulator gadget (L = g->L)
+    const NttTables* tab = nullptr;               // automorphism and monomials at Q
+    intel::hexl::NTT* hexl = nullptr;             // HEXL's NTT at Q (ComputeForward/Inverse are not const in HEXL)
+    const kern::AccNtt* eng = nullptr;            // the kernel plan's NTT engine at Q (null: HEXL's)
+    kern::RefPlan ref;                            // kern::plan_reference(Q, g->L, ...)
+};
+
+
+//---------------------------
 //   Basic Scheme (shared)
 //---------------------------
 
@@ -394,7 +416,7 @@ private:
     /* R4-5: serial set-up of a context, before a stage runs (sizes only grow) */
     void check_acc_config(const helper::Gadget& g) const;                        // configuration checks before any region (R6)
     void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
-    void prepare_p2_ws(BootContext& ctx, size_t K) const;                        // P2 layer rows of every thread
+    void prepare_p2_ws(BootContext& ctx, size_t K, size_t L) const;              // P2 layer rows of every thread (L digits)
     void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
     // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
@@ -406,9 +428,17 @@ private:
         return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*R + u)*N;
     }
     // run the pieces of a layer plan owner by owner, then (only if some piece is split) the seam
-    // fix-ups: R seam rows per split piece. piece(ws, pc) computes one piece.
+    // fix-ups: R seam rows per split piece (split_reduce: their partial sums are reduced first, see
+    // p2_fixup). piece(ws, pc) computes one piece.
     template <class PieceFn>
-    void run_layer(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, PieceFn&& piece);
+    void run_layer(const AccRing& ring, BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, bool split_reduce,
+                   PieceFn&& piece);
+    // R4-2 (plan 3.5): the body of decompose_ntt_to on the given engines at modulus mod (the scheme's
+    // engine_Q, acc_ntt and Q; a test ring's own)
+    static void decompose_at(intel::hexl::NTT& hexl, const kern::AccNtt* eng, uint64_t mod, const uint64_t* d_hat,
+                             const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out, kern::FwdMode mode);
+    // decompose_ntt(w, src, g) of the P2 layers at a ring: its gadget's digit rows 1..L-1 into w.dig (CANON)
+    static void decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src);
 
     /* R4-5: reference oracles (src/P2_ref.cpp): the 7010691 bodies with a workspace of their own */
     struct RefWs;
@@ -545,19 +575,31 @@ public:
     // (the serial build) every piece is a whole class and runs the loop of the class unchanged.
     static constexpr size_t kBlockS = 4;   // sources per kernel block (alignment A = min(max(S, K), M))
     void p2_layer0(uint64_t* acc, const Poly& scaled, const P2Layer& key) { p2_layer0(ctx0, acc, scaled, key); }
-    void p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key);
+    void p2_layer0(BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key) { p2_layer0(acc_ring(), ctx, acc, scaled, key); }
     void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key) { p2_layer2(ctx0, acc, layer, key); }
-    void p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key);
+    void p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key) { p2_layer2(acc_ring(), ctx, acc, layer, key); }
+    // R4-2: the layers at a ring (the scheme's acc_ring(), or a test's ring at another modulus and gadget);
+    // they throw, before any row is computed, where the ring's plan refuses them (kern::ref_refusal)
+    AccRing acc_ring() const;
+    void p2_layer0(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key);
+    void p2_layer2(const AccRing& ring, BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key);
     // first layer, K one-hot keys (U = K/2 output offsets): sources [pc.i0, pc.i1) of the single class;
     // a split piece leaves U-1 head and U-1 tail rows in its seam slot
     template <size_t K>
-    void p2_first_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key, const par::Piece& pc);
+    void p2_first_piece(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
+                        const par::Piece& pc);
     // middle layer m >= 1 (shift w = 2^(2m-1)), K one-hot keys: sources [pc.i0, pc.i1) of class pc.r;
-    // a split piece leaves K-1 head and K-1 tail rows in its seam slot
+    // a split piece leaves K-1 head and K-1 tail rows in its seam slot. R4-2: where the ring's plan
+    // has fewer than K sources per reduction (stored K_0, or derived and reduced), every row is reduced
+    // in place after each src_per_reduce contributions (design_presets 3.5 item 2)
     template <size_t K>
-    void p2_mid_piece(BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key, const par::Piece& pc);
-    // after every piece of the plan: rows i0 .. i0+R-1 of split piece pc = reduce(head + tail of its predecessor)
-    void p2_fixup(BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, const par::Piece& pc);
+    void p2_mid_piece(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+                      const par::Piece& pc);
+    // after every piece of the plan: rows i0 .. i0+R-1 of split piece pc = reduce(head + tail of its
+    // predecessor); split_reduce (the in-place reductions of a middle layer): reduce(reduce(head) +
+    // reduce(tail)), as each partial sum is only below 2^62 by itself
+    void p2_fixup(const AccRing& ring, BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, const par::Piece& pc,
+                  bool split_reduce);
     // accumulators j < first_wrapping_acc() start from tv, the others (they wrap) from tv_wrap;
     // the NAND test vector is even, so the binary scheme uses T for both
     Poly bootstrapping_p2(Poly& ct) { return bootstrapping_p2(ctx0, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include "Util.h"
+#include "kernels/Bounds.h"
 
 
 namespace helper{
@@ -130,12 +131,48 @@ inline void inner_product_kernel(uint64_t* out, const uint64_t* const* a, const 
     }
 }
 
-// out[k] = (sum_{j<L} a[j][k]*b[j][k] + add[k]) mod red.mod, reduced once.
+// R4-2 (design_presets 3.5 item 1): how inner_product_lazy sums L products at modulus `mod`:
+// 0 = one reduction at the end (L (mod-1)^2 + mod < 2^62; every mod < 2^26 with L <= 15), else the
+// chunk of the chunked loop: the products per reduction of the running sum, floor((2^62 - 1 - mod) /
+// (mod-1)^2), at least 1 for every modulus LazyReducer takes
+inline uint64_t ip_lazy_chunk(size_t L, uint64_t mod) {
+    return kern::bounds::ip_lazy_ok(L, mod) ? 0 : kern::bounds::max_sum_terms(mod);
+}
+
+// The chunked loop of inner_product_lazy: the running sum (the addend or a reduced value, below mod,
+// plus at most `per` products) stays below 2^62. Chunk 0 reads a[0] and add, which out may alias,
+// before it writes out; the later chunks add their products to out and reduce it again.
+inline void inner_product_chunked(uint64_t* out, const uint64_t* const* a, const uint64_t* const* b, size_t L,
+                                  const uint64_t* add, size_t len, const LazyReducer& red, uint64_t per)
+{
+    if( per==0 ) throw std::runtime_error("inner_product_lazy: (Q-1)^2 + Q < 2^62 fails: not even one product fits");
+    const size_t c0 = static_cast<size_t>(std::min<uint64_t>(L, per));
+    for( size_t k=0; k<len; k++ ) {
+        uint64_t s = add ? add[k] : 0;
+        for( size_t j=0; j<c0; j++ ) s += mul_u32(a[j][k], b[j][k]);
+        out[k] = red.reduce(s);
+    }
+    for( size_t j0=c0; j0<L; j0+=per ) {
+        const size_t j1 = j0 + static_cast<size_t>(std::min<uint64_t>(L-j0, per));
+        for( size_t k=0; k<len; k++ ) {
+            uint64_t s = out[k];
+            for( size_t j=j0; j<j1; j++ ) s += mul_u32(a[j][k], b[j][k]);
+            out[k] = red.reduce(s);
+        }
+    }
+}
+
+// out[k] = (sum_{j<L} a[j][k]*b[j][k] + add[k]) mod red.mod.
 // Inputs are canonical residues (< mod < 2^31); `add` may be null; `out` may alias a[0] or add.
+// R4-2: while L (mod-1)^2 + mod < 2^62 (always below 2^26) the sum is reduced once, by the template
+// kernels as before; otherwise every ip_lazy_chunk(L, mod) products (the chunked loop).
 inline void inner_product_lazy(uint64_t* out, const uint64_t* const* a, const uint64_t* const* b,
                                size_t L, const uint64_t* add, size_t len, const LazyReducer& red)
 {
-    if( red.mod >= (1ULL<<26) ) throw std::runtime_error("inner_product_lazy: modulus must be below 2^26");
+    if( !kern::bounds::ip_lazy_ok(L, red.mod) ) {
+        inner_product_chunked(out, a, b, L, add, len, red, kern::bounds::max_sum_terms(red.mod));
+        return;
+    }
 #define IP_CASE(l) case l: \
         if( add ) inner_product_kernel<l, true >(out, a, b, add, len, red); \
         else      inner_product_kernel<l, false>(out, a, b, add, len, red); \
@@ -146,7 +183,6 @@ inline void inner_product_lazy(uint64_t* out, const uint64_t* const* a, const ui
         default: break;
     }
 #undef IP_CASE
-    if( L+1 > red.max_terms() ) throw std::runtime_error("inner_product_lazy: too many terms");
     for( size_t k=0; k<len; k++ ) {
         uint64_t s = add ? add[k] : 0;
         for( size_t j=0; j<L; j++ ) s += mul_u32(a[j][k], b[j][k]);

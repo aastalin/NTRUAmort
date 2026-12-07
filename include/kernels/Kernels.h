@@ -100,6 +100,7 @@ struct Verdict {
     std::string what;
     std::string inequality;
     bool holds = false;
+    std::string otherwise;             // what runs instead when it fails (a fallback or "refused"); empty if nothing
 };
 
 // The inverse NTT's reduction plan for (Q, beta) (design_kernels 4.3): b_s, c_s (units of Q) of
@@ -127,6 +128,46 @@ struct Shape {
     bool k0_derived = false;           // P2_DERIVE_K0
 };
 
+// The reference path's sums at Q (design_presets 3.5 items 1-4; critique_correctness F12(c, d)): how
+// helper.h's inner products and the P2 layers of src/P2.cpp (the MAC of every back end in S3a) keep
+// each sum below the reducer's input bound 2^62. Below Q = 2^26 every field is the code path of
+// 40678cc (one reduction per inner product and per output, the unreduced K_0 derivation). Made at
+// set-up (scheme construction, gen_gadget_matrix(); the tests make it for other moduli), read-only
+// afterwards: the layer bodies read it inside the parallel regions. The P2 fields are for the layers'
+// K = 4 one-hot keys whatever the build (the tests run P2 layers in P0 builds too).
+struct RefPlan {
+    uint64_t Q = 0;
+    size_t L = 0;                      // digits of the accumulator gadget
+    size_t L_aut = 0;                  // digits of the automorphism gadget
+    size_t K = 4;                      // one-hot keys of a P2 layer
+    bool reducer = false;              // 2^11 < Q < 2^31 (helper::LazyReducer, helper::mul_u32)
+    // inner_product_lazy (helper::ip_lazy_chunk): one reduction while L (Q-1)^2 + Q < 2^62 (the
+    // template kernels), else a reduction every ip_chunk products
+    uint64_t ip_chunk = 0;             // floor((2^62 - 1 - Q) / (Q-1)^2), >= 1 for every Q < 2^31
+    bool ip_once_acc = true;           // at L (P2 sources, CMux steps), L + 1 (the P0 sign step) and L_aut
+    bool ip_once_sign = true;
+    bool ip_once_aut = true;
+    // P2 middle layers, stored K_0 (and the wrapped terms of the reduced derivation): sources of L
+    // products each that fit on top of a reduced value; below K the rows are reduced in place every
+    // spr contributions; 0 = not even one source fits (the layer is refused)
+    uint64_t spr = 0;
+    // P2 middle layers, derived K_0: one reduction per output while 3 L Q^2 + 3 L (Q-1)^2 + Q < 2^62
+    // (the unreduced derivation with the multiple k3 = 3 L Q^2 of Q), else the reduced derivation
+    // (P_1..P_3 reduced by inner_product_lazy, P_0 = c - P_1 - P_2 - P_3 reduced, as layer 0 does)
+    bool derived_unreduced = true;
+    uint64_t k3 = 0;                   // 3 L Q^2 when derived_unreduced, else 0 (unused)
+    bool layer0 = true;                // P2 layer 0: K (Q-1)^2 < 2^62, else refused
+    bool sign = true;                  // P0 sign step: (Q-1)(2Q-1) < 2^62, else refused
+
+    // in-place reductions of a middle layer's rows (stored K_0, or derived and reduced): spr < K
+    bool in_place(bool derived) const { return !(derived && derived_unreduced) && spr<K; }
+};
+RefPlan plan_reference(uint64_t Q, size_t L, size_t L_aut, size_t K = 4);
+// the stages of the reference path a plan may refuse
+enum class RefStage : uint8_t { P2_LAYER0, P2_MIDDLE_STORED, P2_MIDDLE_DERIVED, P0_SIGN, INNER_PRODUCT };
+// "" if the stage runs at this plan, else why not: the violated inequality with its numbers
+std::string ref_refusal(const RefPlan& r, RefStage s);
+
 struct Plan {
     Backend requested = Backend::HEXL;
     std::string source;                // where the request came from
@@ -141,6 +182,7 @@ struct Plan {
     FwdMode fwd = FwdMode::CANON;      // forward output mode of the decomposition (S3a: CANON)
     InvPlan inv_u32, inv_ifma52;       // the inverse planner at beta = 32 and 52
     MacPath mac = MacPath::HELPER;
+    RefPlan ref;                       // the reference path's sums (helper.h and the P2 layers)
     std::vector<Verdict> verdicts;     // every bound of design_kernels 7 at this Q and shape
 
     // the "kernels:" report line (without the leading "kernels: "): one line, never a BITID line

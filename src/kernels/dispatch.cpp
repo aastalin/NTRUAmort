@@ -265,6 +265,66 @@ InvPlan plan_inverse(uint64_t Q, unsigned beta)
     return p;
 }
 
+RefPlan plan_reference(uint64_t Q, size_t L, size_t L_aut, size_t K)
+{
+    RefPlan r;
+    r.Q = Q;
+    r.L = L;
+    r.L_aut = L_aut;
+    r.K = K;
+    r.reducer = bounds::lazy_reducer_ok(Q);
+    if( Q<2 || L==0 ) return r;   // no modulus or no gadget: nothing runs (the scheme refuses both earlier)
+    r.ip_chunk = bounds::max_sum_terms(Q, 1);
+    r.ip_once_acc = bounds::ip_lazy_ok(L, Q);
+    r.ip_once_sign = bounds::ip_lazy_ok(L + 1, Q);
+    r.ip_once_aut = bounds::ip_lazy_ok(std::max<size_t>(L_aut, 1), Q);
+    r.spr = bounds::src_per_reduce(L, Q);
+    r.derived_unreduced = bounds::derived_k0_unreduced_ok(L, Q);
+    r.k3 = r.derived_unreduced ? static_cast<uint64_t>(bounds::derived_k3(L, Q)) : 0;
+    r.layer0 = bounds::layer0_ok(K, Q);
+    r.sign = bounds::sign_step_ok(Q);
+    return r;
+}
+
+std::string ref_refusal(const RefPlan& r, RefStage s)
+{
+    // the message is built only when the stage is refused (this runs once per stage, before its region)
+    auto at = [&] { return " at Q = " + std::to_string(r.Q) + " (" + log2s(r.Q) + ")"; };
+    if( !r.reducer ) return "2^11 < Q < 2^31 fails" + at() + " (helper::LazyReducer)";
+    const u128 q2 = u128(r.Q - 1)*(r.Q - 1);
+    switch( s ) {
+        case RefStage::INNER_PRODUCT:
+            if( r.ip_chunk==0 ) return "inner_product_lazy: (Q-1)^2 + Q < 2^62 fails" + at() + " ((Q-1)^2 + Q = " + num(q2 + r.Q) + ")";
+            return "";
+        case RefStage::P2_LAYER0:
+            if( !r.layer0 ) {
+                return std::to_string(r.K) + " (Q-1)^2 < 2^62 fails" + at() + " (" + std::to_string(r.K) + " (Q-1)^2 = " + num(q2*r.K)
+                     + "): an output of the first P2 layer sums K products of reduced values";
+            }
+            return "";
+        case RefStage::P2_MIDDLE_STORED:
+            if( r.spr==0 ) {
+                return "stored K_0: L (Q-1)^2 + Q < 2^62 fails" + at() + " with L = " + std::to_string(r.L) + " (L (Q-1)^2 + Q = "
+                     + num(q2*r.L + r.Q) + "): not even one source's L products fit before a reduction (src_per_reduce = 0)";
+            }
+            return "";
+        case RefStage::P2_MIDDLE_DERIVED:
+            if( !r.derived_unreduced && r.spr==0 ) {
+                return "derived K_0: 3 L Q^2 + 3 L (Q-1)^2 + Q < 2^62 (the unreduced derivation) and L (Q-1)^2 + Q < 2^62 (the "
+                       "wrapped terms of the reduced one) fail" + at() + " with L = " + std::to_string(r.L) + " (L (Q-1)^2 + Q = "
+                     + num(q2*r.L + r.Q) + ")";
+            }
+            return "";
+        case RefStage::P0_SIGN:
+            if( !r.sign ) {
+                return "(Q-1)(2Q-1) < 2^62 fails" + at() + " ((Q-1)(2Q-1) = " + num(u128(r.Q - 1)*(u128(2)*r.Q - 1))
+                     + "): the sign step multiplies ACC by NTT(X^-a) + Q - NTT(X^a) < 2Q before one reduction";
+            }
+            return "";
+    }
+    return "";
+}
+
 std::string forward_refusal(uint64_t Q, unsigned beta)
 {
     const std::string pw = "2^" + std::to_string(beta);
@@ -362,7 +422,9 @@ Plan make_plan(Backend requested, const std::string& source, const Caps& caps, u
     const uint64_t La = std::max<size_t>(shape.L_aut, 1);
     const uint64_t K  = std::max<size_t>(shape.K, 1);
     const uint64_t KD = K*D;
-    auto add = [&](const std::string& what, const std::string& ineq, bool holds) { p.verdicts.push_back({ what, ineq, holds }); };
+    auto add = [&](const std::string& what, const std::string& ineq, bool holds, const std::string& otherwise = "") {
+        p.verdicts.push_back({ what, ineq, holds, otherwise });
+    };
     add("NTT IFMA52 forward", "21Q<2^52", bounds::fwd_mult_ok(Q, 52) && bounds::fwd_final_ok(Q, 52));
     add("NTT IFMA52 inverse", "2bQ<2^52 every stage, " + std::to_string(p.inv_ifma52.reductions()) + " reductions", p.inv_ifma52.ok);
     add("NTT U32 forward", "21Q<2^32", bounds::fwd_mult_ok(Q, 32) && bounds::fwd_final_ok(Q, 32));
@@ -373,15 +435,29 @@ Plan make_plan(Backend requested, const std::string& source, const Caps& caps, u
                             + yes(bounds::mac_ifma52_ok(Q, bounds::kFwdRawBound)) + ")", bounds::mac_ifma52_ok(Q, 1));
     add("MAC U32 (S3b)", "KD(Q-1)^2+Q<2^62, KD=" + std::to_string(KD) + " (at most " + num(bounds::max_sum_terms(Q, 1)) + ")",
         bounds::mac_u32_operands_ok(Q, 1) && bounds::sum_ok(KD, Q, 1));
-    if( shape.k0_derived ) {
-        add("derived K_0 block (S3b)", "Q+2(K-1)DQ^2<2^62", bounds::derived_kc_ok(K, D, Q, 1));
-        add("derived K_0 reference", "6L(Q-1)^2+Q<2^62", bounds::derived_k0_unreduced_ok(D, Q));
-    } else if( K>1 ) {
-        add("stored K_0 reference", "src_per_reduce=" + num(bounds::src_per_reduce(D, Q)) + ">=" + std::to_string(K),
-            bounds::src_per_reduce(D, Q)>=K);
+    if( shape.k0_derived ) add("derived K_0 block (S3b)", "Q+2(K-1)DQ^2<2^62", bounds::derived_kc_ok(K, D, Q, 1));
+
+    // the reference path (helper.h and the P2 layers: the MAC of every back end in S3a; design_presets 3.5):
+    // a bound that fails selects a fallback (said after NO), or the stage refuses to run
+    p.ref = plan_reference(Q, D, La, 4);
+    const RefPlan& r = p.ref;
+    const uint64_t Lip = std::max<uint64_t>(K>1 ? D : D + 1, La);   // most products of one inner product: L (P2), L + 1 (P0 sign step), L_aut
+    add("inner_product_lazy", "L(Q-1)^2+Q<2^62, L=" + std::to_string(Lip), bounds::ip_lazy_ok(Lip, Q),
+        "chunked: a reduction every " + num(r.ip_chunk) + " products");
+    if( K>1 ) {
+        add("P2 layer 0", "4(Q-1)^2<2^62", r.layer0, "refused");
+        if( shape.k0_derived ) {
+            add("derived K_0 unreduced", "3LQ^2+3L(Q-1)^2+Q<2^62", r.derived_unreduced,
+                r.spr==0 ? std::string("refused: L(Q-1)^2+Q<2^62 fails too")
+                         : "reduced derivation, P_1..P_3 reduced first" + (r.spr<4 ? ", wrapped terms reduced in place every " + num(r.spr) + " sources"
+                                                                                   : std::string()));
+        } else {
+            add("P2 stored K_0", "src_per_reduce=floor((2^62-1-Q)/(L(Q-1)^2))=" + num(r.spr) + ">=4", r.spr>=4,
+                r.spr ? "rows reduced in place every " + num(r.spr) + " sources" : std::string("refused: L(Q-1)^2+Q<2^62 fails"));
+        }
+    } else {
+        add("P0 sign step", "(Q-1)(2Q-1)<2^62", r.sign, "refused");
     }
-    add("inner_product_lazy", "(L+1)(Q-1)^2+Q<2^62, L=" + std::to_string(std::max(D, La)),
-        bounds::ip_lazy_ok(std::max(D, La) + 1, Q));
     add("LazyReducer", "2^11<Q<2^31", bounds::lazy_reducer_ok(Q));
     add("Split52", "Q<2^39", bounds::split52_ok(Q));
     add("DoubleMullo", "3*2^10<Q<2^31", bounds::doublemullo_ok(Q));
@@ -413,6 +489,7 @@ std::string Plan::line() const
     s += head;
     for( size_t i=0; i<verdicts.size(); i++ ) {
         s += (i ? "; " : "") + verdicts[i].what + " " + verdicts[i].inequality + " " + yes(verdicts[i].holds);
+        if( !verdicts[i].holds && !verdicts[i].otherwise.empty() ) s += " (" + verdicts[i].otherwise + ")";
     }
     return s;
 }
