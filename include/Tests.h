@@ -1441,6 +1441,135 @@ inline AmortizedScheme::P2Layer random_p2_layer(size_t layer, size_t L, bool k0_
     return key;
 }
 
+// R4-2: the P2 layers term by term (design_presets 3.8: the reference of [p4b-bounds], and of [threads] T2
+// where the 7010691 oracle does not take the build's Q). Exact arithmetic only: every sum of products in
+// 128 bits, reduced once with %, so none of the lazy reductions, in-place reductions, derivations or seams
+// of the code under test is involved. The digit rows come from HEXL's NTT at the ring's modulus and
+// helper::gadget_decompose_raw, as in the oracles (decompose_ntt_ref), not from the kernel engines.
+namespace lm {
+
+using u128 = unsigned __int128;
+
+// D[0] = the source (NTT values), D[j] = NTT(digit j of INTT(source)), j = 1..L-1
+inline void digit_rows(const AccRing& R, const uint64_t* src, std::vector<uint64_t>& D, std::vector<uint64_t>& tmp)
+{
+    const size_t L = R.g->L;
+    D.assign(L*N, 0);
+    tmp.assign(2*N, 0);
+    std::copy(src, src + N, D.begin());
+    R.hexl->ComputeInverse(tmp.data(), src, 1, 1);
+    helper::gadget_decompose_raw(D.data() + N, tmp.data(), N, R.Q, *R.g, 1, tmp.data() + N);
+    for( size_t j=1; j<L; j++ ) R.hexl->ComputeForward(D.data() + j*N, D.data() + j*N, 1, 1);
+}
+
+// out = sum_j rows[j] key[j] mod Q, slot by slot
+inline void product(uint64_t* out, const std::vector<uint64_t>& rows, const std::vector<Poly>& key, uint64_t Qm)
+{
+    const size_t L = key.size();
+    for( size_t k=0; k<N; k++ ) {
+        u128 s = 0;
+        for( size_t j=0; j<L; j++ ) s += u128(rows[j*N + k])*key[j].get_ntt_data()[k];
+        out[k] = static_cast<uint64_t>(s % Qm);
+    }
+}
+
+// P_v of one source, v = 0..3 (K_0 derived: P_0 = c - P_1 - P_2 - P_3, as the layers define it)
+inline void products(uint64_t* P, const std::vector<uint64_t>& D, const AmortizedScheme::P2Layer& key, uint64_t Qm)
+{
+    const bool derived = key.onehot[0].empty();
+    for( size_t v=(derived ? 1 : 0); v<4; v++ ) product(P + v*N, D, key.onehot[v], Qm);
+    if( derived ) for( size_t k=0; k<N; k++ ) P[k] = (D[k] + 3*Qm - P[N+k] - P[2*N+k] - P[3*N+k]) % Qm;
+}
+
+inline void automorphism_rows(const AccRing& R, const std::vector<uint64_t>& D, std::vector<uint64_t>& Dr)
+{
+    Dr.assign(D.size(), 0);
+    for( size_t j=0; j<D.size()/N; j++ ) R.tab->automorphism(Dr.data() + j*N, D.data() + j*N);
+}
+
+inline void add_row(uint64_t* o, const uint64_t* x, uint64_t Qm)
+{
+    for( size_t k=0; k<N; k++ ) { const uint64_t s = o[k] + x[k]; o[k] = s>=Qm ? s - Qm : s; }
+}
+
+// 2-bit layer m >= 1 (K = 4): output t of class r = sum_v P_v(source t - v); a source index below 0
+// wraps to t - v + M, whose automorphism (digit rows permuted) meets the merged key K'_v
+inline void layer2(const AccRing& R, const uint64_t* in, uint64_t* out, size_t layer, const AmortizedScheme::P2Layer& key)
+{
+    const uint64_t Qm = R.Q;
+    const size_t w = size_t(1) << (2*layer-1), M = n/w;
+    std::fill(out, out + n*N, 0);
+    std::vector<uint64_t> D, tmp, Dr, P(4*N), W(N);
+    for( size_t r=0; r<w; r++ ) {
+        for( size_t i=0; i<M; i++ ) {
+            digit_rows(R, in + (r + i*w)*N, D, tmp);
+            products(P.data(), D, key, Qm);
+            if( i+3>=M ) automorphism_rows(R, D, Dr);
+            for( size_t v=0; v<4; v++ ) {
+                const size_t t = i + v;
+                if( t<M ) {
+                    add_row(out + (r + t*w)*N, P.data() + v*N, Qm);
+                } else {
+                    product(W.data(), Dr, key.merged[v], Qm);
+                    add_row(out + (r + (t-M)*w)*N, W.data(), Qm);
+                }
+            }
+        }
+    }
+}
+
+// the first layer (K = 4, offsets 0 and 1): output t = X^{a_t} P_0(t) + X^{-a_t} P_1(t) + X^{a_{t-1}} P_2(t-1)
+// + X^{-a_{t-1}} P_3(t-1); output 0 takes source n-1's automorphism with the merged keys and the monomials
+// swapped (aut(X^a c) = X^{-a} aut(c)): X^{-a_{n-1}} W_2 + X^{a_{n-1}} W_3
+inline void layer0(const AccRing& R, const uint64_t* in, uint64_t* out, const Poly& scaled, const AmortizedScheme::P2Layer& key)
+{
+    const uint64_t Qm = R.Q;
+    std::fill(out, out + n*N, 0);
+    std::vector<uint64_t> D, tmp, Dr, P(4*N), W(2*N), mp(N), mn(N), term(N);
+    auto mono = [&](const uint64_t* x0, const uint64_t* m0, const uint64_t* x1, const uint64_t* m1) {
+        for( size_t k=0; k<N; k++ ) term[k] = static_cast<uint64_t>((u128(x0[k])*m0[k] + u128(x1[k])*m1[k]) % Qm);
+        return term.data();
+    };
+    for( size_t s=0; s<n; s++ ) {
+        digit_rows(R, in + s*N, D, tmp);
+        products(P.data(), D, key, Qm);
+        R.tab->monomial_pair(mp.data(), mn.data(), scaled[s]);
+        add_row(out + s*N, mono(P.data(), mp.data(), P.data() + N, mn.data()), Qm);
+        if( s+1<n ) {
+            add_row(out + (s+1)*N, mono(P.data() + 2*N, mp.data(), P.data() + 3*N, mn.data()), Qm);
+        } else {
+            automorphism_rows(R, D, Dr);
+            product(W.data(), Dr, key.merged[2], Qm);
+            product(W.data() + N, Dr, key.merged[3], Qm);
+            add_row(out, mono(W.data(), mn.data(), W.data() + N, mp.data()), Qm);
+        }
+    }
+}
+
+// random rows mod Qm in the form of the keys (NTT values only); high: in the top sixteenth [Q - Q/16, Q),
+// which about doubles the sums of products with random operands (closer to the bounds' worst case)
+inline std::vector<Poly> random_rows(size_t rows, uint64_t Qm, std::mt19937_64& gen, bool high = false)
+{
+    std::vector<Poly> k = create_poly_vector(rows, N, Qm);
+    for( auto& p : k ) {
+        uint64_t* d = p.get_ntt_data();
+        for( size_t i=0; i<N; i++ ) d[i] = high ? Qm - 1 - gen() % (Qm/16) : gen() % Qm;
+        p.mark_ntt_only();
+        p.release_coeff();
+    }
+    return k;
+}
+
+inline AmortizedScheme::P2Layer random_layer(size_t layer, size_t L, bool k0_derived, uint64_t Qm, std::mt19937_64& gen, bool high = false)
+{
+    AmortizedScheme::P2Layer key;
+    for( size_t v=(k0_derived ? 1 : 0); v<4; v++ ) key.onehot[v] = random_rows(L, Qm, gen, high);
+    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = random_rows(L, Qm, gen, high);
+    return key;
+}
+
+}  // namespace lm
+
 // The scratch rows of a reused context hold what the previous stage left there (ctx0 runs layer
 // after layer and bootstrap after bootstrap), while a fresh context's rows are zero-filled (resize).
 // A kernel that adds the first contribution to a row (a seam row, a P2 row, a key-switch accumulator
@@ -1592,9 +1721,24 @@ inline void test_threads_layers(AmortizedScheme& scheme)
         const auto cases = thread_cases(Ps, 7, static_cast<int>(n/A));
         for( int derived=0; derived<2; derived++ ) {
             const auto key = random_p2_layer(layer, L, derived==1, gen);
-            std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
-            if( layer==0 ) scheme.p2_layer0_ref(ref.data(), scaled, key);
-            else           scheme.p2_layer2_ref(ref.data(), layer, key);
+            // R4-2: the 7010691 bodies are exact where 7010691 ran: below Q = 2^26 for a derived K_0 (above,
+            // p2_layer2_ref refuses it), and while four sources' L products fit 2^62 for a stored one. Elsewhere
+            // (e.g. the Q = 108,986,369 build of critique F3) the term-by-term model of the layer is the reference.
+            const AccRing ring = scheme.acc_ring();
+            const bool oracle = layer==0 ? kern::bounds::layer0_ok(4, Q)
+                              : (derived==1 ? Q<(uint64_t(1) << 26) : kern::bounds::src_per_reduce(L, Q)>=4);
+            if( oracle ) {
+                std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+                if( layer==0 ) scheme.p2_layer0_ref(ref.data(), scaled, key);
+                else           scheme.p2_layer2_ref(ref.data(), layer, key);
+            } else {
+                if( layer==0 ) lm::layer0(ring, src.data(), ref.data(), scaled, key);
+                else           lm::layer2(ring, src.data(), ref.data(), layer, key);
+            }
+            const std::string ref_name = oracle ? std::string("p2_layer") + (layer==0 ? "0" : "2") + "_ref"
+                                                : std::string("the term-by-term model (") + (layer==0 ? "p2_layer0_ref would pass 2^62: 4(Q-1)^2 >= 2^62"
+                                                  : derived==1 ? "p2_layer2_ref refuses a derived K_0 from Q = 2^26 on"
+                                                               : "p2_layer2_ref would pass 2^62: src_per_reduce < 4") + ")";
             bool ok = true;
             size_t most = 0;
             int largest = 0;
@@ -1615,9 +1759,9 @@ inline void test_threads_layers(AmortizedScheme& scheme)
             }
             char msg[640];
             snprintf(msg, sizeof(msg), "%slayer %zu (w=%zu, M=%zu, A=%zu), K_0 %s: P = 1, 3, 7, 64, %zu owners, forward and reversed, "
-                     "fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to p2_layer%s_ref%s", layer<scheme.p2_layers2() ? "" : "T3: ",
+                     "fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to %s%s", layer<scheme.p2_layers2() ? "" : "T3: ",
                      layer, w, M, A, derived ? "derived" : "stored", n/A, most, real_teams_note(largest).c_str(),
-                     layer==0 ? "0" : "2", bad.c_str());
+                     ref_name.c_str(), bad.c_str());
             check(ok, msg);
         }
     }
@@ -2466,6 +2610,432 @@ inline void test_kern_red()
 
 
 //---------------------------
+//   R4-2: [p4b-bounds] the reference path's sums at Q >= 2^26 (design_presets 3.5, 3.8; critique F12)
+//---------------------------
+//
+// helper.h's inner products and the P2 layers (the MAC of every back end in S3a) at the moduli of
+// design_presets 3.2 (ς² = 32 / 64 / 128 and one above): every bound at its boundary in exact integer
+// arithmetic, independently of include/kernels/Bounds.h, and the code on both sides of each boundary
+// against term by term references: inner_product_lazy around L (Q-1)^2 + Q < 2^62 (one reduction, then
+// the chunked loop), and the P2 layers of this scheme's code run at a ring of each modulus (AccRing,
+// gadgets of L = 1..15 digits) around src_per_reduce >= 4 (in-place reductions below), >= 1 (refused
+// below) and the unreduced K_0 derivation (the reduced one beyond), stored and derived K_0, with pieces
+// and seams (simulated owners 1, 7 reversed, n/A; fresh and stale rows), HEXL's NTT and every engine the
+// hardware runs at that modulus; keys in the top sixteenth of [0, Q), so that the sums come near the
+// bounds (the rows each run leaves are checked below 2^62). Then the reducers, mul_u32, the modulus switch and HEXL's NTT up to
+// 2^30.4 (design_presets 3.5 item 4: re-checked, not assumed). Local generators only.
+
+namespace pbt {
+
+using u128 = unsigned __int128;
+const u128 kTwo62 = u128(1) << 62;
+
+// an exact gadget of L digits that covers Q: balanced widths (at most 30 bits each for L >= 1, Q < 2^30)
+inline std::vector<uint32_t> widths_for(size_t L, uint64_t Qm)
+{
+    const uint32_t bits = static_cast<uint32_t>(std::bit_width(Qm - 1));
+    std::vector<uint32_t> w(L, bits / static_cast<uint32_t>(L));
+    for( size_t j=0; j<bits % L; j++ ) w[j]++;
+    return w;
+}
+
+// a ring at another modulus: HEXL's NTT, the NTT tables, a gadget of L digits, and an engine of the
+// kernel back ends (none: HEXL's NTT)
+struct TestRing {
+    uint64_t Qm;
+    intel::hexl::NTT hexl;
+    NttTables tab;
+    helper::Gadget g;
+    TestRing(uint64_t Q_, size_t L) : Qm(Q_), hexl(N, Q_), g(helper::init_gadget_widths(widths_for(L, Q_), Q_)) { tab.init(hexl, N, Q_); }
+    AccRing ring(const kern::AccNtt* eng) {
+        AccRing r;
+        r.Q = Qm;
+        r.red = helper::LazyReducer(Qm);
+        r.g = &g;
+        r.tab = &tab;
+        r.hexl = &hexl;
+        r.eng = eng;
+        r.ref = kern::plan_reference(Qm, g.L, g.L, 4);
+        return r;
+    }
+};
+
+inline uint64_t powmod(uint64_t x, uint64_t e, uint64_t m)
+{
+    uint64_t r = 1 % m;
+    while( e ) { if( e & 1 ) r = static_cast<uint64_t>(u128(r)*x % m); x = static_cast<uint64_t>(u128(x)*x % m); e >>= 1; }
+    return r;
+}
+
+// the largest L in 1..cap with pred(L), 0 if none
+template <class F>
+inline size_t last_true(size_t cap, F&& pred) { size_t r = 0; for( size_t L=1; L<=cap; L++ ) if( pred(L) ) r = L; return r; }
+
+}  // namespace pbt
+
+inline void test_p4b_bounds(AmortizedScheme& scheme)
+{
+    using pbt::u128;
+    using pbt::kTwo62;
+    namespace kb = kern::bounds;
+    const kern::Caps caps = kern::detect();
+    const bool run_ifma = caps.hw_ifma() && caps.built_ifma, run_u32 = caps.hw_avx512() && caps.built_avx512;
+    printf("  [p4b-bounds] the reference path's sums at Q >= 2^26 (design_presets 3.5): bounds at their boundaries, inner_product_lazy, "
+           "the P2 layers at rings of each Q (HEXL%s%s), reducers up to 2^30.4\n", run_ifma ? ", IFMA52" : "", run_u32 ? ", U32" : "");
+    const std::vector<uint64_t> Qs = { 106524673, 203274241, 403150849, 872132609 };
+    bool primes = true;
+    for( uint64_t Qm : Qs ) primes &= intel::hexl::IsPrime(Qm) && Qm % 2048==1;
+    check(primes, "the [p4b-bounds] moduli 106524673 (2^26.67), 203274241 (2^27.60), 403150849 (2^28.59), 872132609 (2^29.70) are primes = 1 mod 2048");
+
+    // ---- (1) every bound at its boundary, recomputed here in u128 (the first step past it fails)
+    struct Thresholds { uint64_t T; size_t L4, L1, Ld; };
+    std::vector<Thresholds> th;
+    for( uint64_t Qm : Qs ) {
+        const u128 q2 = u128(Qm - 1)*(Qm - 1);
+        Thresholds t{};
+        // the chunk of inner_product_lazy: T products plus a reduced value fit, T + 1 do not
+        t.T = kb::max_sum_terms(Qm, 1);
+        bool ok = u128(t.T)*q2 + Qm < kTwo62 && u128(t.T + 1)*q2 + Qm >= kTwo62;
+        // inner_product_lazy: one reduction up to L = T, the chunked loop (chunk T) from T + 1
+        ok &= kb::ip_lazy_ok(t.T, Qm) && !kb::ip_lazy_ok(t.T + 1, Qm) && helper::ip_lazy_chunk(t.T, Qm)==0
+              && helper::ip_lazy_chunk(t.T + 1, Qm)==t.T;
+        // src_per_reduce(L): s sources of L products on top of a reduced value fit, s + 1 do not (F12(d))
+        for( size_t L=1; L<=64; L++ ) {
+            const uint64_t s = kb::src_per_reduce(L, Qm);
+            ok &= u128(s)*L*q2 + Qm < kTwo62 && u128(s + 1)*L*q2 + Qm >= kTwo62;
+        }
+        t.L4 = pbt::last_true(1024, [&](size_t L) { return kb::src_per_reduce(L, Qm)>=4; });
+        t.L1 = pbt::last_true(1024, [&](size_t L) { return kb::src_per_reduce(L, Qm)>=1; });
+        // the unreduced K_0 derivation: its largest output Q - 1 + 3 L Q^2 + 3 L (Q-1)^2 stays below 2^62 up to Ld
+        auto unred = [&](size_t L) { return u128(Qm) + u128(3)*L*Qm*Qm + u128(3)*L*q2 < kTwo62; };
+        t.Ld = pbt::last_true(1024, [&](size_t L) { return kb::derived_k0_unreduced_ok(L, Qm); });
+        ok &= t.Ld>=1 ? unred(t.Ld) && !unred(t.Ld + 1) && !kb::derived_k0_unreduced_ok(t.Ld + 1, Qm) : !unred(1);
+        // the plan follows the bounds: in place below 4 sources per reduction, refused at 0, reduced derivation past Ld
+        for( size_t L : { size_t(1), t.L4, t.L4 + 1, t.L1, t.L1 + 1, t.Ld, t.Ld + 1 } ) {
+            if( L==0 ) continue;
+            const kern::RefPlan p = kern::plan_reference(Qm, L, L, 4);
+            ok &= p.spr==kb::src_per_reduce(L, Qm) && p.in_place(false)==(p.spr<4) && p.derived_unreduced==(L<=t.Ld)
+                  && p.in_place(true)==(!p.derived_unreduced && p.spr<4)
+                  && kern::ref_refusal(p, kern::RefStage::P2_MIDDLE_STORED).empty()==(p.spr>=1)
+                  && kern::ref_refusal(p, kern::RefStage::P2_MIDDLE_DERIVED).empty()==(p.derived_unreduced || p.spr>=1)
+                  && (!p.derived_unreduced || p.k3==static_cast<uint64_t>(u128(3)*L*Qm*Qm));
+        }
+        th.push_back(t);
+        char msg[512];
+        snprintf(msg, sizeof(msg), "Q=%lu: inner_product_lazy reduces once up to L=%lu and every %lu products from L=%lu; src_per_reduce >= 4 "
+                 "(one reduction per output) up to L=%zu, in place below, >= 1 up to L=%zu (refused above); the unreduced K_0 derivation up to "
+                 "L=%zu (reduced above); each in u128 at the boundary and one step past it, and the plan (kern::plan_reference) agrees",
+                 static_cast<unsigned long>(Qm), static_cast<unsigned long>(t.T), static_cast<unsigned long>(t.T),
+                 static_cast<unsigned long>(t.T + 1), t.L4, t.L1, t.Ld);
+        check(ok, msg);
+    }
+    {
+        // layer 0: 4 (Q-1)^2 < 2^62 holds at Q = 2^30 and fails at 2^30 + 1; the sign step's (Q-1)(2Q-1) < 2^62
+        // at its largest Q (found by bisection) and one above; the design's 6L(Q-1)^2+Q for the derived K_0
+        // against the exact bound over the moduli and L = 1..64
+        const uint64_t q30 = uint64_t(1) << 30;
+        bool ok = kb::layer0_ok(4, q30) && !kb::layer0_ok(4, q30 + 1) && u128(4)*(q30 - 1)*(q30 - 1) < kTwo62 && u128(4)*q30*q30>=kTwo62;
+        uint64_t lo = q30, hi = uint64_t(1) << 31;   // sign_step_ok(lo), !sign_step_ok(hi)
+        ok &= kb::sign_step_ok(lo) && !kb::sign_step_ok(hi);
+        while( hi - lo>1 ) { const uint64_t mid = lo + (hi - lo)/2; (kb::sign_step_ok(mid) ? lo : hi) = mid; }
+        ok &= u128(lo - 1)*(2*u128(lo) - 1) < kTwo62 && u128(lo)*(2*u128(lo) + 1)>=kTwo62;
+        const kern::RefPlan p0 = kern::plan_reference(q30 + 1, 4, 4, 4), ps = kern::plan_reference(lo + 1, 4, 4, 4);
+        ok &= kern::ref_refusal(p0, kern::RefStage::P2_LAYER0).find("4 (Q-1)^2 < 2^62 fails")!=std::string::npos
+              && kern::ref_refusal(ps, kern::RefStage::P0_SIGN).find("(Q-1)(2Q-1) < 2^62 fails")!=std::string::npos
+              && kern::ref_refusal(kern::plan_reference(lo, 4, 4, 4), kern::RefStage::P0_SIGN).empty();
+        size_t differ = 0;
+        for( uint64_t Qm : Qs ) for( size_t L=1; L<=64; L++ ) differ += kb::derived_k0_unreduced_ok(L, Qm)!=(u128(6)*L*(Qm - 1)*(Qm - 1) + Qm < kTwo62);
+        // a modulus where counting the reduced residue as a term (critique F12(d)) changes the count: at
+        // 140086388 (not prime: arithmetic only) 234 products fit on a residue below Q, 235 only on 0
+        const uint64_t Qf = 140086388;
+        const u128 qf2 = u128(Qf - 1)*(Qf - 1);
+        ok &= kb::src_per_reduce(1, Qf)==234 && kb::max_sum_terms(Qf, 1)==234 && u128(234)*qf2 + Qf < kTwo62
+              && u128(235)*qf2 + Qf>=kTwo62 && u128(235)*qf2<kTwo62;
+        char msg[640];
+        snprintf(msg, sizeof(msg), "layer 0: 4(Q-1)^2 < 2^62 at Q = 2^30, not at 2^30+1 (the plan refuses the layer there); sign step: "
+                 "(Q-1)(2Q-1) < 2^62 up to Q = %lu (2^%.4f), refused at %lu; F12(d): at Q = 140086388 the reduced residue counted as "
+                 "a term leaves 234 products, not 235; the design's 6L(Q-1)^2+Q and the exact derived bound disagree at %zu of the %zu "
+                 "(Q, L) above", static_cast<unsigned long>(lo), std::log2(static_cast<double>(lo)),
+                 static_cast<unsigned long>(lo + 1), differ, Qs.size()*64);
+        check(ok, msg);
+    }
+
+    // ---- (2) inner_product_lazy on both sides of its boundary, against the term-by-term mul_mod_u64 sums: all
+    // operands Q-1 (the largest sums) and random ones, with and without an addend, in place (out = a[0])
+    for( size_t qi=0; qi<Qs.size(); qi++ ) {
+        const uint64_t Qm = Qs[qi], T = th[qi].T;
+        const helper::LazyReducer red(Qm);
+        std::mt19937_64 gen(Qm ^ 0x1b0);
+        // 4T + 8 products of Q-1 exceed 2^64: there one reduction at the end would wrap, so only the chunked loop is right
+        std::vector<size_t> Ls = { 1, 4, 15, T - 1, T, T + 1, T + 2, 2*T + 3, 4*T + 8 };
+        std::sort(Ls.begin(), Ls.end());
+        Ls.erase(std::unique(Ls.begin(), Ls.end()), Ls.end());
+        const size_t len = 256, Lmax = Ls.back();
+        std::vector<uint64_t> A(Lmax*len), B(Lmax*len), add(len), out(len), expect(len);
+        std::vector<const uint64_t*> a(Lmax), b(Lmax);
+        bool ok = true;
+        std::string paths;
+        for( size_t L : Ls ) {
+            for( int pat=0; pat<2; pat++ ) {
+                for( auto& x : A ) x = pat==0 ? Qm - 1 : gen() % Qm;
+                for( auto& x : B ) x = pat==0 ? Qm - 1 : gen() % Qm;
+                for( auto& x : add ) x = pat==0 ? Qm - 1 : gen() % Qm;
+                for( size_t j=0; j<L; j++ ) { a[j] = A.data() + j*len; b[j] = B.data() + j*len; }
+                for( int use_add=0; use_add<3; use_add++ ) {   // none, an addend, in place over a[0]
+                    for( size_t k=0; k<len; k++ ) {
+                        uint64_t e = use_add==1 ? add[k] : 0;
+                        for( size_t j=0; j<L; j++ ) e = (e + mul_mod_u64(A[j*len + k], B[j*len + k], Qm)) % Qm;
+                        expect[k] = e;
+                    }
+                    if( use_add==2 ) {
+                        std::vector<uint64_t> a0(A.begin(), A.begin() + len);
+                        a[0] = a0.data();
+                        helper::inner_product_lazy(a0.data(), a.data(), b.data(), L, nullptr, len, red);
+                        ok &= a0==expect;
+                        a[0] = A.data();
+                    } else {
+                        helper::inner_product_lazy(out.data(), a.data(), b.data(), L, use_add==1 ? add.data() : nullptr, len, red);
+                        ok &= out==expect;
+                    }
+                }
+            }
+            const uint64_t c = helper::ip_lazy_chunk(L, Qm);
+            ok &= (c==0)==(L<=T) && (c==0 || c==T);
+            paths += (paths.empty() ? "" : ", ") + std::string("L=") + std::to_string(L) + (c ? " chunked" : " once");
+        }
+        const std::string msg = "Q=" + std::to_string(Qm) + ": inner_product_lazy == term-by-term mul_mod_u64 sums (all Q-1 and random "
+                                "operands, with and without an addend, in place; at L = 4T+8 one reduction would wrap 2^64): " + paths;
+        check(ok, msg.c_str());
+    }
+
+    // ---- (3) the P2 layers of this scheme's code at a ring of each modulus, against the term-by-term model
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+    Poly scaled(n, q);
+    {
+        std::mt19937_64 g0(0x5ca1ed);
+        for( size_t s=0; s<n; s++ ) scaled[s] = g0() % (2*N);
+    }
+    const size_t A1 = par::layer_align(AmortizedScheme::kBlockS, 4, n/2);
+    std::vector<ThreadCase> cases = { { 1, par::Sched::Dynamic, 1, false }, { 1, par::Sched::Dynamic, 7, true },
+                                      { 1, par::Sched::Dynamic, static_cast<int>(n/A1), false } };
+    if( par::threads_enabled() ) cases.push_back({ 4, par::Sched::Dynamic, static_cast<int>(n/A1), false });   // a real team of 4
+    for( size_t qi=0; qi<Qs.size(); qi++ ) {
+        const uint64_t Qm = Qs[qi];
+        const Thresholds& t = th[qi];
+        // L around the boundaries that fall in 1..15 (the most digits a gadget has), and 1, 4, 15
+        std::vector<size_t> Ls = { 1, 4, 15 };
+        for( size_t L : { t.L4, t.L4 + 1, t.L1, t.L1 + 1, t.Ld, t.Ld + 1 } ) if( L>=1 && L<=15 ) Ls.push_back(L);
+        for( size_t L=1; L<=15; L++ ) if( kb::src_per_reduce(L, Qm)==2 ) { Ls.push_back(L); break; }   // the first L with spr = 2
+        std::sort(Ls.begin(), Ls.end());
+        Ls.erase(std::unique(Ls.begin(), Ls.end()), Ls.end());
+        std::mt19937_64 gen(Qm ^ 0x9b4);
+        for( auto& x : src ) x = gen() % Qm;
+        std::string seen, refused;
+        bool ok = true;
+        for( size_t L : Ls ) {
+            pbt::TestRing tr(Qm, L);
+            std::vector<std::unique_ptr<kern::AccNtt>> engines;
+            if( run_ifma ) engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::IFMA52));
+            if( run_u32 && kb::fwd_final_ok(Qm, 32) && kb::fwd_mult_ok(Qm, 32) ) engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::U32));
+            const AccRing R = tr.ring(nullptr);
+            for( int derived=0; derived<2; derived++ ) {
+                const auto key = lm::random_layer(1, L, derived==1, Qm, gen, true);   // keys in [Q - Q/16, Q)
+                const std::string refusal = kern::ref_refusal(R.ref, derived ? kern::RefStage::P2_MIDDLE_DERIVED : kern::RefStage::P2_MIDDLE_STORED);
+                if( !refusal.empty() ) {
+                    BootContext ctx;
+                    std::string what;
+                    try { scheme.p2_layer2(R, ctx, work.data(), 1, key); } catch( const std::runtime_error& e ) { what = e.what(); }
+                    const bool good = what.find("L (Q-1)^2 + Q < 2^62")!=std::string::npos && what.find("fail")!=std::string::npos;
+                    ok &= good;
+                    refused += (refused.empty() ? "" : ", ") + std::string("L=") + std::to_string(L) + (derived ? " derived" : " stored")
+                             + (good ? " refused" : " NOT REFUSED AS EXPECTED");
+                    continue;
+                }
+                lm::layer2(R, src.data(), ref.data(), 1, key);
+                bool same = true, below = true;
+                auto run = [&](const AccRing& Re, const ThreadCase& c) {
+                    BootContext ctx;
+                    apply_case(ctx, c);
+                    same &= !fresh_then_stale(ctx, [&](bool stale) {
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        scheme.p2_layer2(Re, ctx, work.data(), 1, key);
+                        // every partial sum a fresh run leaves in its rows (the workspace's head, ring and product rows,
+                        // and the seam rows' head and tail sums) stays below the reducer's bound 2^62: without the
+                        // in-place reductions the ring rows of L = 2..6 at 872132609 reach 4 L (Q-1)^2 > 2^62
+                        if( !stale ) {
+                            for( const auto& tw : ctx.ws ) for( uint64_t x : tw.p2 ) below &= x<(uint64_t(1) << 62);
+                            for( uint64_t x : ctx.seams ) below &= x<(uint64_t(1) << 62);
+                            // where the plan does not reduce a seam's two partial sums first, the fix-up adds them
+                            // unreduced: head + its predecessor's tail must be below 2^62 too (seam rows as
+                            // AmortizedScheme::seam_row lays them out: slot, head/tail, row u of K-1 = 3)
+                            if( !Re.ref.in_place(derived==1) && !ctx.plans.empty() ) {
+                                const par::LayerPlan& pl = ctx.plans.back();
+                                auto seam = [&](const par::Piece& pc, bool tail, size_t u) {
+                                    return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*3 + u)*N;
+                                };
+                                for( const auto& pc : pl.pieces ) {
+                                    if( pc.whole ) continue;
+                                    for( size_t u=0; u<3; u++ ) {
+                                        const uint64_t* h = seam(pc, false, u);
+                                        const uint64_t* tl = seam(pl.pieces[pc.pred], true, u);
+                                        for( size_t k=0; k<N; k++ ) below &= u128(h[k]) + tl[k] < kTwo62;
+                                    }
+                                }
+                            }
+                        }
+                        return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    });
+                };
+                for( const auto& c : cases ) run(R, c);
+                for( const auto& e : engines ) run(tr.ring(e.get()), cases[1]);
+                ok &= same && below;
+                const kern::RefPlan& p = R.ref;
+                seen += (seen.empty() ? "" : "; ") + std::string("L=") + std::to_string(L) + (derived ? " derived " : " stored ")
+                      + (derived && p.derived_unreduced ? "unreduced" : derived ? "reduced" : "")
+                      + (p.in_place(derived==1) ? std::string(derived ? ", " : "") + "in place every " + std::to_string(p.spr)
+                                                : std::string(derived ? "" : "once"))
+                      + (same && below ? "" : " FAILED");
+            }
+        }
+        // layer 0 at the largest L of the list: its P_v by inner_product_lazy (chunked where L > T), four products per output
+        {
+            const size_t L = Ls.back();
+            pbt::TestRing tr(Qm, L);
+            const AccRing R = tr.ring(nullptr);
+            for( int derived=0; derived<2; derived++ ) {
+                const auto key = lm::random_layer(0, L, derived==1, Qm, gen, true);
+                lm::layer0(R, src.data(), ref.data(), scaled, key);
+                bool same = true;
+                for( const auto& c : cases ) {
+                    BootContext ctx;
+                    apply_case(ctx, c);
+                    same &= !fresh_then_stale(ctx, [&](bool) {
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        scheme.p2_layer0(R, ctx, work.data(), scaled, key);
+                        return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    });
+                }
+                ok &= same;
+                seen += "; layer 0 L=" + std::to_string(L) + (derived ? " derived" : " stored") + (helper::ip_lazy_chunk(L, Qm) ? " (chunked P_v)" : "")
+                      + (same ? "" : " FAILED");
+            }
+        }
+        const std::string msg = "Q=" + std::to_string(Qm) + ": P2 layer 1 (and layer 0) at a ring of this modulus, owners 1, 7 reversed, "
+                                + std::to_string(n/A1) + (par::threads_enabled() ? " (and on a real team of 4)" : "")
+                                + ", fresh and stale, HEXL" + (run_ifma ? " + IFMA52" : "")
+                                + (run_u32 && kb::fwd_final_ok(Qm, 32) ? " + U32" : "") + " engines: memcmp-equal to the term-by-term "
+                                "model, every workspace and seam row left below 2^62: " + seen + (refused.empty() ? "" : "; " + refused);
+        check(ok, msg.c_str());
+    }
+
+    // ---- (4) up to 2^30.4: LazyReducer, mul_u32, the modulus switch, HEXL's NTT
+    {
+        const uint64_t Q304 = kt::ntt_prime_from(static_cast<uint64_t>(std::ldexp(std::pow(2.0, 0.4), 30)));
+        uint64_t Qtop = ((uint64_t(1) << 31)/2048)*2048 + 1;   // the largest prime = 1 mod 2048 below 2^31
+        while( Qtop>(uint64_t(1) << 31) || !intel::hexl::IsPrime(Qtop) ) Qtop -= 2048;
+        std::vector<uint64_t> Ms = Qs;
+        Ms.push_back(Q304);
+        bool red_ok = true, mul_ok = true;
+        size_t values = 0;
+        for( uint64_t Qm : { Qs[0], Qs[1], Qs[2], Qs[3], Q304, Qtop } ) {
+            const helper::LazyReducer red(Qm);
+            std::mt19937_64 gen(Qm ^ 0x4ed);
+            const uint64_t lim = (uint64_t(1) << 62) - 1, kmax = lim/Qm;
+            std::vector<uint64_t> xs = { 0, 1, Qm - 1, Qm, Qm + 1, 2*Qm - 1, lim };
+            auto around = [&](uint64_t k) { for( uint64_t d=0; d<=4; d++ ) { const u128 x = u128(k)*Qm + d; if( x>=2 && x - 2<=lim ) xs.push_back(static_cast<uint64_t>(x - 2)); } };
+            for( uint64_t k=1; k<=2000 && k<=kmax; k++ ) { around(k); around(kmax + 1 - k); }
+            for( unsigned j=0; j<63 && (uint64_t(1) << j)<=kmax; j++ ) around(uint64_t(1) << j);
+            for( int i=0; i<200000; i++ ) xs.push_back(gen() & lim);
+            for( uint64_t x : xs ) red_ok &= red.reduce(x)==x % Qm;
+            values += xs.size();
+            // mul_u32 on operands below 2^32: the residues, the sign step's value below 2Q, 2^32 - 1
+            const uint64_t ops[] = { 0, 1, Qm - 1, 2*Qm - 1, (uint64_t(1) << 31) - 1, uint64_t(1) << 31, (uint64_t(1) << 32) - 1 };
+            for( uint64_t x : ops ) for( uint64_t y : ops ) mul_ok &= u128(helper::mul_u32(x, y))==u128(x)*y;
+            for( int i=0; i<10000; i++ ) { const uint64_t x = gen() >> 32, y = gen() >> 32; mul_ok &= u128(helper::mul_u32(x, y))==u128(x)*y; }
+        }
+        // the modulus switch (double) from each modulus to q and the Q' table (2^22..2^30): round(x' new/old) for the
+        // centred x', exact (128-bit) unless within 2^-21 of a tie, where either neighbour is allowed
+        size_t mis = 0, near = 0, other = 0, tried = 0;
+        std::vector<uint64_t> targets = { q };
+        for( unsigned b=22; b<=30; b++ ) targets.push_back(ks_mod_for_bits(b));
+        for( uint64_t old : Ms ) {
+            std::mt19937_64 gen(old ^ 0x5e7);
+            for( uint64_t nw : targets ) {
+                std::vector<uint64_t> xs = { 0, 1, 2, (old - 1)/2, (old + 1)/2, old - 2, old - 1 };
+                for( uint64_t k=0; k<200; k++ ) {   // inputs next to a rounding tie: x' new/old near k + 1/2
+                    const uint64_t x = static_cast<uint64_t>((u128(2*k + 1)*old + nw)/(2*nw));
+                    for( uint64_t d : { x - 1, x, x + 1 } ) if( d<old ) xs.push_back(d);
+                }
+                // the closest a value gets to a tie: 2 x new = +-j (mod old) puts x new/old at j/(2 old) from one (j odd)
+                const uint64_t inv2n = pbt::powmod(static_cast<uint64_t>(u128(2*nw) % old), old - 2, old);
+                for( uint64_t j=1; j<=41; j+=2 ) {
+                    const uint64_t x = static_cast<uint64_t>(u128(j)*inv2n % old);
+                    xs.push_back(x);
+                    xs.push_back(old - x);
+                }
+                for( int i=0; i<2000; i++ ) xs.push_back(gen() % old);
+                Poly in(xs.size(), old), out(xs.size(), nw);
+                for( size_t i=0; i<xs.size(); i++ ) in[i] = xs[i];
+                scheme.modulusSwitching(out, in, nw);
+                for( size_t i=0; i<xs.size(); i++ ) {
+                    const __int128 xc = xs[i]>old/2 ? static_cast<__int128>(xs[i]) - old : static_cast<__int128>(xs[i]);
+                    const __int128 num = 2*xc*static_cast<__int128>(nw) + old, den = 2*static_cast<__int128>(old);
+                    __int128 yf = num/den;                                  // floor((x' new/old) + 1/2)
+                    if( num % den!=0 && num<0 ) yf -= 1;
+                    const __int128 r2 = num - yf*den;                       // distance to the rounding step, units 1/den
+                    // just above a tie the double may round down (yf - 1), just below the next one up (yf + 1)
+                    const bool above = static_cast<double>(r2)<std::ldexp(static_cast<double>(den), -21);
+                    const bool below = static_cast<double>(den - r2)<std::ldexp(static_cast<double>(den), -21);
+                    auto canon = [&](__int128 y) { y %= static_cast<__int128>(nw); if( y<0 ) y += nw; return static_cast<uint64_t>(y); };
+                    const uint64_t got = out[i];
+                    tried++;
+                    if( above || below ) {
+                        near++;
+                        if( got!=canon(yf) ) { other++; if( got!=canon(above ? yf - 1 : yf + 1) ) mis++; }
+                    }
+                    else if( got!=canon(yf) ) mis++;
+                    if( got>=nw ) mis++;
+                }
+            }
+        }
+        // HEXL's NTT at each modulus and at 2^30.4: inverse(forward(a)) = a, and the negacyclic product
+        // NTT^-1(NTT(a) NTT(b)) = a b mod (X^N + 1, Q) (schoolbook in 128 bits); the NTT tables accept its roots
+        bool ntt_ok = true;
+        for( uint64_t Qm : Ms ) {
+            intel::hexl::NTT h(N, Qm);
+            NttTables tab;
+            try { tab.init(h, N, Qm); } catch( const std::exception& ) { ntt_ok = false; continue; }
+            std::mt19937_64 gen(Qm ^ 0x77);
+            std::vector<uint64_t> a(N), b(N), fa(N), fb(N), c(N), back(N);
+            for( int trial=0; trial<2; trial++ ) {
+                for( size_t k=0; k<N; k++ ) { a[k] = trial ? Qm - 1 : gen() % Qm; b[k] = gen() % Qm; }
+                h.ComputeForward(fa.data(), a.data(), 1, 1);
+                h.ComputeInverse(back.data(), fa.data(), 1, 1);
+                ntt_ok &= back==a;
+                h.ComputeForward(fb.data(), b.data(), 1, 1);
+                for( size_t k=0; k<N; k++ ) fa[k] = mul_mod_u64(fa[k], fb[k], Qm);
+                h.ComputeInverse(c.data(), fa.data(), 1, 1);
+                std::vector<u128> pos(N, 0), neg(N, 0);
+                for( size_t i=0; i<N; i++ ) for( size_t j=0; j<N; j++ ) {
+                    const u128 pr = u128(a[i])*b[j];
+                    if( i + j<N ) pos[i + j] += pr; else neg[i + j - N] += pr;
+                }
+                for( size_t k=0; k<N; k++ ) ntt_ok &= c[k]==static_cast<uint64_t>((pos[k] % Qm + Qm - neg[k] % Qm) % Qm);
+            }
+        }
+        char msg[640];
+        snprintf(msg, sizeof(msg), "up to 2^30.4 (Q = %lu = 2^%.3f; reducers also at %lu = 2^%.4f): LazyReducer == x mod Q on %zu values below "
+                 "2^62 %s; mul_u32 exact on operands below 2^32 %s; modulus switch to q and Q' (2^22..2^30) on %zu inputs: %zu wrong "
+                 "(%zu within 2^-21 of a tie, %zu of them on the other neighbour); HEXL's NTT round trip and negacyclic product %s",
+                 static_cast<unsigned long>(Q304), std::log2(static_cast<double>(Q304)), static_cast<unsigned long>(Qtop),
+                 std::log2(static_cast<double>(Qtop)), values, red_ok ? "ok" : "WRONG", mul_ok ? "ok" : "WRONG", tried, mis, near,
+                 other, ntt_ok ? "ok" : "WRONG");
+        check(red_ok && mul_ok && mis==0 && ntt_ok, msg);
+    }
+}
+
+
+//---------------------------
 //   R4-0: FIXED_SEED
 //---------------------------
 
@@ -2518,6 +3088,7 @@ inline int run_all()
                           test_threads_robustness(scheme); test_threads_exceptions(scheme); test_threads_end_to_end(scheme); } },
         { "kern-ntt", [&]{ test_kern_ntt(scheme); } },
         { "kern-red", [&]{ test_kern_red(); } },
+        { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
 
