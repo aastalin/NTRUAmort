@@ -38,10 +38,23 @@
 //     E_ks = (q/Q')^2 [n N l' gamma^2(w') sigma^2 + N 4^{drop'}/12 fv]
 //   and every formula above applies unchanged. The default (key switch at q) keeps the paper's
 //   E_ms = 1 + N fv (12 times the rounding variance), so the published numbers do not move.
+//
+//   R4-3 (Stack A, design_stacka 4.1): with a P2 schedule (include/Schedule.h) the blind-rotation
+//   bracket is summed per layer m, per key coefficient:
+//     digit_m   = u_m N s2 sum_{kept j} gamma2(w_j)    u_m = 2^k one-hot keys (6 for a 2-bit layer with
+//                                                      K_0 derived), 1 for the 1-bit CMux tail
+//     dropped_m = (1 + N fv) gamma2(W_m)               approximate gadget only: the selected candidate's
+//                                                      -f_Q eps term (eps of variance gamma2(W)), once
+//     bracket   = E_ACC0 + h sum_m (digit_m + dropped_m) + E_ksaut (once, only with a tail)
+//   E_P2 = (q/Q)^2 bracket + E_ms + E_ks as before. Without a schedule (ModelInputs::layers null) the
+//   arithmetic is today's, so the default model lines do not move. Same formula as noise_model.py.
+//   The model is conservative by 1-5 % in sigma per layer [Exact moments, design_stacka 4.1: the top
+//   digit of a 25-bit Q is narrower than gamma2 assumes].
 //---------------------------------------------------------------------------
 
 #include <cmath>
 #include <cstdio>
+#include <vector>
 #include "helper.h"
 
 namespace noise {
@@ -52,6 +65,19 @@ inline double gadget_gamma2_sum(const helper::Gadget& g) {
     double s = 0;
     for( auto w : g.width ) s += gamma2(w);
     return s;
+}
+
+// R4-3: one layer of a P2 schedule, per key coefficient (see the header comment): its bits k, its noise units u, the
+// sum of gamma2 over its gadget's kept widths, and the dropped bits W of an approximate gadget (0: exact)
+struct LayerTerm { uint32_t k = 2; double units = 4; double gsum = 0; uint32_t drop = 0; };   // gsum: sum gamma2 over the kept widths
+// u: 2^k one-hot keys; a 2-bit layer with K_0 derived 6 (K_0 = g - K_1 - K_2 - K_3 carries three noises); the tail 1
+inline double layer_units(uint32_t k, bool k0_derived) {
+    return k==1 ? 1.0 : (k==2 && k0_derived) ? 6.0 : std::ldexp(1.0, static_cast<int>(k));
+}
+// the digit and dropped parts of one layer at ring degree N_, key noise s2 and fv = Var(2p f'_i) = 4 p^2 v
+inline void layer_noise(const LayerTerm& t, double N_, double s2, double fv, double& digit, double& dropped) {
+    digit   = t.units*N_*s2*t.gsum;
+    dropped = t.drop ? (1.0 + N_*fv)*gamma2(t.drop) : 0.0;
 }
 
 struct Budget {
@@ -73,6 +99,9 @@ struct Budget {
     double ks_scale = 0;                     // (q/Q')^2
     double E_ms1 = 0, E_ms2 = 0;             // Q -> Q' rounding times f_Q (scaled), Q' -> q rounding times F
     double E_ks_gadget = 0, E_ks_drop = 0;   // KSK noise times the digits, dropped bits times f_Q (both scaled)
+    // R4-3: with a P2 schedule, h * sum over its layers (before (q/Q)^2) of digit + dropped, and of the dropped parts
+    // alone; blind_p2 and E_p2 above are then the schedule's (0 and today's P2 model without a schedule)
+    double E_layers = 0, E_dropped = 0;
 };
 
 // R4-0: everything the output-noise model reads. main.cpp's build_model() is the one place that
@@ -88,6 +117,10 @@ struct ModelInputs {
     uint64_t p_msg = 2;       // message modulus p (2: NAND)
     uint64_t q_ks = 0;        // modulus of the external key switch; 0 or q: at q; else the raised Q' (R4-1)
     double vF = 0.5;          // variance of the dense key F (used with a raised key-switch modulus)
+    // R4-3: the P2 schedule's per-layer bracket, layers in schedule order (nullptr: today's arithmetic), and whether
+    // the schedule ends with a 1-bit tail (E_ksaut once)
+    const std::vector<LayerTerm>* layers = nullptr;
+    bool layers_tail = false;
 };
 
 inline Budget budget(const ModelInputs& in)
@@ -139,6 +172,21 @@ inline Budget budget(const ModelInputs& in)
 #endif
     b.blind_p2 = b.E_acc0 + hh*(units*layers2 + last1)*b.dE_ep + last1*b.E_ksaut;
     b.E_p2     = b.scale*b.blind_p2 + b.E_ms + b.E_ks;
+    if( in.layers ) {
+        // R4-3: the schedule's bracket (header comment), summed layer by layer in schedule order as noise_model.py
+        // does; every other term (paper / corrected models, dE_ep of gQ, the KS terms) stays as above
+        double sum = 0, dropped = 0;
+        for( const LayerTerm& t : *in.layers ) {
+            double digit = 0, drop = 0;
+            layer_noise(t, dN, in.s2, fv, digit, drop);
+            sum     += digit + drop;
+            dropped += drop;
+        }
+        b.E_layers  = hh*sum;
+        b.E_dropped = hh*dropped;
+        b.blind_p2  = b.E_acc0 + b.E_layers + (in.layers_tail ? b.E_ksaut : 0.0);
+        b.E_p2      = b.scale*b.blind_p2 + b.E_ms + b.E_ks;
+    }
     return b;
 }
 
