@@ -30,7 +30,9 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
 * R4-4 (item 4 without Stack A): 4b, the accumulator noise may be as wide as the key f_Q = 1 + 2p f'
   (s2 <= Var(f_Q) = 2p^2, Params.check()), with the 4b candidates s2 = 16 / 32 / 64 / 128 (P4B_CANDIDATES: Q
   extrapolated from a fit to the DvW boundary of the P1 presets, instance S5, NOT estimated; eval/lut --acc,
-  eval --acc-q S2=Q, `accvar`)
+  eval --acc-q S2=Q, `accvar`); 4c, the floor sigma_e >= sigma_min = max(1, q/2^b) of the F -> f_s switch
+  (eval/twokey --qsigma-bits b, CMake TWO_KEY_QSIGMA_BITS) and twokey --h / --lpos; 4a, kappa (LUT_KAPPA: the next
+  bootstrap reads sums of kappa outputs) in the automatic sigma_e and the claim (eval/twokey --kappa)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -662,11 +664,18 @@ def two_key_variance(n: int, q: int, sigma_e: float) -> float:
     return n * naf_weight_mean(q) * sigma_e * sigma_e if sigma_e > 0 else 0.0
 
 
-def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, **kw) -> float:
-    """P3-A: the largest sigma_e with p_fail <= 2^target (0 if the one-key scheme misses it)."""
+def two_key_sigma_floor(q: int, qsigma_bits: int) -> float:
+    """R4-4 (4c, design_presets 4.2): the floor sigma_min = max(1, q / 2^b) of sigma_e (CMake TWO_KEY_QSIGMA_BITS=b;
+    b = 0, unset: 1, the floor every two-key build keeps)."""
+    return max(1.0, q / 2 ** qsigma_bits) if qsigma_bits else 1.0
+
+
+def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, kappa: float = 1.0, **kw) -> float:
+    """P3-A: the largest sigma_e with p_fail <= 2^target (0 if the one-key scheme misses it).  R4-4: with lut the
+    next bootstrap reads sums of kappa outputs (LUT_KAPPA); the NAND formula has no kappa."""
     def lp(sig):
         r = noise(replace(p, tk_sigma=sig), model, **kw)
-        return r.log2_pfail_lut(1.0) if lut else r.log2_pfail
+        return r.log2_pfail_lut(kappa) if lut else r.log2_pfail
     if lp(0.0) > target:
         return 0.0
     lo, hi = 0.0, 1.0
@@ -2014,18 +2023,31 @@ def params_from_args(a) -> Params:
     if getattr(a, "msg_bits", None) is not None and a.msg_bits != p.msg_bits:
         p = replace(p, msg_bits=a.msg_bits)
         mods.append(f"LUT on Z_{p.p_msg}")
+    kappa = eval_kappa(a, p)         # R4-4: --kappa (LUT_KAPPA) and --qsigma-bits (TWO_KEY_QSIGMA_BITS), validated
+    qbits = eval_qsigma_bits(a)
+    sig_min = two_key_sigma_floor(p.q, qbits)
+    floor_txt = f"the floor sigma_min = max(1, q/2^{qbits}) = {sig_min:.2f} (--qsigma-bits {qbits})"
     if getattr(a, "two_key_sigma", None):
+        if qbits and a.two_key_sigma < sig_min:      # as setup_two_key(): an explicit TWO_KEY_SIGMA below the floor
+            raise InputError(f"two keys: --two-key-sigma {a.two_key_sigma:g} is below {floor_txt}")
         p = replace(p, tk_sigma=a.two_key_sigma)
         mods.append(f"two keys sigma_e={a.two_key_sigma:g}")
     elif getattr(a, "two_key", False):
         # as the C++ setup_two_key(): the largest sigma_e whose model p_fail (this build's model and
-        # formula) is <= 2^target, target = P_FAIL_CLAIM - 2 or -64
+        # formula) is <= 2^target, target = P_FAIL_CLAIM - 2 or -64; R4-4: a LUT read in sums of kappa outputs
         model, kw, target = eval_build_model(a)
         replace(p, tk_sigma=1.0).check()               # everything else must be valid before the search
-        sig = two_key_sigma_for(p, model, target, p.msg_bits > 1, **kw)
+        sig = two_key_sigma_for(p, model, target, p.msg_bits > 1, kappa, **kw)
         if not sig >= 1.0:
             raise InputError(f"two keys: this configuration leaves no room for the switch noise at p_fail 2^{target:g} "
-                             f"({model} model, sigma_e < 1); give --two-key-sigma explicitly")
+                             f"({model} model, sigma_e < 1); give --two-key-sigma explicitly"
+                             + (f"; {floor_txt} is not the cause" if qbits else ""))
+        if sig < sig_min:
+            raise InputError(f"two keys: sigma_e = {sig:.2f}, the largest within p_fail 2^{target:g} ({model} model"
+                             + (f", kappa = {kappa:g}" if kappa != 1 else "") + f"), is below {floor_txt}: this "
+                             "configuration cannot meet the target at the floor sigma_min (the f_s estimate must be run "
+                             "there; design_presets 4.2, 4.5); use a set with more room, a smaller --qsigma-bits or a "
+                             "weaker claim")
         p = replace(p, tk_sigma=sig)
         mods.append(f"two keys sigma_e={sig:.2f} (largest within 2^{target:g})")
     p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
@@ -2042,6 +2064,44 @@ def eval_build_model(a) -> tuple[str, dict, float]:
     if claim is not None and not -999 <= claim <= -1:
         raise InputError(f"--p-fail-claim must be a negative integer in -999..-1 like CMake's P_FAIL_CLAIM (got {claim})")
     return model, kw, (claim - 2.0 if claim is not None else -64.0)
+
+
+def check_kappa(k: float | None, msg_bits: int) -> float:
+    """R4-4 --kappa K of eval and twokey (CMake LUT_KAPPA, a number >= 1): the next bootstrap reads sums of K lookup-
+    table outputs, so it needs msg_bits >= 2; 1 when not given."""
+    if k is None:
+        return 1.0
+    if not (math.isfinite(k) and k >= 1):
+        raise InputError(f"--kappa must be a number >= 1 like CMake's LUT_KAPPA (got {k:g})")
+    if msg_bits < 2:
+        raise InputError("--kappa (CMake LUT_KAPPA) is the number of lookup-table outputs the next bootstrap sums: it "
+                         "needs --msg-bits >= 2 (the NAND formula has no kappa)")
+    return k
+
+
+def check_qsigma_bits(b: int | None) -> int:
+    """R4-4 --qsigma-bits b of eval and twokey (CMake TWO_KEY_QSIGMA_BITS, 8..22): the floor sigma_e >= max(1, q/2^b);
+    0 when not given."""
+    if b is None:
+        return 0
+    if not 8 <= b <= 22:
+        raise InputError(f"--qsigma-bits must be an integer in 8..22 like CMake's TWO_KEY_QSIGMA_BITS (q/sigma_min = 2^b; "
+                         f"got {b})")
+    return b
+
+
+def eval_kappa(a, p: Params) -> float:
+    """eval --kappa (check_kappa) at the configuration's message width."""
+    return check_kappa(getattr(a, "kappa", None), p.msg_bits)
+
+
+def eval_qsigma_bits(a) -> int:
+    """eval --qsigma-bits (check_qsigma_bits); it needs two keys, as CMake's TWO_KEY_QSIGMA_BITS needs TWO_KEY."""
+    b = check_qsigma_bits(getattr(a, "qsigma_bits", None))
+    if b and not (getattr(a, "two_key", False) or getattr(a, "two_key_sigma", None)):
+        raise InputError("--qsigma-bits (CMake TWO_KEY_QSIGMA_BITS) is the floor of sigma_e of the F -> f_s switch: it "
+                         "needs --two-key or --two-key-sigma")
+    return b
 
 
 RAISED_PARAM_KEYS = ("ks_qbits", "v_F")                  # R4-1 fields: in the JSON only in raised mode
@@ -2064,9 +2124,11 @@ def eval_cost_segments(p: Params, sets, k0_derived: bool) -> list[dict]:
     return out
 
 
-def eval_dict(p: Params, show_p2: bool, kw: dict, kernels: str = "hexl", cost_segs: list | None = None) -> dict:
+def eval_dict(p: Params, show_p2: bool, kw: dict, kernels: str = "hexl", cost_segs: list | None = None,
+              kappa: float | None = None) -> dict:
     """The JSON of eval.  kernels (R4-2b, --kernels panel32) adds "kernels" and sizes_mib.bsk_stored, cost_segs
-    (--cost segments) adds "cost_segments"; with their defaults the JSON is the one of earlier rounds."""
+    (--cost segments) adds "cost_segments"; with their defaults the JSON is the one of earlier rounds.  R4-4: kappa
+    (--kappa) adds "log2_pfail_lut_kappa" per model and puts the LUT p_fail at sigma_e = 1 in sums of kappa outputs."""
     def kd(s):
         return s == "p2" and kw.get("k0_derived", False)
     models = ["paper", "corrected"] + (["p2"] if show_p2 else [])
@@ -2074,10 +2136,11 @@ def eval_dict(p: Params, show_p2: bool, kw: dict, kernels: str = "hexl", cost_se
     acc, acc_nl, tot = pacc(p.n, p.h, p.R)
     schemes = ["legacy", "p0a"] + (["p2"] if show_p2 else [])
     raised = bool(p.ks_qbits)
+    k = 1.0 if kappa is None else kappa
 
-    def floor(r):   # R4-1: p_fail with the two-key switch at the floor sigma_e = 1
+    def floor(r):   # R4-1: p_fail with the two-key switch at the floor sigma_e = 1 (R4-4: LUT in sums of kappa)
         f = replace(r, V_2k=two_key_variance(p.n, p.q, 1.0))
-        return {"log2_pfail_sigma_e_1": f.log2_pfail, "log2_pfail_lut_sigma_e_1": f.log2_pfail_lut(1.0)}
+        return {"log2_pfail_sigma_e_1": f.log2_pfail, "log2_pfail_lut_sigma_e_1": f.log2_pfail_lut(k)}
     sizes = {"bsk": {s: bsk_bytes(p, s, kd(s)) / MIB for s in schemes}}
     if kernels == "panel32":   # R4-2b: the BSK as the kernels store it (32-bit panels; P0-path keys, p2_last: rows)
         sizes["bsk_stored"] = {s: bsk_bytes(p, s, kd(s), word_bytes=4) / MIB for s in schemes}
@@ -2091,6 +2154,7 @@ def eval_dict(p: Params, show_p2: bool, kw: dict, kernels: str = "hexl", cost_se
                   "sigma": r.sigma, "log2_pfail": r.log2_pfail,
                   "log2_pfail_one_key": log2_pfail(p.q, r.E_out),
                   "log2_pfail_lut": r.log2_pfail_lut(1.0), "log2_pfail_lut_sum2": r.log2_pfail_lut(2.0)}
+               | ({"log2_pfail_lut_kappa": r.log2_pfail_lut(kappa)} if kappa is not None else {})
                | (floor(r) if raised else {})
                for m, r in res.items()},
         counts={"external_products": ext_products_per_msg(p),
@@ -2118,7 +2182,7 @@ def eval_claim(a, p: Params, res: dict) -> dict | None:
         return None
     model, _, target = eval_build_model(a)
     r = res[model]
-    lp = r.log2_pfail_lut(1.0) if p.msg_bits > 1 else r.log2_pfail
+    lp = r.log2_pfail_lut(eval_kappa(a, p)) if p.msg_bits > 1 else r.log2_pfail   # R4-4: sums of kappa outputs
     return {"claim": c, "margin_target": c - 2.0, "model": model, "log2_pfail": lp, "claim_met": lp <= c,
             "margin_met": lp <= c - 2 + 1e-9,
             "two_key_target": target if getattr(a, "two_key", False) and not getattr(a, "two_key_sigma", None) else None}
@@ -2154,10 +2218,14 @@ def cmd_eval(a) -> int:
     segs = None                      # R4-2b: computed before any output (a bad unit-cost set exits 2 first)
     if a.cost == "segments":
         segs = eval_cost_segments(p, [unit_cost_set(x) for x in (a.unit_costs or DEFAULT_COST_SETS)], a.p2_k0_derived)
+    kappa, qbits = eval_kappa(a, p), eval_qsigma_bits(a)     # R4-4 (1.0 and 0 when not given)
+    kgiven = getattr(a, "kappa", None) is not None
     if a.json:
-        d = eval_dict(p, a.p2, kw, a.kernels, segs)
+        d = eval_dict(p, a.p2, kw, a.kernels, segs, kappa if kgiven else None)
         claim = eval_claim(a, p, {m: noise(p, m, **(kw if m == "p2" else {})) for m in d["noise"]})
         extra = {"acc_rule": acc_rule_dict(p)} if p.s2 > 8 else {}   # R4-4 (4b): only for noise wider than VAR8's
+        extra |= {"kappa": kappa} if kgiven else {}
+        extra |= {"two_key_floor": {"qsigma_bits": qbits, "sigma_min": two_key_sigma_floor(p.q, qbits)}} if qbits else {}
         json.dump(d | ({"claim": claim} if claim else {}) | extra, sys.stdout, indent=1)
         print()
         return 0
@@ -2231,21 +2299,31 @@ def cmd_eval(a) -> int:
             [f"  sum of 2 outputs", "erfc(q/(4p) / sqrt(2 (2 E_out + E_round)))"]
             + [f"{one[m].log2_pfail_lut(2.0):.3f}" for m in models],
         ]
-        if p.tk_sigma > 0:
+        if kappa not in (1.0, 2.0):  # R4-4: --kappa K, the claimed event (a sum of K outputs)
+            rows.append([f"  sum of {kappa:g} outputs", f"erfc(q/(4p) / sqrt(2 ({kappa:g} E_out + E_round)))"]
+                        + [f"{one[m].log2_pfail_lut(kappa):.3f}" for m in models])
+        if p.tk_sigma > 0:           # R4-4: the build's p_fail with the switch, in sums of kappa outputs
+            kx = "" if kappa == 1.0 else f"{kappa:g} "
             rows += [
-                row("LUT log2 p_fail, two keys", "erfc(q/(4p) / sqrt(2 (E_out + E_round + V_2k)))",
-                    lambda r: r.log2_pfail_lut(1.0), "{:.3f}"),
+                row("LUT log2 p_fail, two keys", f"erfc(q/(4p) / sqrt(2 ({kx}E_out + E_round + V_2k)))",
+                    lambda r: r.log2_pfail_lut(kappa), "{:.3f}"),
             ]
             if floor:
-                rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail_lut(1.0):.3f}" for m in models])
+                rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail_lut(kappa):.3f}" for m in models])
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
     if p.tk_sigma > 0 and getattr(a, "two_key", False) and not a.two_key_sigma:
         model, _, target = eval_build_model(a)
         print(f"two keys: sigma_e = {p.tk_sigma:.2f} (2^{math.log2(p.tk_sigma):.2f}), the largest whose {model} model "
-              f"p_fail ({'LUT' if p.msg_bits > 1 else 'NAND'} formula) is <= 2^{target:g}"
+              f"p_fail ({'LUT' if p.msg_bits > 1 else 'NAND'} formula" + (f", kappa = {kappa:g}" if kappa != 1.0 else "")
+              + f") is <= 2^{target:g}"
               + (" = P_FAIL_CLAIM - 2" if getattr(a, "p_fail_claim", None) is not None else "")
               + f"; q/sigma_e = 2^{math.log2(p.q / p.tk_sigma):.2f}")
+    if qbits:                        # R4-4 (4c): the floor of sigma_e (params_from_args refused a sigma_e below it)
+        sig_min = two_key_sigma_floor(p.q, qbits)
+        print(f"sigma_e floor: sigma_min = max(1, q/2^{qbits}) = {sig_min:.2f} (TWO_KEY_QSIGMA_BITS={qbits}); sigma_e = "
+              f"{p.tk_sigma:.2f} >= sigma_min; the f_s estimate must be run at sigma_min (q/sigma_min = "
+              f"2^{math.log2(p.q / sig_min):.2f}; estimator-inputs section 7)")
     claim = eval_claim(a, p, res)
     if claim:
         c, lp = claim["claim"], claim["log2_pfail"]
@@ -3022,44 +3100,81 @@ def cmd_twokey(a) -> int:
     ns, notes = ks_ns(a)
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
+    kappa, qbits, h_opt, lpos_opt = twokey_options(a, ns)    # R4-4 (each None / 1.0 when not given)
     rows = []
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
             base = ks_base_params(paper_params(n) if s2 is None else p1_params(n, s2), a)
-            variants = [(base.h, base.l_pos), (TWO_KEY_H[n], base.l_pos)]
-            acc7, _, tot7 = pacc(n, TWO_KEY_H[n], base.R)
-            if delta_bits(acc7, tot7) > 4:   # the smaller h costs rejection-sampling bits: also try l_pos + 1
-                variants.append((TWO_KEY_H[n], base.l_pos + 1))
+            hh = TWO_KEY_H[n] if h_opt is None else h_opt
+            if lpos_opt is not None:     # R4-4 --lpos L: every variant uses L
+                variants = [(base.h, lpos_opt), (hh, lpos_opt)] if h_opt is None else [(hh, lpos_opt)]
+            else:
+                variants = [(base.h, base.l_pos), (hh, base.l_pos)] if h_opt is None else [(hh, base.l_pos)]
+                acc7, _, tot7 = pacc(n, hh, base.R)
+                if delta_bits(acc7, tot7) > 4:   # the smaller h costs rejection-sampling bits: also try l_pos + 1
+                    variants.append((hh, base.l_pos + 1))
             for h, lp in variants:
                 ph = replace(base, h=h, l_pos=lp, msg_bits=a.msg_bits)
                 acc, _, tot = pacc(n, h, ph.R)
+                sig_min = two_key_sigma_floor(ph.q, qbits) if qbits else None
                 for label, model, kw in (("P0", "corrected", {}),
                                          ("P2", "p2", {"odd_ksaut": True, "k0_derived": a.p2_k0_derived})):
                     r = noise(ph, model, **kw)
-                    cells = []
+                    cells = [] if sig_min is None else [f"{sig_min:.2f}"]
                     for t in targets:
-                        sig = two_key_sigma_for(ph, model, t, a.msg_bits > 1, **kw)
-                        cells.append(f"{sig:6.2f} (q/s=2^{math.log2(ph.q / sig):.2f})" if raised and sig >= 1 else
-                                     f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f})" if sig >= 1 else "none")
+                        sig = two_key_sigma_for(ph, model, t, a.msg_bits > 1, kappa, **kw)
+                        below = " <floor" if sig_min is not None and 1 <= sig < sig_min else ""
+                        cells.append(f"{sig:6.2f} (q/s=2^{math.log2(ph.q / sig):.2f}){below}" if raised and sig >= 1 else
+                                     f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f}){below}" if sig >= 1 else "none")
                     doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
-                    lp_doc = lp_doc.log2_pfail_lut(1.0) if a.msg_bits > 1 else lp_doc.log2_pfail
+                    lp_doc = lp_doc.log2_pfail_lut(kappa) if a.msg_bits > 1 else lp_doc.log2_pfail
                     cells.append(f"{doc_sig:.1f} -> 2^{lp_doc:.1f}")
                     if raised:   # R4-1: p_fail at the floor sigma_e = 1
                         f1 = noise(replace(ph, tk_sigma=1.0), model, **kw)
-                        cells.append(f"2^{f1.log2_pfail_lut(1.0) if a.msg_bits > 1 else f1.log2_pfail:.1f}")
+                        cells.append(f"2^{f1.log2_pfail_lut(kappa) if a.msg_bits > 1 else f1.log2_pfail:.1f}")
                     rows.append([str(n), acc_name, label, f"{h}/{lp}", str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
                                  f"{r.sigma:,.1f}" if raised else f"{r.sigma:,.0f}", *cells])
     print(f"P3-A two keys (base-2 NAF switch, messages Z_{1 << a.msg_bits}). sigma_e: largest switching-key noise "
           f"meeting the p_fail target; 'none' if the one-key set already misses it. "
           + ("Column 'rule V=2E_out'" if raised else "Last column") + ": the note's rule of thumb V_2k = 2 E_out and "
           "the p_fail it gives." + (" Last column: p_fail with the switch at the floor sigma_e = 1." if raised else "")
-          + ks_header(a, ns))
+          + ks_header(a, ns) + twokey_header(kappa, qbits, h_opt, lpos_opt))
     for note in notes:
         print(note)
-    print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out", *(f"sigma_e @2^{t:g}" for t in targets),
+    print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out",
+                 *([f"sigma_min q/2^{qbits}"] if qbits else []), *(f"sigma_e @2^{t:g}" for t in targets),
                  "rule V=2E_out", *(["p_fail @sigma_e=1"] if raised else [])], rows)
     return 0
+
+
+def twokey_options(a, ns) -> tuple[float, int, int | None, int | None]:
+    """R4-4 twokey --kappa K (msg_bits >= 2), --qsigma-bits b (8..22), --h H (1..n), --lpos L (1..13, 2^L <= n), checked
+    as CMake checks LUT_KAPPA, TWO_KEY_QSIGMA_BITS, HAMMING and L_POS. Returns (kappa or 1, b or 0, H, L)."""
+    kappa, b = check_kappa(getattr(a, "kappa", None), a.msg_bits), check_qsigma_bits(getattr(a, "qsigma_bits", None))
+    h, lpos = getattr(a, "h", None), getattr(a, "lpos", None)
+    for n in ns:
+        if h is not None and not 1 <= h <= n:
+            raise InputError(f"--h {h} must lie in [1, n] (n = {n}), like CMake's HAMMING")
+        if lpos is not None and not (1 <= lpos <= 13 and 1 << lpos <= n):
+            raise InputError(f"--lpos {lpos} must be an integer in 1..13 with R_pos = 2^l_pos <= n (n = {n}), like CMake's "
+                             "L_POS")
+    return kappa, b, h, lpos
+
+
+def twokey_header(kappa: float, qbits: int, h: int | None, lpos: int | None) -> str:
+    """R4-4: one sentence per twokey flag given ('' without them: the output of earlier rounds)."""
+    out = ""
+    if kappa != 1.0:
+        out += f" R4-4 kappa = {kappa:g}: the next bootstrap reads sums of {kappa:g} outputs (CMake LUT_KAPPA)."
+    if qbits:
+        out += (f" R4-4 floor sigma_min = max(1, q/2^{qbits}) (TWO_KEY_QSIGMA_BITS={qbits}): a sigma_e below it ('<floor') "
+                "is refused by the build; the f_s estimate must be run at sigma_min.")
+    if h is not None or lpos is not None:
+        out += (" R4-4 weights: " + (f"h = {h}" if h is not None else "the paper h and the note's smaller h")
+                + (f", l_pos = {lpos} in every row" if lpos is not None else
+                   ", l_pos of the set (+1 when delta > 4)") + ".")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3279,6 +3394,15 @@ R4_4_FIT = ("214.2311", "36.7675")    # A, B of acc_fit() to four decimals
 # kernel_limits(): max_terms, 2-bit / 3-bit stored L, derived K_0 L (= S3a's [p4b-bounds] thresholds at 106M / 203M / 403M)
 R4_4_LIMITS = {25_417_729: (7138, 1784, 892, 1189), 52_746_241: (1657, 414, 207, 276), 106_524_673: (406, 101, 50, 67),
                209_651_713: (104, 26, 13, 17), 203_274_241: (111, 27, 13, 18), 403_150_849: (28, 7, 3, 4)}
+# 4c: delta = -log2 p_acc of the keygen rule, (n, h, l_pos): delta (exact counts, double logs; the C++ [p4c] delta test
+# holds the same literals; design_presets 4.4)
+R4_4_DELTA = {(2048, 46, 7): 4.829192716524915, (2048, 35, 7): 9.443675790759414, (2048, 35, 8): 0.5063248177499912,
+              (4096, 32, 9): 0.724475313635758, (4096, 26, 9): 1.453421932039305, (4096, 26, 10): 0.020929329330803676,
+              (8192, 26, 10): 1.4571775051286977, (8192, 23, 10): 2.071300616387333,
+              (8192, 23, 11): 0.044738883648997446, (1024, 78, 6): 0.7004730790196811}
+# 4a: design_presets 1.1's reference values [Mod] (two decimals): the 2-bit parity rows' LUT p_fail and the NAND anchors
+# (P2 VAR8 L4, preset KS), n = 2048 / 4096 / 8192
+R4_4_REFS = {"parity": ("-146.63", "-124.74", "-136.13"), "nand": ("-78.35", "-109.78", "-105.41")}
 
 
 def selftest_r4_4(expect) -> None:
@@ -3345,6 +3469,48 @@ def selftest_r4_4(expect) -> None:
            and acc_rule_dict(v64p) == {"s2": 64.0, "var_fQ": 128, "dvw_input": 64.0, "s5": True},
            "R4-4 eval --acc-q S2=Q parsing (candidate s2 only, each once) and the S5 text: 'extrapolated' at a 4b "
            "candidate's Q, 'not covered by any estimate' for any other (Q, s2) pair; acc_rule s2 / 2p^2 / DvW input")
+    # 4c: the rejection-sampling delta, the sigma_e floor, kappa in sigma_auto
+    worst = 0.0
+    for (n, h, lp), want in R4_4_DELTA.items():
+        acc, _, tot = pacc(n, h, 1 << lp)
+        worst = max(worst, abs(delta_bits(acc, tot) - want) / max(1.0, want))
+    expect(worst < 1e-12, f"R4-4 delta = -log2 p_acc at {len(R4_4_DELTA)} points (design_presets 4.4; the literals of the "
+                          f"C++ [p4c] delta test): max rel. diff {worst:.1e} (< 1e-12)")
+    floors = [two_key_sigma_floor(q, 15) for q in (946_177, 1_892_353, 5_767_169)]
+    expect(floors == [28.875030517578125, 57.750030517578125, 176.000030517578125]
+           and two_key_sigma_floor(946_177, 0) == 1.0 and two_key_sigma_floor(946_177, 22) == 1.0
+           and two_key_sigma_floor(5_767_169, 22) == 5_767_169 / 2 ** 22,
+           "R4-4 floor sigma_min = max(1, q/2^b): q/2^15 = 28.875030517578125 / 57.750030517578125 / 176.000030517578125 "
+           "(n = 2048 / 4096 / 8192); 1 for b = 0 and for q/2^22 < 1")
+    expect(check_kappa(None, 1) == 1.0 and check_kappa(1.5, 2) == 1.5 and refused(lambda: check_kappa(2.0, 1))
+           and refused(lambda: check_kappa(0.5, 2)) and refused(lambda: check_kappa(math.inf, 3))
+           and check_qsigma_bits(None) == 0 and check_qsigma_bits(8) == 8 and check_qsigma_bits(22) == 22
+           and refused(lambda: check_qsigma_bits(7)) and refused(lambda: check_qsigma_bits(23)),
+           "R4-4 --kappa (>= 1, finite, needs msg_bits >= 2) and --qsigma-bits (8..22) checked as CMake's LUT_KAPPA and "
+           "TWO_KEY_QSIGMA_BITS")
+    pk, kw = replace(raised_preset(2048), tk_sigma=0.0), {"odd_ksaut": True}
+    s1, s2_ = (two_key_sigma_for(pk, "p2", -58.0, True, k, **kw) for k in (1.0, 2.0))
+    nw = pk.n * naf_weight_mean(pk.q)
+    e_out = noise(pk, "p2", **kw).E_out
+    nand = [two_key_sigma_for(replace(pk, msg_bits=1), "p2", -100.0, False, k, **kw) for k in (1.0, 2.0)]
+    expect((f"{s1:.2f}", f"{s2_:.2f}") == ("42.59", "18.97") and abs((s1 * s1 - s2_ * s2_) - e_out / nw) < 1e-9 * e_out / nw
+           and f"{e_out / nw:.6f}" == "1454.354928" and nand[0] == nand[1],
+           f"R4-4 kappa in sigma_auto (2048_kappa2: R4-1 n=2048 preset, target -58): sigma_e {s1:.4f} (kappa 1) / "
+           f"{s2_:.4f} (kappa 2); sigma(1)^2 - sigma(2)^2 = E_out/(n W) = {e_out / nw:.6f} (rel 1e-9, design_presets "
+           f"4.2); NAND ignores kappa")
+    # 4a: design_presets 1.1's reference values and the Phase-A sigma of E2 / E3 (C++ reports of S1 [M-prev])
+    par = tuple(f"{noise(parity_point(n), 'p2', odd_ksaut=True).log2_pfail_lut(1.0):.2f}" for n in NS_DOC)
+    nand_ref = tuple(f"{noise(p1_params(n, 8.0), 'p2', odd_ksaut=True).log2_pfail:.2f}" for n in NS_DOC)
+    expect({"parity": par, "nand": nand_ref} == R4_4_REFS,
+           f"R4-4 design_presets 1.1: parity rows 2^{' / 2^'.join(par)}, NAND anchors 2^{' / 2^'.join(nand_ref)} (P2)")
+    got = []
+    for widths, k, qb, B, drop, t in (((5,) * 5, 3, 26, 64, 8, -102.0), ((4,) + (3,) * 7, 4, 26, 32, 6, -96.0),
+                                      ((4,) + (3,) * 7, 4, 27, 128, 6, -96.0)):
+        p = replace(p1_params(2048, 8.0), acc_widths=widths, msg_bits=k, ks_qbits=qb, Bq=B, drop_q=drop)
+        got.append((f"{noise(p, 'p2', **kw).sigma:.1f}", f"{two_key_sigma_for(p, 'p2', t, True, **kw):.2f}"))
+    expect(got == [("1982.0", "11.00"), ("780.2", "4.52"), ("851.5", "3.47")],
+           "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 11.00 "
+           "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.52 at -96; (128,3,6) at 2^27 851.5, 3.47 at -96 (E3)")
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
@@ -3668,6 +3834,13 @@ def build_parser() -> argparse.ArgumentParser:
                                                 "b = 22..30) under F; needs two keys; --Bq/--drop are then the gadget "
                                                 "at Q' (default: Param.h's default gadget)")
     e.add_argument("--v-F", type=float, help="R4-1: variance of the dense user key F (default 0.5)")
+    e.add_argument("--kappa", type=float, help="R4-4 (CMake -DLUT_KAPPA=k, needs --msg-bits >= 2): the next bootstrap "
+                                               "reads sums of k outputs: the --two-key target, the claim lines and the "
+                                               "p_fail with the switch (and at sigma_e = 1) use k; adds a 'sum of k "
+                                               "outputs' row")
+    e.add_argument("--qsigma-bits", type=int, help="R4-4 (CMake -DTWO_KEY_QSIGMA_BITS=b, 8..22; needs --two-key or "
+                                                   "--two-key-sigma): the floor sigma_e >= max(1, q/2^b); a sigma_e "
+                                                   "below it is refused, as the C++ setup_two_key()")
     e.add_argument("--kernels", choices=KERNEL_LAYOUTS, default="hexl",
                    help="R4-2b: the BSK as stored: hexl (8-byte Poly rows, default) or panel32 (the kernels' 32-bit "
                         "key panels for the P2 one-hot and merged keys; p2_last and the P0-path keys stay rows)")
@@ -3743,6 +3916,13 @@ def build_parser() -> argparse.ArgumentParser:
     tk.add_argument("--n", type=int, choices=NS_DOC)
     tk.add_argument("--msg-bits", type=int, default=1, help="P3-C message bits (default 1: NAND)")
     tk.add_argument("--p2-k0-derived", action="store_true", help="P2 rows with K_0 derived at use (6 units per layer)")
+    tk.add_argument("--kappa", type=float, help="R4-4 (CMake LUT_KAPPA, needs --msg-bits >= 2): the next bootstrap reads "
+                                                "sums of kappa outputs (default 1)")
+    tk.add_argument("--qsigma-bits", type=int, help="R4-4 (CMake TWO_KEY_QSIGMA_BITS, 8..22): column sigma_min = max(1, "
+                                                    "q/2^b); a sigma_e below it is marked '<floor'")
+    tk.add_argument("--h", type=int, help="R4-4: the weight of the smaller-h rows (default the note's 35/26/23), and only "
+                                          "those rows (with l_pos + 1 when delta > 4)")
+    tk.add_argument("--lpos", type=int, help="R4-4: l_pos of every row (1..13, 2^l_pos <= n; no l_pos + 1 row)")
     ks_options(tk)
     tk.set_defaults(func=cmd_twokey)
 
