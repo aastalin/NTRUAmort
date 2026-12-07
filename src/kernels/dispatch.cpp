@@ -414,7 +414,7 @@ Plan make_plan(Backend requested, const std::string& source, const Caps& caps, u
         if( refusal.empty() ) p.ntt = a==Arith::IFMA52 ? NttEngine::IFMA52 : NttEngine::U32;
         else                  p.ntt_note = std::string(name(a)) + " engine refused at Q = " + std::to_string(Q) + " (" + refusal + "): HEXL's NTT runs";
     } else if( p.resolved==Backend::SCALAR ) {
-        p.ntt_note = "the scalar back end runs HEXL's NTT until its own loops arrive with the blocked MAC (S3b)";
+        p.ntt_note = "the scalar back end runs HEXL's NTT (design_kernels 6.1)";
     }
     p.fwd = FwdMode::CANON;
     p.mac = MacPath::HELPER;
@@ -583,6 +583,221 @@ RedData make_red_data(uint64_t Q)
     r.inv_rz = d;
     r.inv_rn = 1.0/static_cast<double>(Q);
     return r;
+}
+
+
+
+//---------------------------
+//   R4-2b: the blocks of the MAC
+//---------------------------
+
+const char* name(MacArith a)
+{
+    switch( a ) {
+        case MacArith::SCALAR: return "SCALAR";
+        case MacArith::U32:    return "U32";
+        case MacArith::IFMA52: return "IFMA52";
+    }
+    return "?";
+}
+
+const char* name(KeyAccess k) { return k==KeyAccess::PanelU32 ? "PanelU32" : "RowsU64"; }
+
+const char* name(SingleExtra e)
+{
+    switch( e ) {
+        case SingleExtra::NONE: return "none";
+        case SingleExtra::ADD:  return "addend";
+        case SingleExtra::MUL:  return "extra product";
+    }
+    return "?";
+}
+
+const char* name(BlockKind k)
+{
+    switch( k ) {
+        case BlockKind::SCATTER: return "scatter";
+        case BlockKind::SPLIT:   return "split";
+        case BlockKind::SINGLE:  return "single";
+    }
+    return "?";
+}
+
+std::string mode_name(unsigned mode)
+{
+    std::string s;
+    for( unsigned b : { unsigned(FIRST), unsigned(MIDDLE), unsigned(LAST), unsigned(LAST_TAIL) } ) {
+        if( !(mode & b) ) continue;
+        if( !s.empty() ) s += "|";
+        s += b==FIRST ? "FIRST" : b==MIDDLE ? "MIDDLE" : b==LAST ? "LAST" : "LAST_TAIL";
+    }
+    return s.empty() ? "(none)" : s;
+}
+
+const BlockSet* block_set(Backend b, MacArith a)
+{
+    const Table* t = table(b);
+    const unsigned i = static_cast<unsigned>(a);
+    return (t && i<kMacAriths) ? t->mac[i] : nullptr;
+}
+
+unsigned mode_index(unsigned mode)
+{
+    const unsigned f = mode & FIRST, rest = mode & ~unsigned(FIRST);
+    unsigned e = 3;
+    if( rest==MIDDLE ) e = 0;
+    else if( rest==LAST ) e = 1;
+    else if( rest==LAST_TAIL ) e = 2;
+    if( e==3 ) throw std::invalid_argument("block mode " + mode_name(mode) + ": expected FIRST combined with one of MIDDLE, LAST, LAST_TAIL");
+    return (f ? 1u : 0u) + 2u*e;
+}
+
+namespace {
+
+void check_block_d(size_t D)
+{
+    if( D<1 || D>kMaxGenericD ) {
+        throw std::invalid_argument("block: D = " + std::to_string(D) + " operand rows per source (1.." + std::to_string(kMaxGenericD) + ")");
+    }
+}
+
+template <class Fn>
+Fn entry_or_throw(Fn f, const BlockSet& b, const std::string& what)
+{
+    if( !f ) throw std::invalid_argument(std::string(b.name) + ": no " + what + " block in the table (not instantiated)");
+    return f;
+}
+
+}  // namespace
+
+ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D)
+{
+    if( K!=4 ) throw std::invalid_argument("scatter block: K = " + std::to_string(K) + " (the table holds K = 4)");
+    check_block_d(D);
+    const unsigned mi = mode_index(mode);
+    return entry_or_throw(b.scatter[0][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
+                          std::string("K=4 ") + name(ka) + (derived ? " derived " : " stored ") + mode_name(mode) + " scatter");
+}
+
+SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D)
+{
+    if( K!=4 ) throw std::invalid_argument("split block: K = " + std::to_string(K) + " (the table holds K = 4)");
+    check_block_d(D);
+    const unsigned mi = mode_index(mode);
+    return entry_or_throw(b.split[0][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
+                          std::string("K=4 ") + name(ka) + (derived ? " derived " : " stored ") + mode_name(mode) + " split");
+}
+
+SingleFn single_fn(const BlockSet& b, KeyAccess ka, SingleExtra e, size_t S, size_t D)
+{
+    if( S<1 || S>kMaxBlockS ) throw std::invalid_argument("single block: S = " + std::to_string(S) + " sources (1..4)");
+    check_block_d(D);
+    return entry_or_throw(b.single[static_cast<unsigned>(ka)][static_cast<unsigned>(e)][S-1][d_slot(D)], b,
+                          std::string(name(ka)) + " " + name(e) + " single (S=" + std::to_string(S) + ")");
+}
+
+uint64_t block_kc(uint64_t Q, const BlockShape& b)
+{
+    if( b.kind!=BlockKind::SCATTER || !b.derived ) return 0;
+    const u128 kc = bounds::derived_kc(b.K, b.D, Q, std::max<uint64_t>(b.A, 1));
+    if( kc>~uint64_t(0) ) throw std::overflow_error("block_kc: (K-1) D A Q^2 = " + num(kc) + " does not fit 64 bits");
+    return static_cast<uint64_t>(kc);
+}
+
+std::vector<Verdict> block_verdicts(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b)
+{
+    namespace kb = bounds;
+    std::vector<Verdict> v;
+    const uint64_t A = std::max<uint64_t>(b.A, 1);
+    const uint64_t D = std::max<size_t>(b.D, 1);
+    const uint64_t K = std::max<size_t>(b.K, 1);
+    const std::string pw = "2^" + std::to_string(sum_bits);
+    auto add = [&](const std::string& what, const std::string& ineq, bool holds) { v.push_back({ what, ineq, holds, "" }); };
+    // the products
+    if( a==MacArith::IFMA52 ) {
+        add("IFMA52 products", "A Q^2 < 2^52 with A = " + std::to_string(A) + " (A Q^2 = " + num(u128(A)*Q*Q) + ")", kb::mac_ifma52_ok(Q, A));
+    } else {
+        add(std::string(name(a)) + " operands", "A Q <= 2^32 with A = " + std::to_string(A) + " (A Q = " + num(u128(A)*Q) + ")",
+            kb::mac_u32_operands_ok(Q, A));
+    }
+    // the sums
+    u128 out = 0;
+    switch( b.kind ) {
+        case BlockKind::SCATTER:
+            if( b.derived ) {
+                const u128 kc = kb::derived_kc(K, D, Q, A);
+                add("derived KC", "KC = (K-1) D A Q^2 = " + num(kc) + " < 2^62, a multiple of Q at or above (K-1) (row-0 and digit products)",
+                    kc<kb::pow2(62) && kb::derived_kc_covers(K, Q, D, A, kc));
+                out = kb::scatter_derived_sum(K, Q, D, A, kc);
+                add("scatter output (derived K_0)", "Q - 1 + KC + (K-1) (row-0 and digit products) = " + num(out) + " < " + pw,
+                    kb::below_bits(out, sum_bits));
+            } else {
+                out = kb::scatter_sum(K, Q, D, A);
+                add("scatter output", "K ((Q-1)^2 + (D-1)(A Q - 1)(Q-1)) = " + num(out) + " < " + pw, kb::below_bits(out, sum_bits));
+            }
+            break;
+        case BlockKind::SPLIT: {
+            const u128 p = kb::block_src(Q, D, A);
+            add("split P_v", "(Q-1)^2 + (D-1)(A Q - 1)(Q-1) = " + num(p) + " < " + pw, kb::below_bits(p, sum_bits));
+            out = kb::split_out_sum(K, Q);
+            add("split output", "K (Q-1)^2 = " + num(out) + " < " + pw, kb::below_bits(out, sum_bits));
+            break;
+        }
+        case BlockKind::SINGLE: {
+            const int e = static_cast<int>(b.extra);
+            out = kb::single_sum(Q, D, A, e);
+            add(std::string("single output (") + name(b.extra) + ")",
+                std::string("(Q-1)^2 + (D-1)(A Q - 1)(Q-1)") + (e==1 ? " + Q - 1" : e==2 ? " + (Q-1)^2" : "") + " = " + num(out) + " < " + pw,
+                kb::below_bits(out, sum_bits));
+            break;
+        }
+    }
+    // p2_fixup adds a split piece's head and its predecessor's tail (partial sums of one output) with
+    // helper::LazyReducer (x < 2^62), whatever the kernels' reduction
+    if( b.seams && b.kind!=BlockKind::SINGLE ) {
+        add("seam fix-up (LazyReducer)", "head + tail <= " + num(out) + " < 2^62", kb::below_bits(out, 62));
+    }
+    return v;
+}
+
+std::string block_refusal(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b)
+{
+    for( const Verdict& v : block_verdicts(a, sum_bits, Q, b) ) {
+        if( !v.holds ) {
+            return std::string(name(b.kind)) + " block (" + name(a) + ", K=" + std::to_string(b.K) + ", D=" + std::to_string(b.D)
+                 + ", A=" + std::to_string(b.A) + ") at Q = " + std::to_string(Q) + " (" + log2s(Q) + "): " + v.what + ": " + v.inequality
+                 + " fails";
+        }
+    }
+    return "";
+}
+
+void KeyPanel::pack(const uint64_t* const* rows, size_t nkeys, size_t D, uint64_t Q)
+{
+    if( nkeys==0 || D==0 ) throw std::invalid_argument("KeyPanel::pack: no keys");
+    if( Q==0 || Q>(uint64_t(1) << 32) ) throw std::runtime_error("KeyPanel::pack: Q = " + std::to_string(Q) + " does not give 32-bit words");
+    // check every word before anything is stored: a refused key leaves the panel as it was
+    for( size_t i=0; i<nkeys*D; i++ ) {
+        const uint64_t* r = rows[i];
+        if( !r ) throw std::invalid_argument("KeyPanel::pack: key row " + std::to_string(i) + " is null (a released key?)");
+        for( size_t k=0; k<kNttN; k++ ) {
+            if( r[k]>=Q ) {
+                throw std::runtime_error("KeyPanel::pack: key " + std::to_string(i / D) + " row " + std::to_string(i % D) + " slot "
+                                         + std::to_string(k) + ": " + std::to_string(r[k]) + " >= Q = " + std::to_string(Q)
+                                         + " (keys must be canonical)");
+            }
+        }
+    }
+    intel::hexl::AlignedVector64<uint32_t> w(nkeys*D*kNttN);
+    for( size_t g=0; g<kNttN/8; g++ ) {
+        uint32_t* chunk = w.data() + g*nkeys*D*8;
+        for( size_t i=0; i<nkeys*D; i++ ) {
+            for( size_t l=0; l<8; l++ ) chunk[i*8 + l] = static_cast<uint32_t>(rows[i][8*g + l]);
+        }
+    }
+    w_.swap(w);
+    keys_ = nkeys;
+    D_ = D;
 }
 
 }  // namespace kern

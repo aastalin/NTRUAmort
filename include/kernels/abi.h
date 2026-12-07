@@ -7,7 +7,9 @@
 //   src/kernels/dispatch.cpp (an ordinary TU of the library) checks every
 //   bound, builds every table and picks a kernel TU; the kernel TUs
 //   src/kernels/{scalar,avx512,ifma}.cpp, compiled with their own ISA flags,
-//   each export one Table of function pointers and nothing else. This header
+//   each export one Table of function pointers and nothing else (R4-2b: the
+//   second ifma TU, ifma_u32.cpp, exports the one BlockSet the ifma Table
+//   points to). This header
 //   is the whole interface between the two sides: plain data, enums and
 //   function-pointer types only (no STL, no inline function, no template), so
 //   that a kernel TU shares no code with any other TU (the ODR rule of
@@ -22,7 +24,8 @@ namespace kern {
 // Output range of a forward transform (design_kernels 4.2). In every mode the output is the NTT
 // mod Q; CANON is canonical (bit-identical to HEXL ComputeForward(.,.,1,1)), TWO_Q is below 2Q,
 // RAW below 21Q (the engines' raw output; HEXL's output_mod_factor 4 gives less than 4Q).
-// S3a only uses CANON; TWO_Q and RAW are for the blocked MAC of S3b (where its bounds allow).
+// The blocked MAC (R4-2b) takes TWO_Q or RAW digit rows where its bounds allow (the plan's choice per
+// consumer); the inverse transform and the decomposition always see canonical rows.
 enum class FwdMode : int { CANON = 0, TWO_Q = 1, RAW = 2 };
 
 // Arithmetic of an NTT engine: Shoup multiplications and Barrett reductions with beta-bit quotients
@@ -71,6 +74,141 @@ typedef void (*InvFn)(const NttData* d, uint64_t* out, const uint64_t* in);
 // out[k] = in[k] mod Q for len words (in place allowed), within the reduction's input bound
 typedef void (*RedRowFn)(const RedData* r, uint64_t* out, const uint64_t* in, std::size_t len);
 
+//---------------------------
+//   R4-2b: the blocks of the multiply-accumulate (design_kernels 5; plan 3.6)
+//
+//   A block computes, slot by slot (8 slots per vector), the products of S sources of one residue
+//   class with the keys of a layer and adds them into the outputs the sources feed:
+//     scatter (2-bit layers m >= 1, K one-hot keys of D rows):  o[s + v] += sum_d a[s][d] key[v][d]
+//     split   (layer 0, K = 2U keys): P_v = <a[s], key_v> reduced, then o[s + u] += m+_s P_2u + m-_s P_2u+1
+//     single  (K = 1: the P0 sign and CMux steps, the odd 1-bit layer, the ksk_aut step):
+//             out[s] = (addend | x_s y_s | 0) + sum_d a[s][d] key[d], reduced
+//   Operand rows: a[s*D + d], d = 0 the source row itself (exact gadgets: canonical), d >= 1 its
+//   digit rows (below A Q for the forward mode the plan chose: A = 1 CANON, 2 TWO_Q, 21 the engines'
+//   RAW, 4 HEXL's lazy output). Keys are canonical. Outputs 0..S-1 of a block leave complete and
+//   reduced (in place over the sources' rows: outs[s] may be a[s*D]); the outputs the next block
+//   completes leave as unreduced partial sums (carry). Modes (a K-key block; plan 3.6):
+//     FIRST      the block's first K-1 outputs are the class's (or the piece's) head: assigned
+//                unreduced into head[] (no carry comes in);
+//     MIDDLE     carry in (K-1 rows, not with FIRST), carry out: outputs S..S+K-2;
+//     LAST       the class's last block: the pairs s + v >= S wrap to the class's outputs 0..K-2:
+//                the merged keys times the automorphism (the lane-reversed rows) of source s; with
+//                FIRST (M = S) they are added in registers, otherwise into head[] and the completed
+//                head outputs are reduced into head_out[];
+//     LAST_TAIL  a split piece that ends the class: the wrapped terms are assigned unreduced into
+//                tail[] (the seam fix-up adds them to the first piece's head).
+//   Valid modes: FIRST|MIDDLE, MIDDLE, FIRST|LAST, LAST, FIRST|LAST_TAIL, LAST_TAIL. A split piece
+//   that ends inside the class ends with a MIDDLE block whose carry_out rows are its tail.
+//   In-place rule: within a slot vector every load precedes every store (outs may alias the
+//   sources' row 0, carry_out may be carry_in, head_out may be head); the lane-reversed reads of a
+//   LAST / LAST_TAIL block read the digit rows (never written by a block) and copies of row 0 that
+//   the block makes into row0[] before its first store. No pointer is __restrict.
+//   Bounds (the caller's plan checks them, include/kernels/Bounds.h): every product exact for the
+//   MAC arithmetic (IFMA52: below 2^52; U32 and scalar: operands below 2^32) and every reduced sum
+//   below 2^sum_bits of the BlockSet.
+//   Alignment: an entry runs its aligned instantiation when every row it loads or stores with an
+//   alignment-sensitive instruction is 64-byte aligned (operands, panels, outputs, carry, head,
+//   tail, copies, addends, extra-product rows), otherwise the unaligned generic runtime-D
+//   instantiation (rows of a std::vector or a Poly: tests). RowsU64 key rows (Poly rows) are always
+//   read with unaligned loads.
+//---------------------------
+
+constexpr unsigned kBlockS = 4;          // sources per block of the K = 4 layers (critique F5: S = min(max(S_pref, K), M))
+constexpr unsigned kMaxBlockS = 4;       // single blocks: S = 1..4 (remainders)
+
+// one bit each; a block's mode is FIRST combined with one of MIDDLE, LAST, LAST_TAIL
+enum BlockMode : unsigned { FIRST = 1u, MIDDLE = 2u, LAST = 4u, LAST_TAIL = 8u };
+// table index of a mode: (FIRST ? 1 : 0) + 2 (MIDDLE: 0, LAST: 1, LAST_TAIL: 2)
+constexpr unsigned kBlockModes = 6;
+
+enum class KeyAccess : int { RowsU64 = 0, PanelU32 = 1 };   // folded Poly rows (unaligned), or 32-bit panels
+constexpr unsigned kKeyAccesses = 2;
+
+// the multiply of a MAC: IFMA52 vpmadd52luq (every product below 2^52), U32 vpmuludq + vpaddq
+// (operands below 2^32), SCALAR uint64_t (u32 x u32) products, as helper::mul_u32
+enum class MacArith : int { SCALAR = 0, U32 = 1, IFMA52 = 2 };
+constexpr unsigned kMacAriths = 3;
+
+// digit counts with their own instantiation; every other D (1, 9..15) runs the generic runtime-D one
+constexpr unsigned kMinD = 2, kMaxD = 8;
+constexpr unsigned kDGeneric = kMaxD - kMinD + 1;   // the table slot of the generic entry
+constexpr unsigned kDSlots = kDGeneric + 1;
+constexpr unsigned kMaxGenericD = 16;               // the generic entry takes 1 <= D <= 16
+
+// K slots of the scatter and split tables: slot 0 is K = 4 with S = kBlockS = 4 sources per block (K = 8,
+// Stack A, will be slot 1 with S = 8: S >= K - 1, critique F5)
+constexpr unsigned kKSlots = 1;
+
+// single blocks: what the D products are added to
+enum class SingleExtra : int { NONE = 0, ADD = 1, MUL = 2 };   // nothing (ksk_aut step), an addend row, x_s y_s (sign step)
+constexpr unsigned kSingleExtras = 3;
+
+// Scatter block: S = kBlockS sources of one class, K one-hot keys of D rows (K - 1 with DERIVED,
+// key 0 derived: p_0 = a[s][0] + kc - sum_{v >= 1} p_v, kc a multiple of Q above the subtrahends)
+struct ScatterArgs {
+    const uint64_t* const* a;        // S*D operand rows, a[s*D + d]
+    const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8 lanes], v' = v (stored) or v - 1 (derived)
+    const uint32_t* merged;          // PanelU32 merged panel [g][v-1][d][8], v = 1..K-1 (LAST, LAST_TAIL)
+    const uint64_t* const* keys;     // RowsU64 one-hot key rows [v'*D + d] (not instantiated for K = 4)
+    const uint64_t* const* mkeys;    // RowsU64 merged key rows [(v-1)*D + d]
+    uint64_t* const* row0;           // LAST, LAST_TAIL: K-1 rows; the block copies row 0 of the wrapped sources s >= S-K+1 into row0[s-(S-K+1)]
+    uint64_t* const* outs;           // S output rows (the complete outputs 0..S-1; FIRST: K-1..S-1)
+    const uint64_t* const* carry_in; // K-1 rows (not FIRST)
+    uint64_t* const* carry_out;      // K-1 rows (MIDDLE), may be carry_in
+    uint64_t* const* head;           // K-1 rows: FIRST (assigned, unreduced), LAST without FIRST (read)
+    uint64_t* const* head_out;       // K-1 rows: LAST without FIRST (head + wrapped terms, reduced), may be head
+    uint64_t* const* tail;           // K-1 rows: LAST_TAIL (the wrapped terms, assigned, unreduced)
+    uint64_t kc;                     // DERIVED: the constant KC (bounds::derived_kc)
+    uint32_t D;                      // operand rows per source (the generic entry's D; the others' must equal theirs)
+};
+
+// Split block (layer 0): S sources, K = 2U one-hot keys (K - 1 with DERIVED: P_0 = c + (K-1) Q - sum P_v,
+// reduced), U output offsets, U - 1 carry / head / tail rows; merged keys v = 2..K-1 for the wrapped sources
+struct SplitArgs {
+    const uint64_t* const* a;        // S*D operand rows
+    const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8]
+    const uint32_t* merged;          // PanelU32 merged panel [g][v-2][d][8], v = 2..K-1 (LAST, LAST_TAIL)
+    const uint64_t* const* keys;     // RowsU64 (not instantiated for K = 4)
+    const uint64_t* const* mkeys;
+    const uint64_t* const* mono_pos; // S rows NTT(X^{a_s}), canonical
+    const uint64_t* const* mono_neg; // S rows NTT(X^{-a_s}), canonical
+    uint64_t* const* row0;           // LAST, LAST_TAIL: U-1 rows (row 0 copies of the sources s >= S-U+1)
+    uint64_t* const* outs;           // S output rows
+    const uint64_t* const* carry_in; // U-1 rows
+    uint64_t* const* carry_out;      // U-1 rows
+    uint64_t* const* head;           // U-1 rows
+    uint64_t* const* head_out;       // U-1 rows
+    uint64_t* const* tail;           // U-1 rows
+    uint32_t D;
+};
+
+// Single block (K = 1): out[s] = (extra) + sum_d a[s][d] key[d], reduced, for S = 1..4 sources (one key)
+struct SingleArgs {
+    const uint64_t* const* a;        // S*D operand rows
+    const uint64_t* const* keys;     // RowsU64: D key rows (Poly rows: unaligned loads)
+    const uint32_t* panel;           // PanelU32 [g][d][8] (not instantiated)
+    const uint64_t* const* add;      // SingleExtra::ADD: S addend rows (canonical)
+    const uint64_t* const* mul_x;    // SingleExtra::MUL: S rows x_s (canonical)
+    const uint64_t* const* mul_y;    // SingleExtra::MUL: S rows y_s (canonical)
+    uint64_t* const* outs;           // S output rows; may alias a[s*D], add[s] or mul_x[s]
+    uint32_t D;
+    uint32_t S;                      // 1..4: the entry of the table slot S - 1 (checked by the dispatcher)
+};
+
+typedef void (*ScatterFn)(const ScatterArgs* args, const RedData* red);
+typedef void (*SplitFn)(const SplitArgs* args, const RedData* red);
+typedef void (*SingleFn)(const SingleArgs* args, const RedData* red);
+
+// The blocks of one MAC arithmetic in one kernel TU (null entries: not instantiated)
+struct BlockSet {
+    MacArith arith;
+    const char* name;                // e.g. "IFMA52 + Split52"
+    unsigned sum_bits;               // the reduction's input bound: every reduced sum below 2^sum_bits (62 or 63)
+    ScatterFn scatter[kKSlots][kKeyAccesses][2][kBlockModes][kDSlots];   // [K][key access][derived][mode][D]
+    SplitFn   split[kKSlots][kKeyAccesses][2][kBlockModes][kDSlots];
+    SingleFn  single[kKeyAccesses][kSingleExtras][kMaxBlockS][kDSlots];  // [key access][extra][S-1][D]
+};
+
 // What a kernel TU exports. Rows may be 64-byte aligned or not: the kernels test the pointers and
 // use aligned loads and stores when every row of a call is aligned (the workspace and accumulator
 // rows), unaligned ones otherwise (rows of a Poly). A null entry: the TU has no such kernel.
@@ -83,7 +221,7 @@ struct Table {
     RedRowFn red_split52;         // Split52 reduction        (ifma)
     RedRowFn red_doublemullo;     // DoubleMullo reduction    (avx512)
     RedRowFn red_scalar;          // scalar reduction         (scalar)
-    const void* blocks;           // S3b: the block kernels of the MAC (plan 3.6); null in S3a
+    const BlockSet* mac[kMacAriths];   // R4-2b: the blocks per MAC arithmetic (scalar: SCALAR; avx512: U32; ifma: IFMA52 and U32)
 };
 
 // One per kernel TU; the dispatcher links only the TUs CMake built (NTRU_KERN_AVX512, NTRU_KERN_IFMA).

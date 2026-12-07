@@ -8,21 +8,25 @@
 //   variable NTRU_KERNELS=hexl|scalar|avx512|ifma|auto overrides it at run
 //   time, read once, before key generation):
 //     hexl    HEXL's NTT and helper.h's MAC: the code paths of R4-5 (default)
-//     scalar  the portable kernels; in S3a HEXL's NTT and helper.h's MAC
-//     avx512  the U32 NTT engine (AVX-512 F/DQ/VL), helper.h's MAC
-//     ifma    the IFMA52 NTT engine (AVX-512 IFMA), helper.h's MAC
+//     scalar  the portable kernels: HEXL's NTT (design_kernels 6.1) and the blocked MAC with
+//             uint64_t loops
+//     avx512  the U32 NTT engine (AVX-512 F/DQ/VL), the U32 blocks (DoubleMullo)
+//     ifma    the IFMA52 NTT engine (AVX-512 IFMA), the IFMA52 blocks (Split52), and U32 blocks
+//             with Split52 where the IFMA52 products are refused (Q >= 2^26)
 //     auto    the best the CPU and the bounds allow: ifma, else avx512, else scalar
 //   Every back end gives outputs bit-identical to hexl, for every Q the build
 //   accepts (design_kernels 3, Lemmas U / M / S): everything stored between
 //   kernel calls is canonical, and an engine copies HEXL's twiddle tables and
 //   walks HEXL's network, so with canonical outputs it computes HEXL's map.
-//   The blocked MAC (S3b) plugs into the same plan and tables (the block
-//   contract below, the reductions of include/kernels/impl.h).
+//   The blocked MAC (R4-2b) plugs into the same plan and tables (the blocks
+//   below; their contract in include/kernels/abi.h; which layer runs them is
+//   the plan's choice per ring).
 //
 //   Files: Bounds.h (the inequalities), abi.h (what the kernel TUs export),
 //   impl.h (the templates; kernel TUs only), src/kernels/dispatch.cpp (this
-//   header's functions), src/kernels/{scalar,avx512,ifma}.cpp (the kernel TUs,
-//   each with its own ISA flags and namespace).
+//   header's functions), src/kernels/{scalar,avx512,ifma,ifma_u32}.cpp (the
+//   kernel TUs, each with its own ISA flags and namespace; ifma_u32.cpp is the
+//   second TU of the ifma namespace).
 //---------------------------------------------------------------------------
 
 #include <cstddef>
@@ -248,73 +252,106 @@ private:
 
 
 //---------------------------
-//   Reductions of 64-bit sums (design_kernels 5.2; tests now, the blocked MAC in S3b)
+//   Reductions of 64-bit sums (design_kernels 5.2; the blocks of the MAC reduce with them)
 //---------------------------
 
 RedData make_red_data(uint64_t Q);   // the constants of Split52, DoubleMullo and the scalar reduction
 
 
 //---------------------------
-//   The block contract of the blocked MAC (plan 3.6; declared here in S3a, implemented in S3b)
+//   R4-2b: the blocks of the multiply-accumulate (design_kernels 5; plan 3.6; the contract, the modes
+//   and the in-place rule: include/kernels/abi.h)
 //
-//   scatter_block<Mul, Red, S, K, D, DERIVED, MODE, KeyAccess>: S sources of one residue class,
-//   K one-hot keys of D rows each; o[s + v] += sum_d a[s][d] key[v][d] slot-wise. Outputs
-//   0..K-2 arrive as partial sums (carry), outputs 0..S-1 leave complete and reduced (in place),
-//   outputs S..S+K-2 leave in the carry. MODE: FIRST (head rows assigned, unreduced) combined
-//   with one of MIDDLE, LAST (the wrapped terms use the merged keys on the automorphism copies
-//   and complete the head) or LAST_TAIL (a split piece that ends the class: the wrapped terms go
-//   to its tail, nothing is reduced there). A one-block piece is FIRST|MIDDLE, FIRST|LAST (a
-//   whole class with M = S) or FIRST|LAST_TAIL. split_block covers layer 0 (K = 4, 8: products
-//   reduced to P_u, then the per-source monomials), single_block K = 1 (the P0 sign and CMux
-//   steps, the odd 1-bit layer). In-place rule: every load of slot vector g precedes its stores;
-//   wrapped sources read copies (materialised rev rows, or lane-reversed workspace digit rows).
-//   The reference bodies (src/P2_ref.cpp, the hexl back end) are the semantics; the blocks must
-//   equal them bit for bit.
+//   Each kernel TU exports, per MAC arithmetic it holds, a BlockSet (abi.h): scalar SCALAR (the
+//   scalar reduction), avx512 U32 (DoubleMullo), ifma IFMA52 and U32 (Split52; the U32 set is compiled
+//   in src/kernels/ifma_u32.cpp). An entry is found by K, key access, derived, mode and D (scatter,
+//   split) or key access, extra term, S and D (single); the entries of D = 2..8 run bodies of their own
+//   D for the interior blocks of a class (and S = 4 single blocks), every other entry the runtime-D
+//   body (D = 1, 9..16; the one block per class that wraps; single remainders S = 1..3; unaligned rows).
+//   Instantiated now: K = 4 scatter and split with PanelU32 keys, single blocks with RowsU64 keys
+//   (design A5); other combinations are null entries (K = 8: Stack A).
 //---------------------------
 
-enum BlockMode : unsigned { FIRST = 1u, MIDDLE = 2u, LAST = 4u, LAST_TAIL = 8u };
-enum class KeyAccess : uint8_t { RowsU64, PanelU32 };   // today's folded Poly rows, or 32-bit panels
+const char* name(MacArith a);      // "SCALAR", "U32", "IFMA52"
+const char* name(KeyAccess k);     // "RowsU64", "PanelU32"
+const char* name(SingleExtra e);   // "none", "addend", "extra product"
+std::string mode_name(unsigned mode);   // e.g. "FIRST|MIDDLE"
 
-// the rows of one scatter block (S sources, K keys, D operand rows)
-struct ScatterArgs {
-    const uint64_t* const* a = nullptr;        // S*D operand rows: a[s*D + d] (row 0 = the source for exact gadgets)
-    const uint64_t* const* keys = nullptr;     // KeyAccess::RowsU64: K*D key rows (K-1 when DERIVED)
-    const uint32_t* panel = nullptr;           // KeyAccess::PanelU32: [g][v][d][8 lanes]
-    const uint64_t* const* rev = nullptr;      // LAST / LAST_TAIL: automorphism rows of the wrapped sources
-    const uint64_t* const* merged = nullptr;   // LAST / LAST_TAIL: merged keys
-    uint64_t* const* outs = nullptr;           // S output rows (in place over the sources)
-    uint64_t* carry = nullptr;                 // K-1 rows, stride N
-    uint64_t* head = nullptr;                  // K-1 rows (FIRST: assigned; LAST: completed)
-    uint64_t* tail = nullptr;                  // K-1 rows (LAST_TAIL)
-    uint64_t kc = 0;                           // DERIVED: KC = (K-1) D A Q^2 (bounds::derived_kc)
-    size_t N = kNttN;
+// the block set of a MAC arithmetic in a back end's kernel TU (null: the binary has none: hexl, a TU the
+// compiler could not build, or an arithmetic the back end does not hold)
+const BlockSet* block_set(Backend b, MacArith a);
+
+// table indices: the D slot (2..8: their own, every other D: kDGeneric) and the mode (abi.h
+// kBlockModes: FIRST|MIDDLE, MIDDLE, FIRST|LAST, LAST, FIRST|LAST_TAIL, LAST_TAIL; anything else throws
+// std::invalid_argument)
+inline unsigned d_slot(size_t D) { return (D>=kMinD && D<=kMaxD) ? static_cast<unsigned>(D - kMinD) : kDGeneric; }
+unsigned mode_index(unsigned mode);
+// the entries; std::invalid_argument for a shape outside the table (K other than 4, D outside 1..16,
+// S outside 1..4, an invalid mode) or an entry the set does not instantiate (null)
+ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D);
+SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D);
+SingleFn single_fn(const BlockSet& b, KeyAccess ka, SingleExtra e, size_t S, size_t D);
+// true when D runs the generic runtime-D body in every entry (the plan line warns: correct, slower)
+inline bool generic_d(size_t D) { return d_slot(D)==kDGeneric; }
+
+// What a block computes, for its bound checks (include/kernels/Bounds.h, exact u128 tests)
+enum class BlockKind : uint8_t { SCATTER, SPLIT, SINGLE };
+const char* name(BlockKind k);     // "scatter", "split", "single"
+struct BlockShape {
+    BlockKind kind = BlockKind::SCATTER;
+    size_t K = 4;                        // one-hot keys (single: 1)
+    size_t D = 4;                        // operand rows per source (row 0 canonical)
+    uint64_t A = 1;                      // the digit rows' bound in units of Q (AccNtt::fwd_bound; HEXL's lazy output: 4)
+    bool derived = false;                // K_0 derived (scatter, split)
+    SingleExtra extra = SingleExtra::NONE;
+    bool seams = true;                   // the head / tail rows of split pieces are summed by p2_fixup (scatter, split)
 };
-// the rows of a first-layer block (K = 2U keys, U output offsets)
-struct SplitArgs {
-    const uint64_t* const* a = nullptr;        // S*D operand rows
-    const uint64_t* const* keys = nullptr;
-    const uint32_t* panel = nullptr;
-    const uint64_t* const* mono_pos = nullptr; // S rows NTT(X^{a_s})
-    const uint64_t* const* mono_neg = nullptr; // S rows NTT(X^{-a_s})
-    uint64_t* const* outs = nullptr;
-    uint64_t* carry = nullptr;                 // U-1 rows
-    uint64_t* first = nullptr;                 // U-1 rows: the class's head outputs
-    size_t N = kNttN;
+// KC of a derived scatter block: (K-1) D A Q^2 (bounds::derived_kc), a multiple of Q above the subtrahends;
+// 0 when the shape is not a derived scatter. Throws std::overflow_error when it does not fit 64 bits.
+uint64_t block_kc(uint64_t Q, const BlockShape& b);
+// every bound the block assumes at Q with the MAC arithmetic a and a reduction of sums below 2^sum_bits:
+// the products (IFMA52: A Q^2 < 2^52 per operand row; U32 / SCALAR: A Q <= 2^32), the sums of an output
+// (and of a P_v, of the derived constant), and, with seams, the fix-up's sums against 2^62
+std::vector<Verdict> block_verdicts(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b);
+// "" when every one holds, else the first violated inequality with its numbers
+std::string block_refusal(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b);
+
+// The hot micro-benchmark of the blocks (the profile report's lines; src/kernels/bench.cpp, a library TU with
+// the library's flags, so that its reference loops are the code the reference bodies run): per block kind
+// (scatter MIDDLE, split MIDDLE, single with an addend; K = 4, S = 4, D rows, canonical rows at Q), us per
+// source of the reference (helper.h as p2_mid_piece / p2_first_piece / ep_ntt call it) and of the block of
+// every MAC arithmetic this CPU and binary run (whatever NTRU_KERNELS says); a set whose bounds fail at Q is
+// listed in `skipped`. Medians of `reps` interleaved repetitions of `iters` calls. One block's rows and keys
+// stay in L1/L2: not the bootstrap's in-situ cost.
+struct BlockBenchRow {
+    std::string label;
+    double ref_us = 0;
+    std::vector<std::pair<std::string, double>> sets;   // (BlockSet name, us per source)
+    std::string skipped;
 };
-// the rows of a single-key block (K = 1): out[s] = add[s] (or x_s y_s) + sum_d a[s][d] key[d], reduced
-struct SingleArgs {
-    const uint64_t* const* a = nullptr;        // S*D operand rows
-    const uint64_t* const* keys = nullptr;     // D key rows
-    const uint32_t* panel = nullptr;
-    const uint64_t* const* add = nullptr;      // S addend rows, or null
-    const uint64_t* const* mul_x = nullptr;    // S extra-product rows (the sign step's X^a ACC), or null
-    const uint64_t* const* mul_y = nullptr;
-    uint64_t* const* outs = nullptr;
-    size_t N = kNttN;
+std::vector<BlockBenchRow> bench_blocks(uint64_t Q, size_t D, size_t reps = 7, size_t iters = 300);
+
+// The keys of a layer as a PanelU32 panel (design_kernels 5.3): one 64-byte aligned uint32_t array,
+// [g = slot vector][v][d][8 lanes], so that the K D chunks of one slot vector are contiguous. Built
+// serially (key generation), read-only afterwards.
+class KeyPanel {
+public:
+    // rows[v*D + d] (v < nkeys, d < D): the folded NTT rows of the keys, kNttN canonical words each;
+    // throws std::runtime_error naming the first word >= Q (or Q >= 2^32): nothing is packed then
+    void pack(const uint64_t* const* rows, size_t nkeys, size_t D, uint64_t Q);
+    void clear() { w_.clear(); w_.shrink_to_fit(); keys_ = D_ = 0; }
+    const uint32_t* data() const { return w_.empty() ? nullptr : w_.data(); }
+    bool empty() const { return w_.empty(); }
+    size_t keys() const { return keys_; }
+    size_t D() const { return D_; }
+    size_t bytes() const { return w_.size()*sizeof(uint32_t); }
+    // word d of key v at slot k (tests)
+    uint32_t at(size_t v, size_t d, size_t k) const { return w_[((k >> 3)*keys_*D_ + v*D_ + d)*8 + (k & 7)]; }
+private:
+    intel::hexl::AlignedVector64<uint32_t> w_;
+    size_t keys_ = 0, D_ = 0;
 };
-typedef void (*ScatterFn)(const ScatterArgs& args, const RedData& red);
-typedef void (*SplitFn)(const SplitArgs& args, const RedData& red);
-typedef void (*SingleFn)(const SingleArgs& args, const RedData& red);
+
 
 }  // namespace kern
 

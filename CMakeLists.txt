@@ -683,14 +683,15 @@ if(NTRU_CC_AVX512)
     list(APPEND _kern_sources src/kernels/avx512.cpp)
 endif()
 if(NTRU_CC_IFMA)
-    set_source_files_properties(src/kernels/ifma.cpp PROPERTIES COMPILE_OPTIONS "${_kern_common};${_kern_avx512};-mavx512ifma")
-    list(APPEND _kern_sources src/kernels/ifma.cpp)
+    # R4-2b: the ifma back end's blocks in two TUs (IFMA52 here, U32 with Split52 in ifma_u32.cpp), compiled in parallel
+    set_source_files_properties(src/kernels/ifma.cpp src/kernels/ifma_u32.cpp PROPERTIES COMPILE_OPTIONS "${_kern_common};${_kern_avx512};-mavx512ifma")
+    list(APPEND _kern_sources src/kernels/ifma.cpp src/kernels/ifma_u32.cpp)
 endif()
 add_library(ntru_kern OBJECT ${_kern_sources})
 set_target_properties(ntru_kern PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
 
 add_library(ntru_lib src/NTRU.cpp src/P2.cpp src/P2_ref.cpp   # P2_ref.cpp: R4-5 reference oracles (tests)
-            src/kernels/dispatch.cpp $<TARGET_OBJECTS:ntru_kern>)
+            src/kernels/dispatch.cpp src/kernels/bench.cpp $<TARGET_OBJECTS:ntru_kern>)   # bench.cpp: R4-2b profile bench
 if(NTRU_CC_AVX512)
     target_compile_definitions(ntru_lib PRIVATE NTRU_KERN_AVX512=1)
 endif()

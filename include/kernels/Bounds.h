@@ -76,6 +76,48 @@ constexpr bool derived_kc_ok(uint64_t K, uint64_t D, uint64_t Q, uint64_t A = 1)
     return Q + 2*derived_kc(K, D, Q, A) < pow2(62);
 }
 
+// ---- the blocks of the MAC (R4-2b; design_kernels 5.2, 7; critique_correctness F6, F12(f))
+//
+// The operand rows of a block: row 0 the source itself (canonical, at most Q - 1), rows 1..D-1 its digit
+// rows below A Q (at most A Q - 1; A = 1 CANON, 2 TWO_Q, 21 the engines' RAW output, 4 HEXL's lazy
+// output); keys, monomials and the sign step's rows are canonical. A sum is reduced by the MAC's
+// reduction, whose input bound is 2^sum_bits (Split52: 63; DoubleMullo, the scalar reduction: 62); the
+// head and tail rows of split pieces are added by p2_fixup with helper::LazyReducer: below 2^62.
+
+// one product of a row below A Q and a canonical word: (A Q - 1)(Q - 1)
+constexpr u128 block_prod(uint64_t Q, uint64_t A) { return (u128(A)*Q - 1)*(Q - 1); }
+// the D products of one source: row 0 canonical, D - 1 digit rows below A Q
+constexpr u128 block_src(uint64_t Q, uint64_t D, uint64_t A) { return block_prod(Q, 1) + u128(D - 1)*block_prod(Q, A); }
+// the multiply: IFMA52 keeps the low 52 bits of a product: exact when A Q^2 < 2^52 for every operand
+// row (mac_ifma52_ok above; the source row, the monomials and the extra product: Q^2 < 2^52); U32 and the
+// scalar products take the low 32 bits of each operand: A Q <= 2^32 (mac_u32_operands_ok above)
+// scatter, stored K_0: an output sums the D products of K sources (the carry, head and tail rows hold
+// partial sums of one output)
+constexpr u128 scatter_sum(uint64_t K, uint64_t Q, uint64_t D, uint64_t A) { return u128(K)*block_src(Q, D, A); }
+// scatter, derived K_0: kc must be a multiple of Q at or above the K - 1 subtrahends (derived_kc above
+// gives (K-1) D A Q^2); p_0 <= Q - 1 + kc - 0, and an output sums p_0 of one source and the products of
+// K - 1 others (one-hot or merged keys: the same bound)
+constexpr bool derived_kc_covers(uint64_t K, uint64_t Q, uint64_t D, uint64_t A, u128 kc) {
+    return Q>0 && kc % Q==0 && kc>=u128(K - 1)*block_src(Q, D, A);
+}
+constexpr u128 scatter_derived_sum(uint64_t K, uint64_t Q, uint64_t D, uint64_t A, u128 kc) {
+    return u128(Q - 1) + kc + u128(K - 1)*block_src(Q, D, A);
+}
+// split (layer 0, K = 2U keys): each P_v sums one source's D products before its reduction; an output sums
+// U pairs of products of canonical values (K products); the derived P_0 = c + (K-1) Q - sum P_v < K Q
+constexpr u128 split_out_sum(uint64_t K, uint64_t Q) { return u128(K)*(Q - 1)*(Q - 1); }
+constexpr u128 split_sum(uint64_t K, uint64_t Q, uint64_t D, uint64_t A) {
+    const u128 p = block_src(Q, D, A), o = split_out_sum(K, Q);
+    return p>o ? p : o;
+}
+// single (K = 1): the D products and the extra term: an addend (at most Q - 1) or a product of two
+// canonical values (the sign step's ACC NTT(X^a)); extra: 0 none, 1 addend, 2 product
+constexpr u128 single_sum(uint64_t Q, uint64_t D, uint64_t A, int extra) {
+    return block_src(Q, D, A) + (extra==1 ? u128(Q - 1) : extra==2 ? u128(Q - 1)*(Q - 1) : u128(0));
+}
+// a sum below the reduction's input bound 2^bits
+constexpr bool below_bits(u128 x, unsigned bits) { return x<pow2(bits); }
+
 // ---- the reference path (helper.h, src/P2.cpp; design_presets 3.5 items 1-4, critique F12(c, d))
 //
 // helper::LazyReducer::reduce takes x < 2^62. A running sum that starts from a reduced value (an
