@@ -46,16 +46,18 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | --- | --- | --- |
 | `SELECTED_FUNC=TEST` | | 單元測試與逐位元比對（第 4 節），只接受 amortized 參數組 |
 | `LEGACY_BOOTSTRAP` | `ON`／`OFF`（OFF） | 改用原本的 blind rotation，方便在同一份程式碼下對照時間 |
-| `ACC_PARAM` | `PAPER`、`VAR2`、`VAR4`、`VAR8`（PAPER） | P1 的 accumulator 參數組 |
+| `ACC_PARAM` | `PAPER`、`VAR2`、`VAR4`、`VAR8`、`VAR16`、`VAR32`、`VAR64`、`VAR128`（PAPER） | P1 的 accumulator 參數組。R4-4：`VAR16`–`VAR128` 的雜訊變異數是 16–128，要 `MSG_BITS` ≥ 2／2／3／3（雜訊不能比金鑰 f_Q = 1 + 2p f′ 寬：ς² ≤ 2p²，cmake 檢查；TEST、REJECT_SAMPLING 例外）；它們的 Q 是從 DvW 擬合外推的，沒有估算過（instance S5），`VAR128` 是實驗性的（第 3 節 R4-4） |
 | `KS_PARAM` | `PAPER`、`SHORT`（PAPER） | P1 的短 external key switch，只建議搭配 VAR8，用在 2^-64 目標 |
 | `KS_BQ`、`KS_DROP` | 2 的冪次（2–1024）、非負整數（無） | 直接指定 external key switch 的 gadget：base 和捨去的低位 bit 數，l_q = ⌈(log2 q − KS_DROP)／log2 KS_BQ⌉。兩個要一起給，不能和 `KS_PARAM=SHORT` 同時用；KS_DROP 超過 log2 q 時執行時報錯。用在 `docs/COMPARISON.md` 的 2-bit 對等設定，例如 n=2048 的 (4,8,4) 是 `-DKS_BQ=4 -DKS_DROP=4`；`noise_model.py eval` 用 `--Bq 4 --drop 4`。R4-1：有 `KS_QBITS` 時，這兩個是 **Q′ 上的** gadget（見下一列） |
 | `KS_QBITS` | 22–30（不設） | R4-1：external key switch 改在升高的模數 Q′（2^b 以下最大、≡ 1 mod 2^14 的質數）上、用 dense 金鑰 F 做（第 3 節 R4-1）。只限 amortized 參數組，而且要 `TWO_KEY=ON`；不能和 `KS_PARAM=SHORT` 同時用。Q′ 必須大於參數組的 q（n=8192 不能用 b = 22），也不能等於 `ACC_Q`，否則 cmake 報錯。有 `KS_BQ`／`KS_DROP` 時它們是 Q′ 上的 gadget：l′ = ⌈(b − KS_DROP)／log2 KS_BQ⌉ 超過 4、或 KS_DROP ≥ b 時 cmake 報錯；沒給時用 `include/Param.h` 的預設 gadget（兩位）。沒有 `P_FAIL_CLAIM`、也沒有 `TWO_KEY_SIGMA` 時 cmake 會警告 |
-| `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位。R4-2：`ACC_Q` 是沒有前導 0、< 2^31 的十進位數（cmake 檢查；質數和 ≡ 1 mod 2N 在執行時檢查），Q ≥ 2^26 也可以用（第 3 節 R4-2 第二部分的上限規劃）；只給 `ACC_Q` 時兩個 gadget 的寬度也要蓋住 log2 Q（`-DACC_WIDTHS`、`-DAUT_WIDTHS`）。R4-2 審查後：給了這四個裡的 `ACC_Q`、`ACC_WIDTHS` 或 `AUT_WIDTHS` 時，cmake 檢查實際用的 Q 和兩組寬度（覆寫的，或 `include/Param.h` 的 preset）：任一組寬度加起來小於 bit_width(Q−1) 就 FATAL_ERROR，訊息寫出該給的選項（critique F3；`ACC_WIDTHS` 不會改 automorphism gadget） |
+| `ACC_Q`、`ACC_NOISE`、`ACC_WIDTHS`、`AUT_WIDTHS` | 例：`11778049`、`UNIFORM3`／`CBD16`／`TERNARY`、`6,6,6,6` | 單獨覆寫 accumulator 參數；雜訊變異數必須在 (0, 8]，gadget 最多 15 位。R4-4：雜訊的上限改成 Var(f_Q) = 2p²（p = 2^MSG_BITS，NAND 仍是 8），`UNIFORM<B>`、`CBD<η>` 寫成 1 到 4 位數、沒有前導 0，η ≤ 1024；變異數 > 8 時 cmake 警告 instance S5（第 3 節 R4-4）。R4-2：`ACC_Q` 是沒有前導 0、< 2^31 的十進位數（cmake 檢查；質數和 ≡ 1 mod 2N 在執行時檢查），Q ≥ 2^26 也可以用（第 3 節 R4-2 第二部分的上限規劃）；只給 `ACC_Q` 時兩個 gadget 的寬度也要蓋住 log2 Q（`-DACC_WIDTHS`、`-DAUT_WIDTHS`）。R4-2 審查後：給了這四個裡的 `ACC_Q`、`ACC_WIDTHS` 或 `AUT_WIDTHS` 時，cmake 檢查實際用的 Q 和兩組寬度（覆寫的，或 `include/Param.h` 的 preset）：任一組寬度加起來小於 bit_width(Q−1) 就 FATAL_ERROR，訊息寫出該給的選項（critique F3；`ACC_WIDTHS` 不會改 automorphism gadget） |
 | `ENABLE_P2` | `ON`／`OFF`（OFF） | P2 的 2-bit 選擇，金鑰格式不同；要搭配 VAR8（或 VAR4） |
 | `P2_DERIVE_K0` | `ON`／`OFF`（OFF） | P2：K_0 不儲存，用到時以 c − P_1 − P_2 − P_3 推出（每層雜訊 6 個單位） |
 | `MSG_BITS` | 1–9（1） | P3-C：k ≥ 2 時，BOOTSTRAP 和 FAILURE_PROBABILITY 改跑 Z_p（p = 2^k）上的隨機查表；1 是原本的 NAND |
 | `TWO_KEY` | `ON`／`OFF`（OFF） | P3-A：使用者用 dense 金鑰 F，blind rotation 用稀疏金鑰 f_s，每次 bootstrap 先做一次 F → f_s 的 key switch |
 | `TWO_KEY_SIGMA` | ≥ 1（自動） | P3-A：switching key 雜訊的標準差 σ_e。不給時取 p_fail 維持 2^-64 的最大值（有 `P_FAIL_CLAIM=c` 時是 2^(c−2)，R4-1）；那組參數沒有這個空間時直接報錯，錯誤訊息寫出用的目標 |
+| `LUT_KAPPA` | ≥ 1 的數，例如 `2`、`1.5`（不設） | R4-4：下一個 bootstrap 讀的是 κ 個 LUT 輸出的和：報表預測的 p_fail、警告、claim 的兩行和自動的 σ_e 都用 κ。只限 amortized 參數組；`MSG_BITS=1`（NAND 沒有 κ）和 FAILURE_PROBABILITY（測試的鏈讀單一輸出）時 cmake 警告（第 3 節 R4-4） |
+| `TWO_KEY_QSIGMA_BITS` | 8–22（不設） | R4-4：σ_e 的下限 σ_min = max(1, q/2^b)（GP25 是 b = 15）。自動的 σ_e（或 `TWO_KEY_SIGMA`）低於它時程式拒絕，寫出兩個數字；f_s 的估算要在 σ_min 上跑。要 `TWO_KEY=ON`；`HAMMING` 小於參數組的 h 又沒有它時 cmake 警告（第 3 節 R4-4） |
 | `HAMMING` | 正整數、≤ n（各組原值） | 稀疏金鑰的權重 h；文件的 35／26／23 是以 two-key 為前提，沒開 `TWO_KEY` 時 cmake 會警告 |
 | `L_POS` | 1–13，且 2^ℓ_pos ≤ n（各組原值） | 位置的位元數 ℓ_pos（R_pos = 2^ℓ_pos），只限 amortized 參數組；h 變小時用來壓低 rejection sampling 的 δ（第 6 節第 12 點） |
 | `FAIL_TRIALS` | 正整數（100） | FAILURE_PROBABILITY 的 NAND + bootstrap 次數 |
@@ -266,7 +268,7 @@ python3 scripts/noise_model.py twokey
   - 每組金鑰和合併：樣本數 S、平均 ÷ 模型 σ、r = RMS ÷ 模型 σ、SE = r／√(2S)，以及用這個 build 的 p_fail 公式、代入實測 RMS 算出的 p_fail。
   - 「model sanity band」（一律印出；沒有 `P_FAIL_CLAIM` 時只有這一項判斷）：合併的 r 在 [0.85, 1.05]、每組金鑰的 r 在 [0.80, 1.15]。這只檢查模型有沒有大錯，不能證明 p_fail 達到宣稱值：2 bit 的 p_fail 只對應約 1% 的 σ。
   - 有 `P_FAIL_CLAIM=c` 時，多印 claim gate：r_max 是這個 build 的 p_fail 公式剛好等於 2^c 時的 r；合併的 r + 2·SE ≤ r_max 才算 PASS；r_k − 2·SE_k > r_max 的金鑰組會被列出。
-  - LUT（`MSG_BITS` > 1）：「wrong outputs k of N」，λ = N·p（實測 RMS），以及 Poisson 分佈精確的 95% 區間；λ < 2^-10 時 k 必須是 0。
+  - LUT（`MSG_BITS` > 1）：「wrong outputs k of N」，λ = N·p（實測 RMS），以及 Poisson 分佈精確的 95% 區間；λ < 2^-10 時 k 必須是 0。R4-4 把這一行換成兩個事件（輸出解密失敗、讀錯的輸入），各有自己的 λ 和 99% 區間：讀錯的輸出會撐大實測 RMS，這一行在剛好是高斯的尾端也幾乎總是 FAIL（第 3 節 R4-4）。
   - Probe：每個 probe 有名稱、每組金鑰和合併的統計、模型 σ 和 sanity band，由 `print_failure_summary` 印出。原本的 `[two-key switch]` 那一行不變，變成第一個 probe，另外印出每組金鑰的平均和 σ（可以看出每把金鑰的偏移），band 是 [0.95, 1.05]。
 - **小修正**：`keySwitching` 只用 const 的方式讀輸入（非 const 的 `Poly::data()` 會清掉每一列的 NTT 旗標，多執行緒時是 data race）；automorphism gadget 的寬度蓋不住 log2 Q 時，錯誤訊息會指出要用 `-DAUT_WIDTHS`（`ACC_WIDTHS` 不會改 automorphism gadget），accumulator 的則指出 `-DACC_WIDTHS`。
 - **測試**：`NTRU_TESTS=<tag>[,<tag>...]` 只跑指定的群組；新增 `[gadget]`、`[seed]` 和 `[extKS]` 的 const 讀取檢查（見第 4 節）。
@@ -440,6 +442,191 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - transform 次數和設計（design_ks 第 6 節）的模型完全相同：key switch 是 N·l + 1（preset 的 l′ = 3／2／2），主迴圈是 L5 → L4 的 920 → 736、800 → 640。two-key 的 F → f_s switch 另外每次 bootstrap 用 21／22／24 個 n 點 transform（bit_width(q−1) + 1）。主迴圈的 external product 數不變（每個 message 184.5／160.25／157.75 個），L5 → L4 少的是每個 external product 的 transform（5 → 4）和乘加。
 - extKS 段也包含 n 個 accumulator 從 Q 換到 q 或 Q′ 的 modulus switch。每個 message 省 19／20／27 µs，是一個 message 的 0.5–1.2%；n=2048、4096 的加速幾乎都來自主迴圈。
 - KSK 和全部金鑰和設計（design_ks 5.2）的數字相同（64 → 24、80 → 32、192 → 64 MiB；112.5 → 63.1、122.5 → 66.7、220.5 → 93.9 MiB）。`ENABLE_MEMORY_CHECK` 量到的 KSK 是公式加 24 bytes，全部金鑰 112.98 → 63.50、122.90 → 66.99、220.74 → 94.18 MiB。產生金鑰變快主要是因為 KSK 變小（N·l′ 列）；n=2048、4096 的 BSK 也從 L5 變成 L4。
+
+### R4-4 3/4-bit LUT、依訊息寬度調整 accumulator 雜訊、two-key 配較小的 h（第一部分：不需要 Stack A 的部分）（`include/Param.h`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`include/NoiseModel.h`、`main.cpp`、`include/Tests.h`、`CMakeLists.txt`、`scripts/bitid.sh`、`scripts/noise_model.py`）
+
+使用者的第 4 項：「之後依序是：3/4-bit LUT、依訊息寬度調整 accumulator 雜訊、two-key 配較小的 h（GP25 的技術）」。這一節是第一部分，只做不需要 Stack A（第 3 項）、也不需要等 R4-2 b 部分的 blocked MAC 接進各層的部分：
+- **4b**（依訊息寬度調整 accumulator 雜訊）：preset `VAR16`／`VAR32`／`VAR64`／`VAR128`、上限規則、多個 word 的 CBD 取樣器、每個 scheme 自己的雜訊、報表。
+- **4c**（two-key 配較小的 h）：σ_e 的下限 `TWO_KEY_QSIGMA_BITS`、自動 σ_e 的 κ、C++ 的 rejection-sampling δ。
+- **4a 不需要 schedule 的部分**：`LUT_KAPPA`、以宣稱值為準的警告、升高 KS 時每組金鑰的 band、LUT 鏈的錯誤輸出分成兩個事件、p = 8／16 的端到端測試、Phase A 的 preset（寫在文件裡的指令）和它們的 16 組金鑰關卡。
+
+第二部分（在 Stack A 之後）：`lutpresets` 和每個 `--schedule` 選項、Phase B 的 preset、`LUT_PRESET`、第 3 項在 ς² = 64 的 `[blind rotation]` probe。這一步沒有任何計時（等 blocked MAC 整合之後、VM 安靜的時段）。
+
+**沒有新選項時輸出逐位元相同。** 新選項是 `LUT_KAPPA`、`TWO_KEY_QSIGMA_BITS`、`ACC_PARAM=VAR16..VAR128` 和更寬的 `ACC_NOISE`；不用它們的 build 抽的亂數、金鑰和每一行 `BITID`／`CIPHERTEXT_HASH`／`FAILURE_HASH` 都不變，報表只多出新的行（下面的 R1–R3，和 LUT 的 FAILURE_PROBABILITY 換掉的 `[LUT]` Poisson 行）。證據：每個 C++ commit 用它的 `git archive` 匯出跑 `scripts/bitid.sh check S3a_6acfae1.txt --quick`，10 組都是 0 changed／0 missing／0 added；full 矩陣的結果見本節最後〔由 fixer 填入 validator 的 `--full`：51 組 0／0／0，新的 10 組 NO-GOLDEN〕。
+
+**這一步沒有任何安全估算。** VAR16–VAR128 的 Q 和 σ_e 的下限 σ_min 都是佔位的值，要等使用者跑完 DvW estimator 和 Lattice Estimator（`docs/estimator_inputs.md` 第 6、7 節）才能用；在那之前不能說它們安全。報表和 cmake 對這些 build 一律標 `[S5: extrapolated, not estimated]`（或 `[S5: not estimated]`）。
+
+#### 4b：accumulator 雜訊可以寬到 Var(f_Q) = 2p²
+
+**規則（design_presets 3.1）。** EncV 和 `ksk_aut` 的雜訊不能比 accumulator 的金鑰窄：在 f_Q 之下任兩列就是一個兩半都是雜訊的 NTRU 實例，DvW 的輸入是兩者裡較窄的一個。P3-C 之後金鑰是 f_Q = 1 + 2p·f′（p = 2^MSG_BITS，f′ 三元、變異數 1/2），Var(f_Q) = 2p² = 8／32／128／512（MSG_BITS = 1／2／3／4），所以上限從 8 放寬成 **ς² ≤ 2p²**，DvW 的輸入是 min(Var(f_Q), ς²) = ς²。NAND（p = 2）仍是 8，二元的 build 不受影響。檢查的地方：
+- cmake（BOOTSTRAP、FAILURE_PROBABILITY，以及沒有或不合法的 `SELECTED_FUNC`，它跑 BOOTSTRAP）：以 6 × 變異數為單位的整數比較（TERNARY 3、`UNIFORM<B>` 2B(B+1)、`CBD<η>` 3η，上限 12 << 2·MSG_BITS），超過就 FATAL_ERROR，訊息寫出需要的 `MSG_BITS`。preset 的雜訊從 `include/Param.h` 讀（`#define ACC_PRESET_NOISE` 那一行）；讀不到時 FATAL_ERROR，不會默默關掉檢查。native 參數組用 `ACC_NOISE`，沒給時是三元。
+- `AmortizedScheme::gen_sk_key()`：第一個敘述，在抽任何亂數之前，變異數 > 2p² 就丟例外，訊息寫出兩個數字。
+- `NativeScheme` 的建構子仍是 (0, 8]（它的金鑰 f_acc = 1 + 4f′），訊息和失敗的位置都和以前相同；`NTRUScheme` 的建構子只檢查 > 0。
+- TEST 和 REJECT_SAMPLING 不套用上限（plan C16）：測試自己選 p，`fit_test_noise()` 把雜訊調到那個 p 容許的範圍；REJECT_SAMPLING 不抽 accumulator 金鑰。那時只剩取樣器的限制：CBD η ≤ 1024、`UNIFORM<B>` 的 B(B+1)/3 ≤ 512（4-bit 的上限）。
+
+**Preset**（`include/Param.h`；四個區塊用和原有 preset 相同的四行格式，cmake 和 `noise_model.py` 都讀它）：
+
+| `ACC_PARAM` | Q | log2 Q | 雜訊 | 寬度（L4） | 需要 | 參照路徑（S3a 的上限規劃，design_presets 3.5） | 狀態 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| VAR16 | 52,746,241 | 25.653 | CBD 32（ς² = 16） | 7,7,6,6 | MSG_BITS ≥ 2 | 不需要（Q < 2^26） | S5：外推、未估算 |
+| VAR32 | 106,524,673 | 26.667 | CBD 64（32） | 7,7,7,6 | MSG_BITS ≥ 2 | 精確上限（`inner_product_lazy` 一次取模到 L = 406、存的 K_0 到 L = 101） | S5：外推、未估算 |
+| VAR64 | 203,274,241 | 27.599 | CBD 128（64） | 7,7,7,7 | MSG_BITS ≥ 3 | 精確上限（L ≤ 111／27）；21Q < 2^32，U32 NTT 可用 | S5：外推、未估算 |
+| VAR128 | 403,150,849 | 28.587 | CBD 256（128） | 8,7,7,7 | MSG_BITS ≥ 3 | 精確上限（L ≤ 28／7）；3-bit 層（第 3 項）要分段 | 實驗性；S5：外推、未估算 |
+
+四個 Q 都是質數、≡ 1 mod 2048，寬度加起來剛好是 bit_width(Q−1) = 26／27／28／29 [Exact]。VAR16、VAR32、VAR128 是擬合邊界以下最大的這種質數；VAR64 依 plan C1 取 2^27.599 以下最大的（21Q < 2^32，比設計的擬合質數 209,651,713 低 0.04 bit，好讓沒有 IFMA 的 CPU 也能用 U32 的 NTT）。VAR128 不在 plan C1 的決定規則（「≤ 2^27.6 裡通過的最大候選」）之內：它的 Q 是擬合質數，只是實驗用的佔位值；規則在 ς² = 128 的候選會是 201,564,161（2^27.587）[Exact]。
+
+**Q 為什麼是外推的（instance S5）。** 設計筆記在 N = 1024、β = 335 只有 ς² = 0.5／2／4／8 四個點（log2 Q = 19.82／22.34／23.49／24.60）。用 (ln Q)² = A + B·ln ς² 最小平方擬合，A = 214.231、B = 36.767，殘差 +0.0003／−0.0029／+0.0047／−0.0020 bit [Exact，對設計的數據]；ς² = 16–128 是往外推 1–4 次加倍 [Inf]。另一個形式（log2 Q 對 log2 ς² 線性，每加倍 +1.110 bit）在 16／32／64／128 分別多 0.056／0.152／0.285／0.4515 bit [Mod]，設計取較低的那個。這些 Q 是要交給 estimator 的候選，不是參數；`python3 scripts/noise_model.py accvar` 印出擬合、每個 ς² 的候選質數（擬合、−0.5、−1 bit）和每個候選的 kernel 上限。
+
+**DvW 沒有涵蓋的另一個實例：f′ 的 LWE 看法（design_presets 3.2）。** 每一列已知訊息的 EncV 或 `ksk_aut` c 滿足 (2p·c)·f′ − e = −c + （已知項）(mod Q)：secret 是 f′（三元，變異數 1/2）、error 是 e（變異數 ς²）的 ring-LWE。固定 f′ 時 primal 攻擊只看 Q/σ，在 DvW 邊界上一起放大 ς² 和 Q 會讓這個看法變弱（Q 每加倍約 +1.0–1.1 bit，σ 只 +0.5 bit）。設計的粗略指標（2016 年的 primal-uSVP 條件，沒有 hybrid、dual 或成本模型；**不是安全估算** [Inf]）在 ς² ≥ 128 時降到 HE 標準 128-bit 點的程度，所以 VAR128 是實驗性的、再往上不提供。報表的安全度輸入多一行 Lattice Estimator 的 LWE 看法（下面的 R2），由 estimator 決定。
+
+**取樣器（critique_correctness F10）。** `generate_acc_noise_with(poly, dist, gen)` 在給定的產生器上跑 UNIFORM 和 CBD；`generate_acc_noise()` 前三個敘述照舊（`assert_serial`、三元的分支、`static std::mt19937_64 gen = make_seeded_rng()`），再呼叫它，所以這個取樣器的產生器仍在同一個時間點建立，`FIXED_SEED` 的串流編號不變。η ≤ 32 和 UNIFORM 的迴圈原封不動（同樣的 `gen()` 呼叫、同樣的順序）；η > 32 每個係數抽 W = ⌈η/32⌉ 個 word，前 W − 1 個用 32-bit 的 mask，最後一個用 η − 32(W−1) 個 bit（1–32），加總 popcount(r & m) − popcount((r >> 32) & m)，變異數 η/2、|v| ≤ η，上限 η ≤ 1024。`_with` 拒絕 TERNARY（它有自己的產生器）。
+
+**每個 scheme 自己的雜訊。** `NTRUScheme::acc_noise_`（從 build 的 `acc_noise` 初始化）和 `acc_noise_variance()`、`acc_noise_dist()`；`AmortizedScheme::set_acc_noise(d)` 必須在 `gen_sk_key()` 之前（之後、η 不在 [1, 1024]、B < 1、不認得的種類、變異數 ≤ 0 都丟例外）。產生金鑰的每個地方（`encryptVec`、`gen_automorphism_ks_key`、P2 的 `encrypt_merged`）都改讀這個成員；`main.cpp` 的 `pre_keygen()` 設 build 的雜訊（不抽亂數、值相同），`build_model()` 讀 scheme 的變異數。
+
+**TEST 的例外與 `fit_test_noise()`（design_presets 3.8、plan C16）。** 測試的 scheme 用 build 的雜訊，除非它比那個 scheme 的金鑰能容許的寬（變異數 > 2p²，也就是 VAR16 以上的 build 裡 p 小的測試）；那時改用 CBD(4p²)（變異數剛好 2p²）。`keygen_amortized`、`keygen_two_key`、`keygen_raised` 和測試裡直接呼叫 `gen_sk_key()` 的地方都先呼叫它；沒有呼叫的話，VAR16 以上的 build 會在規則那裡丟例外，而 `run_all` 沒有每個群組各自的 catch，之後的群組就全部不會執行。預設 build 的雜訊從不超過測試的 2p²，所以它什麼都不做。
+
+**報表**（每個 amortized build；只多出新的行）：
+- R1（在 `bsk/ksk_aut noise:` 之後）：`accumulator noise rule (R4-4): variance 8 <= Var(f_Q) = 2p^2 = 8 (p=2, f_Q = 1 + 4 f'); DvW input min(Var(f_Q), variance) = 8; Q = 25417729 = 2^24.599`（VAR8 的例子）。變異數 > 8 時加上 ` [S5: extrapolated, not estimated]`（VAR16–VAR128 的 preset Q，沒有 `ACC_Q`），VAR128 另外寫 `VAR128 experimental: the LWE view of f' is at the edge`；其他 (Q, 變異數) 組合是 ` [S5: not estimated]`。
+- R2（安全度輸入）：`accumulator ring, DvW estimator` 那一行在變異數 > 8 時加上同樣的標記；新的一行 `accumulator ring, Lattice Estimator (LWE view of f', design_presets 3.2): n=N=1024, q=Q, secret f' ternary (P(0) = 1/2: CBD(1)), error the bsk/ksk_aut noise (CBD(η), variance ς²), m = 2N = 2048 and 16N = 16384`。
+
+#### 4c：two-key 配較小的 h
+
+**σ_e 的下限（design_presets 4.2、4.5）。** `TWO_KEY_QSIGMA_BITS=b`（8–22，要 `TWO_KEY=ON`）：σ_e ≥ σ_min = max(1, q/2^b)。GP25 的 q/σ_e 約 2^15，所以 b = 15 時 σ_min = 28.875／57.750／176.000（n = 2048／4096／8192）[Exact]。σ_e 仍取目標之內最大的 σ_auto（不是 σ_min），讓 f_s 的餘裕最大；σ_auto < σ_min 表示這組設定在下限上達不到目標，程式拒絕並寫出兩個數字。因為 build 可以選到的最弱 σ_e 是 σ_min，**f_s 的估算必須在 σ_min 上跑**。`TWO_KEY_SIGMA` 給的值低於下限也會被拒絕。拒絕的順序（`setup_two_key()`）：
+1. 給了 `TWO_KEY_SIGMA` 而低於下限：`TWO_KEY: TWO_KEY_SIGMA=s is below the floor sigma_min = max(1, q/2^b) = X (TWO_KEY_QSIGMA_BITS=b)`。
+2. 自動、σ_auto < 1（模型本身就達不到目標）：原本的訊息，加上 `; the floor sigma_min = X (TWO_KEY_QSIGMA_BITS=b) is not the cause`（任何 b 都救不了）。
+3. 自動、1 ≤ σ_auto < σ_min：訊息寫出 σ_auto、目標、σ_min，並說明 f_s 的估算要在 σ_min 上跑；可以換空間較大的參數組、較小的 b，或較弱的宣稱。
+
+沒有 `TWO_KEY_QSIGMA_BITS` 時下限是 1，判斷和以前的 `sigma>=1.0` 完全相同；下限只會拒絕，不改變任何選到的 σ_e，所以有下限的 build 不會改變任何原有的值。`HAMMING` 小於參數組的 h、又沒有 `TWO_KEY_QSIGMA_BITS` 時，cmake 警告（f_s 在選到的 σ_e 上沒有驗證過）。cmake 從 `include/Param.h` 讀參數組的 h。
+
+**自動 σ_e 的 κ。** `noise::two_key_sigma_for(..., kappa)`：LUT 的 p_fail 用 κ·E_out + E_round + V_2k（`LUT_KAPPA`，見 4a）；NAND 的公式沒有 κ。κ = 1 時算術完全相同。
+
+**Rejection-sampling 的 δ（design_presets 4.4）。** `sparse_key_delta_bits(n, h, R)`（`src/NTRU.cpp`，在 `sparse_key_accepted` 旁邊）：δ = −log2 p_acc，count(h) = Σ_s F_(h−1)(s)·min(R, n − s)，F_j(s) 是 j 個落在 [1, R−1] 的間隔加起來等於 s 的方法數（和 `noise_model.py pacc_counts` 同一個遞迴），用 double，每步以 2 的冪次縮放，log2 C(n, h) = Σ log2((n−i)/(h−i))，O(h·n)。和精確計數（大整數）的差在 10 個表列點都 ≤ 5.1·10^-14·max(1, δ)，暴力列舉 75 組小的 (n, h, R) ≤ 3.6·10^-15 [M，`[p4c] delta`]。報表的安全度輸入多一行（R3）：`rejection sampling of the sparse key (gen_sk_key): h=35, R_pos=2^8, p_acc=0.704014, delta = -log2 p_acc = 0.5063 bits (the record needs lambda0 - delta >= 128)`。
+
+| n | h | ℓ_pos | p_acc | δ（bit）[Exact] |
+| --- | --- | --- | --- | --- |
+| 2048 | 46（論文） | 7 | 0.0352 | 4.829 |
+| 2048 | 35 | 7／8 | 0.00144／0.704 | 9.444／0.506 |
+| 4096 | 32（論文） | 9 | 0.605 | 0.724 |
+| 4096 | 26 | 9／10 | 0.365／0.986 | 1.453／0.021 |
+| 8192 | 26（論文） | 10 | 0.364 | 1.457 |
+| 8192 | 23 | 10／11 | 0.238／0.969 | 2.071／0.045 |
+
+**報表**（只在有 `TWO_KEY_QSIGMA_BITS` 的 build）：two-key 那一段多一行 R5，`sigma_e floor (R4-4, TWO_KEY_QSIGMA_BITS=15): sigma_min = max(1, q/2^15) = 28.88 (q/sigma_min = 2^15.00); sigma_e = 45.25 >= sigma_min; the f_s estimate must be run at sigma_min (design_presets 4.2, 4.5)`；安全度輸入在 f_s 的 Lattice Estimator 那一行之後多一行，σ_e = σ_min 的同一個實例。`BITID` 多 `two_key.qsigma_bits`、`two_key.sigma_min`。
+
+**只用第 1 項的 4c 設定（design_presets 4.3）**：NAND、宣稱 2^-100（`P_FAIL_CLAIM=-100`）、`TWO_KEY_QSIGMA_BITS=15`。下表是**候選，等 f_s 在 σ_min 的估算**；需要第 3 項的列（「1+3」）屬於第二部分。
+
+| n | h | ℓ_pos（δ） | 指令 | σ_e 上限（q/σ_e）[Mod] | σ_min [Exact] | 速度：對同一組、論文的 h [Mod] |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2048 | 35 | 7（9.444） | `-DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DTWO_KEY=ON -DHAMMING=35 -DL_POS=7 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=26` | 48.25（2^14.26） | 28.875 | ×0.77 |
+| 2048 | 35 | 8（0.506） | 同上，`-DL_POS=8` | 45.25（2^14.35） | 28.875 | ×0.91 |
+| 4096 | 26 | 9（1.453） | `-DPARAM=CONFIG_AMORTIZED_4096 ... -DHAMMING=26 -DL_POS=9 ... -DKS_QBITS=27` | 75.21（2^14.62） | 57.750 | ×0.82 |
+| 4096 | 26 | 10（0.021） | 同上，`-DL_POS=10` | 72.5（2^14.67） | 57.750 | ×0.95 |
+| 8192 | 23 | 10（2.071） | `-DPARAM=CONFIG_AMORTIZED_8192 ... -DHAMMING=23 -DL_POS=10 ... -DKS_QBITS=27` | 155.66 < σ_min：程式拒絕 | 176.000 | — |
+
+- n=8192 只用第 1 項時：σ_auto = 155.66 < σ_min = 176.00（P2 VAR8 L4 預設寬度），程式拒絕 [Mod]；設計的 E5 ×5 + 1/E5（223.6，×1.08，沒有好處）或第 3 項才有空間。
+- ℓ_pos 加 1 讓 δ 幾乎變 0，但速度的好處從 ×0.77–0.82 降到 ×0.91–0.95 [Mod]。速度是設計的時間模型，不是量測。
+- 3-bit、4-bit 在 q/σ_e = 2^15 都達不到（需要 2^17.1–2^19.7）[Mod]。這個技術是 GP25 的，沒有新意（plan 8.3 第 7 點）。
+
+#### 4a：3/4-bit LUT（不需要 schedule 的部分）
+
+**`LUT_KAPPA=k`（k ≥ 1，例如 2 或 1.5）。** 下一個 bootstrap 讀的是 κ 個輸出的和（Σw² = κ）時，報表預測的 p_fail、它的警告、claim 的兩行和自動 σ_e 都用 p_fail = erfc(q/(4p) / √(2(κ·E_out + E_round + V_2k)))。"(without 2^x)" 那一項和 `BITID two_key.log2_pfail_without` 用 κ·E_build + E_round；`lut.log2_pfail_sum2` 仍是 κ = 2。κ 不是 1 或 2 時，LUT 的 p_fail 行多一個「sum of k outputs」。報表多一行說明（R4）；`MSG_BITS=1` 時那一行寫 κ 對 NAND 沒有作用（cmake 也警告）。`BITID` 多 `lut.kappa`；κ ≠ 1 的 build 裡這些原有的值帶著 κ：`model.log2_pfail`、`claim.margin_met`、`two_key.sigma_e`（自動的 σ_e）、`two_key.log2_pfail_without`、`two_key.log2_pfail_sigma1`、`fail.pooled.log2_pfail_measured`、`fail.claim.r_max`、`fail.claim.pass`。
+- FAILURE_PROBABILITY（critique_feasibility 6.5）：測試的鏈讀的是單一輸出（κ = 1），所以錯誤輸出的計數和它們的 λ 用 κ = 1；r = RMS ÷ 模型 σ 和 κ 無關；claim gate 的 r_max、「p_fail at the measured rms」和「the model itself, r = 1」用 κ 的公式，假設各輸出獨立 [A]。cmake 和報表都各有一行說明。
+- 例子（bitid 的 `2048_kappa2`）：n=2048 VAR8 P2、2-bit、`KS_QBITS=26 KS_BQ=64 KS_DROP=8`、`P_FAIL_CLAIM=-56`、`LUT_KAPPA=2`：σ_e = 18.97（κ = 1 時 42.59），σ_e = 1 時 p_fail 2^-64.67；σ(1)² − σ(2)² = E_out/(n·W) = 1454.35 [Mod]。
+
+**以宣稱值為準的警告。** 有 `P_FAIL_CLAIM` 時，紅色的警告改成 `WARNING: predicted p_fail 2^x is above the claimed 2^c (P_FAIL_CLAIM)`，在 lp > c 時印出（以前一律和 2^-64 比，宣稱值高於 −64 時那句話是錯的）。沒有 `P_FAIL_CLAIM` 時不變。
+
+**每組金鑰的 band（plan 6.2 第 2 列）。** 升高 KS 的 build，FAILURE_PROBABILITY 的 sanity band 改成每組金鑰 r ∈ [0.85, 1.15]，那一行寫 `(raised key switch)`；在 q 的 build 照舊 [0.80, 1.15]（每把金鑰有 key switch 的偏移）。只改報表。
+
+**LUT 鏈的錯誤輸出分成兩個事件（尾端的執行要靠它）。** R4-0 的 `[LUT]` Poisson 行（第 3 節 R4-0）把鏈上所有錯誤輸出和 N·p_next（下一次 bootstrap 讀錯的機率，代入實測 RMS）比。可是讀錯的輸入（bootstrap 把鏈上的輸入讀成另一個訊息）產生的輸出加密的是 T[m′] 而不是 T[m]（隨機排列的表），它的「誤差」是 (T[m′] − T[m])·q/(2p) + e，p = 16 時約 45 個模型 σ；一次讀錯就讓 T1 的合併均方多約 1%。所以即使尾端剛好是高斯，那一行也幾乎總是 FAIL：T1／T2／T3 在設計的 r 下 P(FAIL) = 1.00／0.94／1.00，模擬 C++ 的鏈 PASS 0/40、2/16、0/16 [Mod]。設計 E1 的「12 個對 11.4 個預期」其實是 12 個輸出解密失敗對這個事件預期的 7.9 個，是巧合 [M-prev，E1 的 log]。現在：
+- 錯誤輸出（`dec ≠ gt`，`lut_wrong` 照舊計所有的）裡，|e| ≥ 1.5·q/(4p) 的算**讀錯的輸入**（它的輸入被讀成另一個訊息：|誤差| ≥ 2t − |e|），其餘是**輸出解密失敗**。T1 約 0.5% 的讀錯落在 1.5t 以下、約 2·10^-4 的解密失敗在它之上，都遠小於 Poisson 的起伏 [Mod]。
+- 讀錯的輸出不進入任何統計；沒有讀錯的試驗記錄的樣本和順序和以前完全相同（golden 的每一列 `fail.lut.wrong` 都是 0，所以 `BITID` 不變）。
+- 每組金鑰另外數讀「鏈上的輸入」（上一次試驗的輸出）的試驗數 c_k。
+- λ_dec = Σ_k N_k·P(|X_k| > q/(4p))，X_k ~ N(mean_k, σ_k²) 是第 k 組金鑰實測的（沒有讀錯的）輸出誤差；λ_mis = n·Σ_k c_k·P(|X_k + Z| > q/(4p) | |X_k| ≤ q/(4p))，Z² = E_round + V_2k（實測的 two-key switch，一把金鑰時 0）。兩個機率是 `include/NoiseModel.h` 的 `lut_dec_prob`、`lut_misread_prob`（中點法 20000 步，和 Simpson 法 120 萬點的參考值差 < 10^-8）。
+- 每個計數要落在自己精確的 Poisson **99%** 區間（λ < 2^-10 時必須是 0）；95% 區間和計數 ÷ λ 也印出來。用 99% 是因為精確的 95% 區間當作硬門檻，在 λ = 20–200 會拒絕正確的 λ 4.0–4.9% 的次數，99% 是 0.8–1.0% [Exact]。
+- 報表的四行：`[LUT] wrong outputs k of N: a output-decryption failures and b misread inputs (...); c of T trials read a chained input`、`[LUT] output decryption: ...: PASS|FAIL`、`[LUT] misread inputs: ...: PASS|FAIL`、`[LUT] wrong outputs: PASS|FAIL (each count inside its exact Poisson 99% interval; 0 where lambda < 2^-10)`。λ < 2^-10 時那一行的區間換成 `(lambda < 2^-10: no failure allowed)`；沒有鏈上輸入時 λ_mis = 0，比值印 `-`。沒有新增或改變任何 `BITID` 行。
+- 驗證 [M]（開發機，「Count misread inputs apart from output-decryption failures ...」那個 commit 的匯出）：T1 的設定縮成 2 組金鑰、24 次試驗：45 個錯誤輸出 = 43 個解密失敗（λ_dec = 37.3，99% 區間 [23, 54]）+ 2 個讀錯（λ_mis = 2.06，[0, 7]），PASS；統計少了那 2 個樣本，max|e| = 20,083 < 1.5·q/(4p) = 22,176。
+
+**Phase A 的 preset**（只用第 1 項；寫在文件裡的指令，不是新的選項值；設計的 `TWO_KEY_TARGET=-102`／`-96` 在這裡是 `P_FAIL_CLAIM=-100`／`-94`）：
+
+```bash
+# 3-bit，宣稱 2^-100；n = 2048 / 4096 / 8192（n=8192 自動多一個 1-bit 層）
+cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=5,5,5,5,5 -DMSG_BITS=3 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DSELECTED_FUNC=BOOTSTRAP .
+cmake -DPARAM=CONFIG_AMORTIZED_4096 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=5,5,5,5,5 -DMSG_BITS=3 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=27 -DKS_BQ=64 -DKS_DROP=9 -DSELECTED_FUNC=BOOTSTRAP .
+cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=5,5,5,5,5 -DMSG_BITS=3 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=27 -DKS_BQ=64 -DKS_DROP=9 -DSELECTED_FUNC=BOOTSTRAP .
+# 4-bit，宣稱 2^-94（宣稱 2^-100 用同樣的 gadget，-DP_FAIL_CLAIM=-100）
+cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=4,3,3,3,3,3,3,3 -DMSG_BITS=4 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-94 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6 -DSELECTED_FUNC=BOOTSTRAP .
+cmake -DPARAM=CONFIG_AMORTIZED_4096 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=4,4,4,4,3,3,3 -DMSG_BITS=4 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-94 -DKS_QBITS=27 -DKS_BQ=32 -DKS_DROP=7 -DSELECTED_FUNC=BOOTSTRAP .
+cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DACC_WIDTHS=4,4,4,4,3,3,3 -DMSG_BITS=4 \
+      -DTWO_KEY=ON -DP_FAIL_CLAIM=-94 -DKS_QBITS=27 -DKS_BQ=32 -DKS_DROP=7 -DSELECTED_FUNC=BOOTSTRAP .
+```
+
+驗證時把 `-DSELECTED_FUNC=BOOTSTRAP` 換成 `-DSELECTED_FUNC=FAILURE_PROBABILITY -DFAIL_KEYS=16 -DFAIL_TRIALS=160`（n=4096 用 96，n=8192 用 48）。
+
+| preset | n | 模型 σ [Mod] | σ_e = 1 時的 p_fail [Mod] | 自動 σ_e [Mod] |
+| --- | --- | --- | --- | --- |
+| 3-bit，2^-100 | 2048／4096／8192 | 1982.0／3664.1／10618.0 | 2^-136.57／2^-164.59／2^-184.56 | 11.00／18.52／41.83 |
+| 4-bit，2^-94 | 2048／4096／8192 | 780.2／1807.2／5348.8 | 2^-113.39／2^-117.17／2^-131.81 | 4.52／6.68／16.90 |
+| 4-bit，2^-100 | 2048／4096／8192 | 同上 | 同上 | 3.60／5.51／14.95 |
+
+（4-bit 2^-100 的 σ_e 用和 C++ 一致的 automorphism 寬度，n=8192 是 7,6,6,6（critique_correctness F4）；設計 2.3 的 15.5 假設 aut = acc。）第 1 項的驗證用 4 組金鑰在 n=2048 量過 3-bit 和 4-bit 的設定，只當資訊用。16 組金鑰的關卡見下面的「量測」。
+
+**模型的註記（plan C1 的 VAR64）。** 設計 2.3 的「1+4b、n=2048、3-bit、E4 ×4、(32,4,6)、2^-104.3」是在設計的擬合質數 209,651,713 上算的；改用 VAR64 的 preset 203,274,241（plan C1）時同一列是 2^-99.11（(64,3,8) 是 2^-95.27），達不到 2^-100 的宣稱 [Mod]。n=4096 的 3-bit E4 ×5（下面的 B64 關卡）是 2^-112.87，沒有問題。Phase B 要在 estimator 定下 Q 之後重新推導（第二部分）。
+
+#### 選項
+
+| 選項 | 值（預設） | cmake 的檢查 | 作用 |
+| --- | --- | --- | --- |
+| `ACC_PARAM` | 再加 `VAR16`、`VAR32`、`VAR64`、`VAR128` | 其他值 FATAL；雜訊 > 2p² 時 FATAL（寫出需要的 `MSG_BITS`；TEST、REJECT_SAMPLING 例外）；變異數 > 8 時警告 instance S5（preset Q 另外寫「從 DvW 擬合外推」），VAR128 另外警告是實驗性的 | 4b 的 preset |
+| `ACC_NOISE` | `UNIFORM<B>`、`CBD<η>`：1 到 4 位數、沒有前導 0 | η ≤ 1024（取樣器）；其餘的上限是 2p²（同上）；`CBD08`、`CBD0`、5 位數都 FATAL | 單獨覆寫雜訊，現在可以寬到 2p² |
+| `LUT_KAPPA` | ≥ 1 的數，例如 `2`、`1.5`（不設） | 格式不對或 native 參數組 FATAL；`MSG_BITS=1`、FAILURE_PROBABILITY 時警告 | 4a：預測的 p_fail、警告、claim 和自動 σ_e 用 κ 個輸出的和 |
+| `TWO_KEY_QSIGMA_BITS` | 8–22（不設） | 範圍外或沒有 `TWO_KEY` 時 FATAL；`HAMMING` 小於參數組的 h 又沒有它時警告 | 4c：σ_e ≥ max(1, q/2^b)，否則執行時拒絕 |
+
+每個選項都和其他選項一樣只在傳入的那次 cmake 有效。STATUS 多一行：`Item 4 (R4-4): accumulator noise CBD<16> (variance 8) <= 2p^2 = 8 at MSG_BITS=1; LUT_KAPPA= TWO_KEY_QSIGMA_BITS=`（TEST／REJECT_SAMPLING 另外寫 `[TEST/REJECT_SAMPLING: cap not applied]`）。
+
+#### 測試
+
+三個新群組排在 `seed` 之後（每個 FIXED_SEED build 裡，原有群組抽的金鑰都不變）：
+- `[p4b]`：sampler（η ≤ 32 和 UNIFORM 和 29ddfcf 的取樣器逐位元相同、產生器的狀態也相同；η = 33–1024 的變異數、平均、值域，每個係數剛好用 ⌈η/32⌉ 個 word；η = 0、1025 和 TERNARY 被拒絕；四個新 preset 的 Q 和 gadget）、rule（`gen_sk_key()` 拒絕 (p=2, CBD<64>)、(p=4, CBD<128>)，接受等於 2p² 的三組；`set_acc_noise()` 的拒絕；VAR16 以上的 build：`NativeScheme` 拒絕）、build（VAR16 以上的 build：run_all 的二元 scheme 用 CBD<16>，以及在 build 的雜訊下跑端到端的是哪一個測試）。
+- `[p4c]`：delta（10 個精確值、75 組暴力列舉、這個 build 的 δ）、floor（σ_min、`choose_two_key_sigma` 的四種情況、κ = 2 時 σ(1)² − σ(2)² = E_out/(n·W)，NAND 不受 κ 影響）。
+- `[lut34]`：p = 8、16 端到端（two keys、key switch 在 2^28 的表中質數、預設 gadget (512, 2, 10)、σ_e = 1）：P0 路徑 RMS ÷ 修正版模型在 0.85–1.15，錯誤輸出用輸出解密的事件判斷（模型的 n·p_dec < 2^-10 時必須是 0，否則落在實測 λ 的 Poisson 99.9% 區間）；原始路徑逐位元相同；鏈上的第二次 bootstrap（只在下一次 bootstrap 的模型 n·p_fail < 2^-10 時）；P2 路徑；以及 FAILURE_PROBABILITY 兩個機率的參考值。為什麼要升高 KS：在 q 時 key switch 的捨入項就比 3/4-bit 的半格大（n=2048 VAR8 的 p = 16 每次 bootstrap 約 600 個錯誤輸出 [Mod]）。
+
+項數（n=2048）：`[p4b]` 在變異數 ≤ 8 的 build 是 12 項（sampler 10、rule 2），VAR16 以上是 15 項（rule 多 `NativeScheme` 一項、build 2 項）；`[p4c]` 5 項；`[lut34]` 每個 p 是 3 或 4 項（鏈上第二次 bootstrap 只在模型允許時），加上機率參考值 1 項。實測 [M]（每個 commit 的匯出，開發 VM，nice 19，沒有 `FIXED_SEED`）：n=2048 VAR8 P2 全部群組 202 項（原有 177 + 25）全部通過（962 秒）；VAR32 P2 213 項（原有 184 + 29；這個 Q 不在 `[kern-*]` 列出的 Q 裡，所以原有的多 7 項）全部通過（980 秒）；VAR64 P2 206 項（177 + 29）全部通過（894 秒），是原有群組第一次在 Q = 203,274,241 上跑完全部；論文參數 P0 只跑 `NTRU_TESTS=p4b,p4c,lut34` 25 項全部通過。`[lut34]` 的模型值和設計的表相同到印出的位數，例如 VAR8 的 p = 8／16：P0 的 n·p_dec 2^-51.3／2^-5.7、P2 2^-22.6／2^1.4（P2 在 p = 16 有 4 個錯誤輸出，實測 λ = 2.22，99.9% 區間 [0, 8]）；VAR64 的 p = 16：2^-31.6／2^-14.9（都要求 0 個）。〔由 fixer 補上 validator 的 4.3 矩陣（n=4096、8192、VAR16、VAR128、THREADS=4、`NTRU_KERNELS=auto`、sanitizer）。〕
+
+#### 雜訊模型的 Python 對照
+
+〔由 fixer 從 Python implementer 的筆記合併：P4B 候選、`accvar`、`eval --acc/--acc-q/--kappa/--qsigma-bits`、`lut --acc`、`twokey` 的旗標、`estimator-inputs` 第 6、7 節、selftest。〕
+
+#### 量測 [M]
+
+VM 上的 FAILURE_PROBABILITY，不是論文數字；這些數字檢查變異數和 2^-10 到 2^-14 的尾端，不是 2^-100。
+
+〔由 fixer 填入（validator 的解析）：關卡表（R1a–c、R2a–c、B64、C2048：執行的程式（29ddfcf 的匯出或 S5a 的 commit）、S、合併 r（SE）、每組金鑰的範圍、p_hat、r_max、閘、probe、錯誤輸出）；尾端表（T1–T3：解密失敗和讀錯各自的 λ、99%／95% 區間、計數 ÷ λ，以及精確度：T1 ±23%、T2 ±31%、T3 ±26%）；資訊用的執行（I-B16、I-B32、I-C2048-7、I-C4096）。〕
+
+#### 安全度的關卡
+
+這一步沒有任何安全估算。用到這一節任何東西之前，使用者要用原版 DvW estimator 和 Lattice Estimator 跑：
+- **S5**：每個 VAR16–VAR128 的 Q，DvW（N = 1024、β ≥ 335）和 f′ 的 LWE 看法（Lattice Estimator，m = 2048 和 16384），`docs/estimator_inputs.md` 第 6 節。決定規則（plan C1）：每個 ς² 取 ≤ 2^27.6、β ≥ 335 且 λ ≥ 128 的最大候選當 preset 的 Q，之後重新推導 Phase B（第二部分）。
+- **f_s 在 σ_min**：h = 35／26／23 的稀疏金鑰、σ_e = q/2^15（`docs/estimator_inputs.md` 第 7 節），紀錄 λ0 − δ ≥ 128。
+- 原有的 f_s 在 σ_e = 1（第 3 節 R4-1）仍然適用於 Phase A 的 preset（它們用論文的 h）。
+
+#### 和設計不同的地方
+
+1. 設計的 `TWO_KEY_TARGET=t` 在這個 repository 是 `P_FAIL_CLAIM=c`（目標 c − 2）；設計的 −102／−96 就是 −100／−94。
+2. VAR64 用 203,274,241（plan C1），不是設計的擬合質數 209,651,713；n=2048 3-bit 的「1+4b」列因此從 2^-104.3 變成 2^-99.11，達不到 2^-100（上面的註記）。
+3. VAR128 不在 plan C1 的決定規則之內，只是實驗性的佔位值（規則的候選是 201,564,161）。
+4. 既有 preset 的 LWE 看法放在 `estimator-inputs` 的第 6 節，不是第 1 節（第 1–5 節的輸出逐字不變）。
+5. `search` 只模擬二元的 scheme，所以不收 4b 的候選（明確給 `--acc 16..128` 時拒絕並寫出上限）。
+6. κ 不是 `Params` 的欄位，是讀取電路的性質，當參數傳（加欄位會改變每個 `eval --json` 的輸出）。
+7. p = 8／16 的端到端測試用升高的 KS、輸出解密的事件和 99.9% 的區間（設計寫 95%；測試的誤報率要遠低於 5%）。
+8. 尾端的執行用兩個事件、99% 的區間判斷，並寫出精確度（T1 ±23%、T2 ±31%、T3 ±26%），不是設計 2.8 的「約 ±20%」（那是假設 100 個同一事件的失敗）。
+9. 設計 2.6 的 E1 讀法：12 個是輸出解密失敗，對這個事件預期 7.9 個，不是 11.4 個。
+10. δ 的容許誤差：測試要求和精確值差 ≤ 10^-9·max(1, δ)（設計寫相對 10^-6）。
+11. 推出 K_0 的精確上限用 3LQ² + 3L(Q−1)² + Q < 2^62（S3a），比設計的 6L(Q−1)² + Q 嚴。
 
 ### R4-5 多執行緒（`include/Threads.h`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`src/P2_ref.cpp`、`include/helper.h`、`include/Util.h`、`include/Tests.h`、`main.cpp`、`CMakeLists.txt`、`scripts/bitid.sh`）
 
@@ -1222,6 +1409,9 @@ BOOTSTRAP build（沒有 profile），`auto` ÷ `hexl`，各 6 對；peak RSS �
 | `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確；輸出誤差去掉平均之後的分散 ÷ p 版模型在 0.8–1.15 之間，平均的絕對值小於 1 個模型 σ（一把金鑰、一次 bootstrap；三個數和 RMS 都印出）。模型是變異數；平均是這把金鑰在 q 做 key switch 的固定偏移（digit 平均 −1/2，R4-1），模型沒有算進去，所以分開檢查（R4-5 審查後；以前檢查 RMS ÷ 模型，偏移大的金鑰會到 1.17、1.18 而失敗）。n=2048 VAR8 P2、`ACC_WIDTHS=5,5,5,5,5` 的 260 把金鑰：分散 0.92–1.11，平均 −0.60～+0.41 σ（金鑰之間的標準差 0.19），RMS 0.93–1.16（1 把超過 1.15：平均 −0.60 σ、分散 0.99）；預設寬度的 30 把：分散 0.95–1.07，平均 −0.40～+0.31 σ [M]；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
+| `[p4b]` | R4-4，每個 TEST build：η ≤ 32 和 UNIFORM 的取樣和 29ddfcf 逐位元相同（產生器的狀態也相同）；η = 33–1024 的變異數、平均、值域和每個係數用的 word 數；η = 0、1025、TERNARY 被拒絕；VAR16–VAR128 的 Q 和 gadget；`gen_sk_key()` 的 2p² 規則（拒絕和接受等號）、`set_acc_noise()` 的拒絕；VAR16 以上的 build：`NativeScheme` 拒絕、run_all 的二元 scheme 用 CBD<16>（`fit_test_noise`）（第 3 節 R4-4） |
+| `[p4c]` | R4-4，每個 TEST build，不產生金鑰：`sparse_key_delta_bits` 對 10 個精確值（≤ 10^-9·max(1, δ)）和 75 組暴力列舉（≤ 10^-12）；σ_min = max(1, q/2^b)；`choose_two_key_sigma` 的四種情況；κ = 2 時 σ(1)² − σ(2)² = E_out/(n·W)（相對 10^-6），NAND 不受 κ 影響 |
+| `[lut34]` | R4-4，每個 TEST build：p = 8、16 端到端，two keys、key switch 在 2^28 的表中質數（預設 gadget）、σ_e = 1：P0 路徑 RMS ÷ 修正版模型在 0.85–1.15，錯誤輸出用輸出解密的事件判斷（模型的 n·p_dec < 2^-10 時必須是 0，否則在 Poisson 99.9% 區間）；原始路徑逐位元相同；鏈上第二次 bootstrap（模型允許時）；P2 路徑；FAILURE_PROBABILITY 用的兩個機率對參考值 |
 | `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
 | `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（23,256 個 plan 的不變量，含有空 owner 的 2n/A 和 4096 個 owner，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同（R4-2：7010691 的 layer 不適用這個 build 的 Q 時，例如推出 K_0 而 Q ≥ 2^26，改和逐項計算的模型比，check 那一行寫出用的是哪一個）；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同；T2、T4、T5 的每個情況先在新的 context、再在工作列都填上舊值的同一個 context 上各跑一次。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；`ep_ntt` 拿到 15 位的 gadget 時把執行緒 0 的 digit 列配置到夠用、結果等於直接分解的，digit 列放不下 gadget 的工作區被拒絕；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
 | `[kern-ntt]` | R4-2，每個 TEST build 都跑，測硬體能跑的每個 engine（和 `NTRU_KERNELS`、`HEXL_DISABLE_*` 無關；第 3 節 R4-2）：IFMA52 和 U32 engine 在 Q = 925,697、5,308,417、11,778,049、25,417,729、108,986,369、203,274,241、這個 build 的 Q，以及 536,881,153（2^29，只有 IFMA52；U32 必須拒絕）。每個 Q：全部 2N 個基底向量 ×｛1, Q−1｝、全部 Q−1、交錯、150 個隨機和 150 個小的有號 digit，forward CANON 和 inverse 等於 HEXL `ComputeForward`／`ComputeInverse(., ., 1, 1)`，TWO_Q／RAW ≡ HEXL mod Q 且 < 2Q／21Q，in place 和 out of place、對齊和沒對齊的列都相同。另寫一個 engine 的模型（照設計寫，有自己的 reduction 規劃器），它的 RAW forward 和 inverse 和 engine 逐位元相同，每個 stage 看到的最大值都在規劃器的上限以內，兩邊的 reduction 規劃也相同。上限在邊界上的判斷（21Q < 2^32 在 204,522,252／204,522,253，19Q < 2^32、21Q < 2^52 同樣）、IFMA52 拒絕 19Q < 2^52 ≤ 21Q 的質數、N = 512 被拒絕、拒絕的訊息寫出 21Q < 2^β、U32 的 inverse 在 Q > 2^30 無法規劃、硬體不能跑的 engine（模擬沒有 IFMA、沒有 AVX-512 的 CPU）在建構時就丟 `kern::Unavailable`；dispatcher：`auto` 的選擇、`HEXL_DISABLE_*`、指定不能用的 back end 丟 `kern::Unavailable` 並寫出原因、上限不成立時改用 HEXL 並寫出不等式；scheme：`gen_sk_key()` 之後 `set_kernels()` 被拒絕，每個可用的 back end 的 `decompose_ntt_to` 給出和 `hexl` 相同的 digit 列 |
@@ -1459,6 +1649,7 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 - **P3-A 的安全度**：two-key 需要用 Lattice Estimator 確認稀疏金鑰 f_s 的參數（secret 權重 h、error σ_e；只用 K_0 時樣本數是 n，用上全部 K_l 時最多 ℓ·n），並用 DvW estimator 檢查 F 和 f_s。Sage 片段和紀錄表在 `docs/estimator_inputs.md` 第 3、4 節，報表也會印出每次執行的輸入。h 要不要降到 35／26／23，要看這些結果和 δ（第 6 節第 12 點）。
 - **P3-C 與 GP25 的比較**：2-bit LUT 的功能已經對等，比較表要在論文機器上用同一組 2-bit 參數重跑。3-bit 除了 n=8192 VAR8 換長 KS gadget 之外，都需要更大的 q，這裡沒有做。
 - **R4-1 的安全度（S4 與 f_s）**：`KS_QBITS` 的 preset 只有在原版 DvW estimator 和 Lattice Estimator 對 S4（使用者金鑰 F 在 Q′）和 f_s（σ_e = 1）都通過之後才能宣稱；輸入見第 3 節 R4-1 的「安全度的關卡」和 `docs/estimator_inputs.md`。n=2048 的 S4 先跑。
+- **R4-4 的安全度（S5 與 σ_min 的 f_s）**：`VAR16`–`VAR128` 的 Q 是從 DvW 擬合外推的（instance S5），f_s 的下限 σ_min = q/2^15 也還沒有估算；用之前要跑 `docs/estimator_inputs.md` 第 6 節（DvW 和 f′ 的 LWE 看法）和第 7 節（f_s 在 σ_min），紀錄 λ0 − δ ≥ 128（第 3 節 R4-4「安全度的關卡」）。
 - **R4-5 多執行緒的速度**：開發 VM 上只有成對的倍數，論文要用的數字要在 c8a 上量（design_threads 第 13 節）：
   - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，例如 `OMP_NUM_THREADS = '1'`；執行緒數以報表的 `threads:` 行為準。報表的 `affinity` 從 R4-2 起是整個 team 可以用的 CPU 數，用 `OMP_PROC_BIND` 綁定時也正確，見第 3 節 R4-2「報表的 CPU 數」）。
   - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）；報表的 `threads:` 行要寫出 T 個執行緒，沒有「OpenMP gives ... a team of」的註記。
