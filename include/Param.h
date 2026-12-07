@@ -278,14 +278,27 @@ inline uint64_t ks_default_drop(int b) {
 //---------------------------------------------------------------------------
 //   Accumulator ring (P1): Q, noise of bsk / ksk_aut, gadget digit widths
 //
-//   ACC_PARAM_PAPER (default)  Q = 925,697     ternary (var 0.5)       widths 4,4,4,4,4
-//   ACC_PARAM_VAR2             Q = 5,308,417   uniform {-2..2} (var 2) widths 6,6,6,5
-//   ACC_PARAM_VAR4             Q = 11,778,049  uniform {-3..3} (var 4) widths 6,6,6,6
-//   ACC_PARAM_VAR8             Q = 25,417,729  CBD, 16 pairs (var 8)   widths 7,6,6,6
+//   ACC_PARAM_PAPER (default)  Q = 925,697     ternary (var 0.5)         widths 4,4,4,4,4
+//   ACC_PARAM_VAR2             Q = 5,308,417   uniform {-2..2} (var 2)   widths 6,6,6,5
+//   ACC_PARAM_VAR4             Q = 11,778,049  uniform {-3..3} (var 4)   widths 6,6,6,6
+//   ACC_PARAM_VAR8             Q = 25,417,729  CBD, 16 pairs (var 8)     widths 7,6,6,6
+//   ACC_PARAM_VAR16 (R4-4)     Q = 52,746,241  CBD, 32 pairs (var 16)    widths 7,7,6,6   MSG_BITS >= 2
+//   ACC_PARAM_VAR32 (R4-4)     Q = 106,524,673 CBD, 64 pairs (var 32)    widths 7,7,7,6   MSG_BITS >= 2
+//   ACC_PARAM_VAR64 (R4-4)     Q = 203,274,241 CBD, 128 pairs (var 64)   widths 7,7,7,7   MSG_BITS >= 3
+//   ACC_PARAM_VAR128 (R4-4)    Q = 403,150,849 CBD, 256 pairs (var 128)  widths 8,7,7,7   MSG_BITS >= 3
 //   Widths are listed from the lowest digit. Every Q is a prime = 1 mod 2048.
-//   f_Q = 1 + 4f' with f' ternary in every set; only EncV and ksk_aut use the wider noise.
+//   f_Q = 1 + 2p f' (p = 2^MSG_BITS; 1 + 4f' for NAND) with f' ternary in every set; only EncV and
+//   ksk_aut use the wider noise, so the noise may be as wide as Var(f_Q) = 2p^2 (CMake and
+//   gen_sk_key() check it; design_presets 3.1).
+//   VAR16-VAR128: Q extrapolated from the DvW fit (instance S5), not estimated: no security claim
+//   before the estimators of docs/estimator_inputs.md section 6 pass. VAR16 / VAR32 / VAR128 take the
+//   largest such prime below the fit; VAR64 the largest below 2^27.599 (21 Q < 2^32, plan C1).
+//   VAR128 is experimental: its Q is the fit prime, outside the decision rule 'largest passing
+//   candidate <= 2^27.6' (plan C1), whose s2 = 128 candidate would be 201,564,161.
 //   The automorphism gadget uses the accumulator widths, except in the paper set.
 //   Each field can be overridden from cmake: ACC_Q, ACC_NOISE, ACC_WIDTHS, AUT_WIDTHS.
+//   CMake and scripts/noise_model.py read the four #define lines of each block below: keep them
+//   together, in this order, with no comment or other line between them.
 //---------------------------------------------------------------------------
 
 #if defined(NTRU_NATIVE_CONFIG)
@@ -314,6 +327,26 @@ inline uint64_t ks_default_drop(int b) {
     #define ACC_PRESET_NOISE   NoiseDist::CBD, 16
     #define ACC_PRESET_WIDTHS  7,6,6,6
     #define AUT_PRESET_WIDTHS  7,6,6,6
+#elif defined(ACC_PARAM_VAR16)
+    #define ACC_PRESET_Q       52746241
+    #define ACC_PRESET_NOISE   NoiseDist::CBD, 32
+    #define ACC_PRESET_WIDTHS  7,7,6,6
+    #define AUT_PRESET_WIDTHS  7,7,6,6
+#elif defined(ACC_PARAM_VAR32)
+    #define ACC_PRESET_Q       106524673
+    #define ACC_PRESET_NOISE   NoiseDist::CBD, 64
+    #define ACC_PRESET_WIDTHS  7,7,7,6
+    #define AUT_PRESET_WIDTHS  7,7,7,6
+#elif defined(ACC_PARAM_VAR64)
+    #define ACC_PRESET_Q       203274241
+    #define ACC_PRESET_NOISE   NoiseDist::CBD, 128
+    #define ACC_PRESET_WIDTHS  7,7,7,7
+    #define AUT_PRESET_WIDTHS  7,7,7,7
+#elif defined(ACC_PARAM_VAR128)
+    #define ACC_PRESET_Q       403150849
+    #define ACC_PRESET_NOISE   NoiseDist::CBD, 256
+    #define ACC_PRESET_WIDTHS  8,7,7,7
+    #define AUT_PRESET_WIDTHS  8,7,7,7
 #else
     #define ACC_PRESET_Q       925697
     #define ACC_PRESET_NOISE   NoiseDist::TERNARY, 0
