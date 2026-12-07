@@ -3310,6 +3310,416 @@ inline void test_kern_mac()
 // bounds (the rows each run leaves are checked below 2^62). Then the reducers, mul_u32, the modulus switch and HEXL's NTT up to
 // 2^30.4 (design_presets 3.5 item 4: re-checked, not assumed). Local generators only.
 
+// R4-2b: T4 [kern-layer] and T5 [kern-boot]: the blocked bodies against the reference bodies, for every back end the
+// hardware runs (whatever NTRU_KERNELS and HEXL_DISABLE_* say: the engines and block sets this CPU and binary run)
+namespace klt {
+
+// the capabilities the [kern-*] groups test: the hardware and the built TUs (HEXL_DISABLE_* cleared)
+inline kern::Caps hw_caps()
+{
+    kern::Caps c = kern::detect();
+    c.disable_dq = c.disable_ifma = false;
+    return c;
+}
+
+// the back ends with blocks that this CPU and binary run: scalar, avx512, ifma
+inline std::vector<kern::Backend> block_backends(const kern::Caps& c)
+{
+    std::vector<kern::Backend> v = { kern::Backend::SCALAR };
+    if( c.avx512() ) v.push_back(kern::Backend::AVX512);
+    if( c.ifma() )   v.push_back(kern::Backend::IFMA);
+    return v;
+}
+
+// one ring per back end over the scheme's keys: the plan of that back end (its MAC plan and its NTT engine) on the
+// scheme's ring (gadgets, tables, reducer); the object must stay where it is (the ring points to its plan)
+struct BackendRing {
+    kern::Backend b = kern::Backend::HEXL;
+    kern::Plan plan;
+    std::unique_ptr<kern::AccNtt> eng;
+    AccRing ring;
+    std::string label;
+};
+
+// "ifma: P2 layer 0 IFMA52 TWO_Q, ..." (the path of each layer type the test runs)
+inline std::string step_note(const kern::MacPlan& m, std::initializer_list<kern::MacLayer> ls)
+{
+    std::string s;
+    for( kern::MacLayer l : ls ) {
+        const kern::MacStep& st = m.at(l);
+        s += std::string(s.empty() ? "" : ", ") + kern::name(l) + " ";
+        s += st.path==kern::MacPath::BLOCKED ? std::string(kern::name(st.set->arith)) + "/" + kern::name(st.fwd) : std::string("reference body");
+    }
+    return s;
+}
+
+inline std::vector<std::unique_ptr<BackendRing>> backend_rings(AmortizedScheme& scheme, const kern::Caps& caps)
+{
+    std::vector<std::unique_ptr<BackendRing>> v;
+    for( kern::Backend b : block_backends(caps) ) {
+        auto r = std::make_unique<BackendRing>();
+        r->b = b;
+        r->plan = scheme.kernel_plan_for(b, caps, "[kern-*] test");
+        if( r->plan.ntt!=kern::NttEngine::HEXL ) {
+            r->eng = std::make_unique<kern::AccNtt>(scheme.get_engine_Q(), r->plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32, caps);
+        }
+        r->ring = scheme.acc_ring();
+        r->ring.eng = r->eng.get();
+        r->ring.mac = &r->plan.mac;
+        r->label = std::string(kern::name(b)) + " (NTT " + kern::name(r->plan.ntt) + ")";
+        v.push_back(std::move(r));
+    }
+    return v;
+}
+
+// the reference: the scheme's ring with the reference bodies (no MAC plan) and HEXL's NTT
+inline AccRing reference_ring(const AmortizedScheme& scheme)
+{
+    AccRing r = scheme.acc_ring();
+    r.mac = nullptr;
+    r.eng = nullptr;
+    return r;
+}
+
+}  // namespace klt
+
+// T4 [kern-layer]: the same accumulators and the same keys through the reference body and the blocked body of each back
+// end (one AccRing per back end: its MAC plan and NTT engine over the same Poly keys and panels), memcmp of all n x N
+// words: (1) every 2-bit layer of the build and the layer with the fewest sources per class (M = 4 or 8), every digit
+// (the test_p2_layers loop, the scheme's keys of the build's K_0 form), whole classes; (2) the same layers with random
+// keys, K_0 stored and derived, as pieces: simulated owners P = 1, 3, 7, 64, n/A forward and reversed, fresh and on
+// stale rows, and real teams T = 2, 3, 4 in OpenMP builds; (3) the odd 1-bit layer (cmux_layer_ntt, rows j < rot
+// through ksk_aut) by row ranges; (4) the P0 path: the sign step and every CMux layer of two key coefficients, the
+// array hashed after each layer.
+inline void test_kern_layer(AmortizedScheme& scheme)
+{
+    printf("  [kern-layer] T4: the blocked bodies of every back end == the reference bodies (same accumulators, same keys, memcmp)\n");
+    const kern::Caps caps = klt::hw_caps();
+    auto rings = klt::backend_rings(scheme, caps);
+    const AccRing ref_ring = klt::reference_ring(scheme);
+    const size_t L = scheme.gadget_Q.L;
+    std::mt19937_64 gen(0x6b6c6179);
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N), src2(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = (s%89==3) ? 0 : gen() % (2*N);
+    std::string bes;
+    for( const auto& r : rings ) bes += std::string(bes.empty() ? "" : ", ") + r->label;
+    printf("    back ends: %s\n", bes.c_str());
+
+    char msg[900];
+
+    // (0) the MAC plan per Q range (design_kernels 7; B2): the block set and the forward mode the plan gives a consumer, at
+    // the presets' moduli and at the boundaries of the IFMA52 products A Q^2 < 2^52 (RAW A = 21, TWO_Q A = 2, CANON A = 1),
+    // the U32 operands A Q <= 2^32 and the sums (shape: D = 5, the n=2048 parity row's gadget); and the refusals
+    {
+        namespace kb = kern::bounds;
+        kern::Shape sh;
+        sh.L_acc = 5; sh.L_aut = 4; sh.K = 4;
+        auto step = [&](kern::Backend b, kern::NttEngine e, uint64_t Qx, kern::MacLayer l) { return kern::plan_mac(b, caps, Qx, kern::kNttN, sh, e).at(l); };
+        auto is = [&](const kern::MacStep& st, kern::MacArith a, kern::FwdMode f) {
+            return st.path==kern::MacPath::BLOCKED && st.set->arith==a && st.fwd==f && st.verdicts.size()>=2;
+        };
+        // the largest Q with A Q^2 < 2^52
+        auto qmax52 = [](uint64_t A) { uint64_t x = static_cast<uint64_t>(std::sqrt(std::ldexp(1.0, 52)/static_cast<double>(A)));
+                                       while( kb::mac_ifma52_ok(x + 1, A) ) x++;
+                                       while( !kb::mac_ifma52_ok(x, A) ) x--;
+                                       return x; };
+        const kern::MacLayer mid = kern::MacLayer::P2_MIDDLE;
+        bool ok = true;
+        std::string seen;
+        if( caps.ifma() ) {
+            const kern::Backend I = kern::Backend::IFMA;
+            const kern::NttEngine E = kern::NttEngine::IFMA52;
+            const uint64_t r21 = qmax52(21), r2 = qmax52(2), r1 = qmax52(1);
+            ok &= is(step(I, E, 925697, mid), kern::MacArith::IFMA52, kern::FwdMode::RAW) && is(step(I, E, 5308417, mid), kern::MacArith::IFMA52, kern::FwdMode::RAW)
+               && is(step(I, E, 11778049, mid), kern::MacArith::IFMA52, kern::FwdMode::RAW)
+               && is(step(I, E, 25417729, mid), kern::MacArith::IFMA52, kern::FwdMode::TWO_Q)
+               && is(step(I, E, r21, mid), kern::MacArith::IFMA52, kern::FwdMode::RAW) && is(step(I, E, r21 + 1, mid), kern::MacArith::IFMA52, kern::FwdMode::TWO_Q)
+               && is(step(I, E, r2, mid), kern::MacArith::IFMA52, kern::FwdMode::TWO_Q) && is(step(I, E, r2 + 1, mid), kern::MacArith::IFMA52, kern::FwdMode::CANON)
+               && is(step(I, E, r1, mid), kern::MacArith::IFMA52, kern::FwdMode::CANON) && step(I, E, r1 + 1, mid).set->arith==kern::MacArith::U32
+               && is(step(I, E, 108986369, mid), kern::MacArith::U32, kern::FwdMode::RAW)
+               && is(step(I, E, 203274241, mid), kern::MacArith::U32, kern::FwdMode::TWO_Q);
+            seen = "ifma: IFMA52 RAW up to Q = " + std::to_string(r21) + " (21Q^2<2^52), TWO_Q up to " + std::to_string(r2) + ", CANON up to "
+                 + std::to_string(r1) + ", then U32 (108986369: RAW; 203274241: TWO_Q, RAW sums 340 Q^2 >= 2^63); ";
+        }
+        if( caps.avx512() ) {
+            ok &= is(step(kern::Backend::AVX512, kern::NttEngine::U32, 25417729, mid), kern::MacArith::U32, kern::FwdMode::RAW)
+               && is(step(kern::Backend::AVX512, kern::NttEngine::HEXL, 25417729, mid), kern::MacArith::U32, kern::FwdMode::RAW)
+               && step(kern::Backend::AVX512, kern::NttEngine::HEXL, 25417729, mid).A==4;
+            seen += "avx512: U32 RAW (engine A = 21; HEXL's NTT A = 4); ";
+        }
+        const kern::MacStep sc = step(kern::Backend::SCALAR, kern::NttEngine::HEXL, 25417729, mid);
+        ok &= is(sc, kern::MacArith::SCALAR, kern::FwdMode::RAW) && sc.A==4;
+        // refusals: hexl, N = 2048, an automorphism that is not the reversal (P2 only), a sum bound that no mode meets
+        ok &= step(kern::Backend::HEXL, kern::NttEngine::HEXL, 25417729, mid).path==kern::MacPath::HELPER;
+        ok &= kern::plan_mac(kern::Backend::SCALAR, caps, 25417729, 2048, sh, kern::NttEngine::HEXL).at(mid).why.find("N = 2048")!=std::string::npos;
+        kern::Shape nr = sh;
+        nr.aut_reversal = false;
+        const kern::MacPlan pnr = kern::plan_mac(kern::Backend::SCALAR, caps, 25417729, kern::kNttN, nr, kern::NttEngine::HEXL);
+        ok &= pnr.at(mid).path==kern::MacPath::HELPER && pnr.at(mid).why.find("aut_is_reversal")!=std::string::npos
+           && pnr.at(kern::MacLayer::SINGLE_ADD).path==kern::MacPath::BLOCKED;
+        // the scalar reduction's sums (2^62): K D (Q-1)^2 > 2^62 at Q = 2^29.9 with D = 5 -> the reference body, with the inequality
+        const kern::MacStep big = step(kern::Backend::SCALAR, kern::NttEngine::HEXL, 1000000007, mid);
+        ok &= big.path==kern::MacPath::HELPER && big.why.find("fails")!=std::string::npos && !big.verdicts.empty();
+        seen += "scalar: SCALAR RAW (HEXL's NTT, A = 4); refused: hexl, N = 2048, aut not the reversal (P2 only), sums at Q = 10^9+7";
+        snprintf(msg, sizeof(msg), "kern::plan_mac per Q range (P2 layers m>=1, D=5): %s", seen.c_str());
+        check(ok, msg);
+    }
+
+    std::vector<size_t> layers;
+    for( size_t m=0; m<scheme.p2_layers2(); m++ ) layers.push_back(m);
+    size_t small = 1;
+    while( (n >> (2*(small+1)-1)) >= 4 ) small++;
+    if( std::find(layers.begin(), layers.end(), small)==layers.end() ) layers.push_back(small);
+    auto run_layer = [&](const AccRing& ring, BootContext& ctx, uint64_t* acc, size_t layer, const AmortizedScheme::P2Layer& key) {
+        if( layer==0 ) scheme.p2_layer0(ring, ctx, acc, scaled, key);
+        else           scheme.p2_layer2(ring, ctx, acc, layer, key);
+    };
+
+    // (1) the scheme's keys, every layer and digit, whole classes
+    {
+        bool ok = true;
+        size_t runs = 0;
+        std::string bad, notes;
+        for( size_t layer : layers ) {
+            const size_t w = layer==0 ? 1 : size_t(1) << (2*layer-1);
+            for( size_t digit=0; digit<4; digit++ ) {
+                AmortizedScheme::P2Layer key = scheme.make_p2_layer(layer, digit, (Q+2)/4);
+                if( !key.has_panels() ) AmortizedScheme::pack_p2_layer(key, layer, Q);
+                BootContext c0;
+                std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+                run_layer(ref_ring, c0, ref.data(), layer, key);
+                for( const auto& r : rings ) {
+                    BootContext ctx;
+                    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                    run_layer(r->ring, ctx, work.data(), layer, key);
+                    runs++;
+                    if( std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))!=0 ) {
+                        ok = false;
+                        if( bad.empty() ) bad = " (first difference: " + r->label + ", layer " + std::to_string(layer) + " w=" + std::to_string(w)
+                                              + ", digit " + std::to_string(digit) + ")";
+                    }
+                }
+            }
+        }
+        for( const auto& r : rings ) {
+            notes += std::string(notes.empty() ? "" : "; ") + kern::name(r->b) + ": "
+                   + klt::step_note(r->plan.mac, { kern::MacPlan::p2(true, false), kern::MacPlan::p2(false, false),
+                                                   kern::MacPlan::p2(true, true), kern::MacPlan::p2(false, true) });
+        }
+        std::string ls;
+        for( size_t layer : layers ) ls += std::string(ls.empty() ? "" : ", ") + std::to_string(layer) + " (M=" + std::to_string(layer==0 ? n : n >> (2*layer-1)) + ")";
+        snprintf(msg, sizeof(msg), "the scheme's keys: layers %s x 4 digits, whole classes, %zu blocked runs: memcmp-equal to the reference "
+                 "bodies (%s)%s", ls.c_str(), runs, notes.c_str(), bad.c_str());
+        check(ok, msg);
+    }
+
+    // (2) random keys, K_0 stored and derived, as pieces
+    for( size_t layer : layers ) {
+        const size_t w = layer==0 ? 1 : size_t(1) << (2*layer-1);
+        const size_t M = n/w;
+        const size_t A = par::layer_align(AmortizedScheme::kBlockS, 4, M);
+        const std::vector<int> Ps = { 1, 3, 7, 64, static_cast<int>(n/A) };
+        const auto cases = thread_cases(Ps, 7, static_cast<int>(n/A));
+        for( int derived=0; derived<2; derived++ ) {
+            const auto key = random_p2_layer(layer, L, derived==1, gen);
+            BootContext c0;
+            std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+            run_layer(ref_ring, c0, ref.data(), layer, key);
+            bool ok = true;
+            size_t most = 0;
+            int largest = 0;
+            std::string bad;
+            for( const auto& r : rings ) {
+                for( const auto& c : cases ) {
+                    BootContext ctx;
+                    apply_case(ctx, c);
+                    const char* wrong = fresh_then_stale(ctx, [&](bool) {
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        run_layer(r->ring, ctx, work.data(), layer, key);
+                        return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    });
+                    if( wrong && bad.empty() ) bad = " (first difference: " + r->label + ", " + case_name(c) + ", " + wrong + ")";
+                    ok &= !wrong;
+                    if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                    largest = std::max(largest, ctx.last_team);
+                }
+            }
+            snprintf(msg, sizeof(msg), "layer %zu (w=%zu, M=%zu, A=%zu), random keys, K_0 %s, every back end: P = 1, 3, 7, 64, %zu owners, "
+                     "forward and reversed, fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to the reference body%s",
+                     layer, w, M, A, derived ? "derived" : "stored", n/A, most, real_teams_note(largest).c_str(), bad.c_str());
+            check(ok, msg);
+        }
+    }
+
+    // (3) the odd 1-bit layer: the CMux at shift 2^(l_pos-1), rows j < rot through ksk_aut, by row ranges
+    {
+        scheme.prepare_ntt_keys();   // ksk_aut folded (idempotent)
+        const size_t rot = size_t(1) << (l_pos-1);
+        std::vector<Poly> key = scheme.encrypt_onehot(true, (Q+2)/4);
+        AmortizedScheme::fold_key(key, scheme.gadget_Q, Q, true);
+        const std::vector<Poly>& ksk = scheme.get_ksk_aut();
+        const std::vector<int> Ps = { 1, 2, 3, 7, 64 };
+        const auto cases = thread_cases(Ps, 7, 64);
+        BootContext c0;
+        std::fill(ref.begin(), ref.end(), 0);
+        scheme.cmux_layer_ntt(ref_ring, c0, src.data(), ref.data(), rot, key, ksk);
+        bool ok = true;
+        int largest = 0;
+        std::string bad, notes;
+        for( const auto& r : rings ) {
+            notes += std::string(notes.empty() ? "" : "; ") + kern::name(r->b) + ": "
+                   + klt::step_note(r->plan.mac, { kern::MacLayer::SINGLE_ADD, kern::MacLayer::SINGLE_NONE });
+            for( const auto& c : cases ) {
+                BootContext ctx;
+                apply_case(ctx, c);
+                const char* wrong = fresh_then_stale(ctx, [&](bool stale) {
+                    std::fill(work.begin(), work.end(), stale ? kStaleWord : 0);
+                    scheme.cmux_layer_ntt(r->ring, ctx, src.data(), work.data(), rot, key, ksk);
+                    return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                });
+                if( wrong && bad.empty() ) bad = " (first difference: " + r->label + ", " + case_name(c) + ", " + wrong + ")";
+                ok &= !wrong;
+                largest = std::max(largest, ctx.last_team);
+            }
+        }
+        snprintf(msg, sizeof(msg), "odd 1-bit layer (cmux_layer_ntt, rot = 2^%zu, rows j < rot through ksk_aut), every back end: P = 1, 2, 3, 7, 64 "
+                 "row ranges, forward and reversed, fresh and on stale rows%s: memcmp-equal to the reference body (%s)%s",
+                 l_pos-1, real_teams_note(largest).c_str(), notes.c_str(), bad.c_str());
+        check(ok, msg);
+    }
+
+    // (4) the P0 path: the sign step and every CMux layer of two key coefficients, hashed after each layer
+    {
+        scheme.prepare_ntt_keys();
+        const auto& bsk_sgn = scheme.get_bsk_sgn();
+        const auto& bsk_pos = scheme.get_bsk_pos();
+        const auto& ksk = scheme.get_ksk_aut();
+        const size_t coeffs = std::min<size_t>(2, bsk_sgn.size());
+        auto p0_hashes = [&](const AccRing& ring, BootContext& ctx) {
+            std::vector<uint64_t> h;
+            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+            uint64_t* acc = work.data();
+            uint64_t* buf = src2.data();
+            for( size_t k=0; k<coeffs; k++ ) {
+                scheme.sign_rotate_ntt(ring, ctx, acc, scaled, bsk_sgn[k]);
+                h.push_back(hash_words(acc, n*N));
+                for( size_t i=0; i<l_pos; i++ ) {
+                    scheme.cmux_layer_ntt(ring, ctx, acc, buf, size_t(1) << i, bsk_pos[k][i], ksk);
+                    std::swap(acc, buf);
+                    h.push_back(hash_words(acc, n*N));
+                }
+            }
+            return h;
+        };
+        BootContext c0;
+        const std::vector<uint64_t> href = p0_hashes(ref_ring, c0);
+        std::vector<ThreadCase> cases = { { 1, par::Sched::Dynamic, 0, false }, { 1, par::Sched::Dynamic, 3, true }, { 1, par::Sched::Dynamic, 7, false } };
+        if( par::threads_enabled() ) cases.push_back({ 4, par::Sched::Dynamic, 0, false });
+        bool ok = coeffs>0;
+        int largest = 0;
+        std::string bad, notes;
+        for( const auto& r : rings ) {
+            notes += std::string(notes.empty() ? "" : "; ") + kern::name(r->b) + ": "
+                   + klt::step_note(r->plan.mac, { kern::MacLayer::SINGLE_MUL, kern::MacLayer::SINGLE_ADD, kern::MacLayer::SINGLE_NONE });
+            for( const auto& c : cases ) {
+                BootContext ctx;
+                apply_case(ctx, c);
+                const std::vector<uint64_t> h = p0_hashes(r->ring, ctx);
+                if( h!=href ) {
+                    ok = false;
+                    size_t i = 0;
+                    while( i<h.size() && h[i]==href[i] ) i++;
+                    if( bad.empty() ) bad = " (first difference: " + r->label + ", " + case_name(c) + ", layer " + std::to_string(i) + ")";
+                }
+                largest = std::max(largest, ctx.last_team);
+            }
+        }
+        snprintf(msg, sizeof(msg), "P0 path: sign step and %zu CMux layers of %zu key coefficients (scheme keys), every back end, P = 1, 3 "
+                 "reversed, 7%s: the array's hash after each of the %zu layers equals the reference bodies' (%s)%s",
+                 l_pos, coeffs, par::threads_enabled() ? " and T = 4" : "", href.size(), notes.c_str(), bad.c_str());
+        check(ok, msg);
+    }
+}
+
+// T5 [kern-boot]: per mode one key generation with keep_poly_keys (P0 NAND and P2 NAND on one key set, p = 4 LUT on P2,
+// two-key P2 NAND), then the same ciphertexts bootstrapped under hexl and every back end with blocks (rebind_kernels_for_test:
+// a new plan and NTT engine over the kept keys, panels packed from them): the output ciphertexts are hash-identical
+inline void test_kern_boot()
+{
+    printf("  [kern-boot] T5: the same ciphertexts bootstrapped under hexl and every back end (rebind_kernels_for_test): identical outputs\n");
+    const kern::Caps caps = klt::hw_caps();
+    std::vector<kern::Backend> bs = { kern::Backend::HEXL };
+    for( kern::Backend b : klt::block_backends(caps) ) bs.push_back(b);
+    std::string names;
+    for( kern::Backend b : bs ) names += std::string(names.empty() ? "" : ", ") + kern::name(b);
+    char msg[600];
+    // the outputs of boot() under every back end, and what each back end's plan ran
+    auto compare = [&](AmortizedScheme& s, const char* what, const std::function<Poly()>& boot) {
+        std::vector<uint64_t> h;
+        std::string err, notes;
+        for( kern::Backend b : bs ) {
+            try {
+                s.rebind_kernels_for_test(b, &caps);
+                const Poly out = boot();
+                h.push_back(hash_words(out.data(), n));
+                const kern::MacPlan& m = s.kernel_plan().mac;
+                size_t blocked = 0;
+                for( unsigned i=0; i<kern::kMacLayers; i++ ) blocked += m.blocked(static_cast<kern::MacLayer>(i)) ? 1 : 0;
+                notes += std::string(notes.empty() ? "" : ", ") + kern::name(b) + " " + std::to_string(blocked) + "/7";
+            } catch( const std::exception& e ) {
+                if( err.empty() ) err = std::string(" (") + kern::name(b) + " threw: " + e.what() + ")";
+                h.push_back(0);
+            }
+        }
+        bool same = err.empty();
+        for( size_t i=1; i<h.size(); i++ ) same &= h[i]==h[0];
+        snprintf(msg, sizeof(msg), "%s: output hash %016llx under %s (layer types blocked: %s)%s", what, static_cast<unsigned long long>(h[0]),
+                 same ? names.c_str() : "SOME back ends differ", notes.c_str(), err.c_str());
+        check(same, msg);
+        s.rebind_kernels_for_test(kern::Backend::HEXL, &caps);
+    };
+    const uint64_t delta_q = (q+2)/4;
+    {
+        AmortizedScheme s;
+        s.set_keep_poly_keys(true);
+        keygen_amortized(s);          // P0 keys and ksk_aut
+        s.gen_bs_key_p2((Q+2)/4);     // P2 keys, kept
+        Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+        auto ct_a = s.encrypt(pt_a, delta_q), ct_b = s.encrypt(pt_b, delta_q);
+        Poly ct = s.nand(ct_a, ct_b);
+        compare(s, "P0 NAND (bootstrapping_ntt)", [&] { Poly c = ct; return s.bootstrapping_ntt(c); });
+        compare(s, "P2 NAND (bootstrapping_p2)", [&] { Poly c = ct; return s.bootstrapping_p2(c); });
+    }
+    {
+        const uint64_t p = 4;
+        AmortizedScheme s;
+        s.set_message_modulus(p);
+        s.set_keep_poly_keys(true);
+        KeygenSteps steps;
+        steps.p2_keys = true;
+        gen_amortized_keys(s, steps);
+        const auto lut = s.make_lut(random_lut_table(p, false));
+        Poly m = generate_random_message(n, q, p);
+        Poly ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+        compare(s, "p = 4 LUT on the P2 path (bootstrapping_p2)", [&] { Poly c = ct; return s.bootstrapping_p2(c, lut); });
+    }
+    {
+        AmortizedScheme s;
+        s.set_two_key(true);
+        s.set_keep_poly_keys(true);
+        KeygenSteps steps;
+        steps.two_key = [](AmortizedScheme& t) { t.gen_two_key_ksk(40.0); };
+        steps.p2_keys = true;
+        gen_amortized_keys(s, steps);
+        Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+        auto ct_a = s.encrypt(pt_a, delta_q), ct_b = s.encrypt(pt_b, delta_q);
+        Poly ct = s.nand(ct_a, ct_b);
+        compare(s, "two-key P2 NAND (bootstrapping_p2)", [&] { Poly c = ct; return s.bootstrapping_p2(c); });
+    }
+}
+
 namespace pbt {
 
 using u128 = unsigned __int128;
@@ -3861,6 +4271,8 @@ inline int run_all()
         { "kern-ntt", [&]{ test_kern_ntt(scheme); } },
         { "kern-red", [&]{ test_kern_red(); } },
         { "kern-mac", [&]{ test_kern_mac(); } },
+        { "kern-layer", [&]{ test_kern_layer(scheme); } },
+        { "kern-boot", [&]{ test_kern_boot(); } },
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
     };
