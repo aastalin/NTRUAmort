@@ -310,7 +310,7 @@ scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 
 - `-DFIXED_SEED=s`（cmake，非負整數，預設不設）：程式裡每個取樣器第一次使用時建立自己的亂數產生器；第 k 個建立的用 `seed_seq{s, k}` 初始化（`include/Util.h` 的 `make_seeded_rng()`）。整個執行過程（金鑰、密文、雜訊）因此可以重現。cmake 會出 warning，BOOTSTRAP 和 FAILURE_PROBABILITY 的報表也會印一行紅字：**只能用來做比對，絕不能用來產生真正的金鑰**。沒有設定時，程式和原本完全相同（256 bit 的 `random_device` 種子）。
 - `CIPHERTEXT_HASH <16 位十六進位>`：BOOTSTRAP 在計時迴圈之後，對 bootstrap 輸出的 n 個係數依序做雜湊。`FAILURE_HASH`：同一個雜湊函式依序套用到 FAILURE_PROBABILITY 每一次試驗的輸出（所有金鑰組，依試驗順序）。兩行在每個 build 都會印出。
 - `BITID <名稱> <值>`：執行結束時一起印出，一行一個值，浮點數用 `%.17g`（可以逐位元還原）。包括 `param.*`（R4-1 起含 `param.q_ks`，key switch 的模數）、`gadget.*`、`blind_rotation.*`、`size.*`（位元組）、`model.*`（各 E 項、σ、log2 p_fail）、`two_key.*`、`lut.*`、`claim.*`、`ks.*`（R4-1，只在升高模式：Q′、Q′ 上的 gadget、KSK、E_ms1／E_ms2 和兩個 E_ks 項）、`sec.*`、`ciphertext_hash`、`verification`，以及 FAILURE_PROBABILITY 的 `failure_hash`、`fail.*`（每組金鑰和合併的 count、mean、rms、max，失敗數、r、SE、由實測 RMS 算出的 p_fail）、`probe.*`（每個 probe 的每組金鑰和合併統計）。人看的報表內容不變，只是多了這些行。
-- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`kern-ntt`、`kern-red`、`p4b-bounds`（R4-2）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
+- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`kern-ntt`、`kern-red`、`kern-mac`、`p4b-bounds`（R4-2）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
 
 ## `check_isa.sh`：kernel TU 的指令集與 ODR 檢查（R4-2，T8）
 
@@ -318,14 +318,15 @@ scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 
 scripts/check_isa.sh BUILD_DIR [--hexl LIBHEXL_A]
 ```
 
-讀一個已經編好的 build 目錄（`ntru_bench`，以及 `ntru_kern`、`ntru_lib`、`ntru_bench` 的 object 檔），不會重新編譯。檢查：
-1. avx512 和 scalar 這兩個 kernel TU 的每個函式（kernel 的 object 檔和 binary 裡）都沒有 `vpmadd52*` 指令：沒有 IFMA 的 AVX-512 CPU 要能跑它們。
+讀一個已經編好的 build 目錄（`ntru_bench`，以及 `ntru_kern`、`ntru_lib`、`ntru_bench` 的 object 檔），不會重新編譯。kernel TU 和它們的指令集類別：`scalar.cpp`（scalar）、`avx512.cpp`（avx512）、`ifma.cpp` 和 `ifma_u32.cpp`（ifma；R4-2 第二部分把 ifma back end 的 U32 block 放在第二個 TU，用同樣的編譯選項，兩個 TU 可以平行編譯）。檢查：
+1. avx512 和 scalar 類別的 kernel TU 的每個函式（kernel 的 object 檔和 binary 裡）都沒有 `vpmadd52*` 指令：沒有 IFMA 的 AVX-512 CPU 要能跑它們。乘加的 block（R4-2 第二部分）和 NTT engine 一樣，依定義它們的 object 歸屬 TU，所以也在檢查之內。
 2. scalar TU 的函式沒有用到 `zmm` 暫存器（可攜的路徑）。
 3. ODR：kernel TU 定義的 weak 或 COMDAT 符號，沒有一個也被這次連結的其他 TU 定義：其他的 kernel TU、`ntru_lib` 和 `ntru_bench` 的其他 object 檔，以及 `libhexl.a`。否則 linker 可能只保留其中一份，例如用 AVX-512 編出來的那份，再讓每個呼叫者都用它（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 的 ODR 規則）。兩個 kernel TU 共用的 inline 函式（例如放在它們都 include 的 header 裡）也算違反。
 
-另外確認檢查本身有看到東西：binary 裡要有 scalar、avx512（以及有編的話 ifma）TU 的函式，ifma TU 的函式裡要有 `vpmadd52` 指令。函式屬於哪個 TU 看它定義在哪裡，不看名稱：kernel object 裡的每個函式都屬於那個 TU（`kern::<isa>`、它的匿名 namespace，或任何其他名稱，例如全域的 helper）；binary 裡的函式，名稱是哪個 kernel object 定義的函式（object 的每個 FUNC 符號，包括 local 的），就屬於那個 TU，兩個 kernel object 都定義的名稱兩邊都算。全部通過時 exit 0，有違反時印出函式或符號並 exit 1，參數或檔案有問題時 exit 2。
+另外確認檢查本身有看到東西：binary 裡要有每個編了的 kernel TU 的函式，兩個 ifma TU 的函式裡都要有 `vpmadd52` 指令。函式屬於哪個 TU 看它定義在哪裡，不看名稱：kernel object 裡的每個函式都屬於那個 TU（`kern::<isa>`、它的匿名 namespace，或任何其他名稱，例如全域的 helper）；binary 裡的函式，名稱是哪個 kernel object 定義的函式（object 的每個 FUNC 符號，包括 local 的），就屬於那個 TU，兩個 kernel object 都定義的名稱兩邊都算。全部通過時 exit 0，有違反時印出函式或符號並 exit 1，參數或檔案有問題時 exit 2。
 
 - 需要 `objdump`、`readelf`、`c++filt`，以及看得懂 LTO object 的 `gcc-nm`（`ntru_lib` 用 `-flto` 編譯；可以用 `NM=...` 換）。
 - `libhexl.a` 預設從 `CMakeLists.txt` 的 `HEXL_DIR`（`/usr/local/`）找，`--hexl` 可以指定。
 - 輸出每個 kernel object 和 binary 裡各 TU 的函式數、指令數、`vpmadd52` 和 `zmm` 的個數，以及每個 kernel TU 的 weak／COMDAT 符號數（現在都是 0：`include/kernels/impl.h` 的內容都在各 TU 自己的匿名 namespace 裡）。
+- 資訊（不是檢查，R4-2 第二部分）：每個 kernel TU 裡 K = 4、MIDDLE 形狀、有自己 D 的 scatter block（2-bit 層的熱點）每個 slot vector 讀寫 stack 的 `zmm` 次數（spill），依 MAC 算術、D 和 K_0 存的（`s`）或推出的（`d`）列出，例如 `ifma: MacIFMA52: ... D5s=0 D4s=0 ...`。IFMA52、K_0 存的、D ≤ 5 的 block 有 spill 時印 WARNING（設計要它們是 0；U32 的 block 本來就有 spill，只記錄）。
 - R4-2 審查後（`docs/IMPROVEMENTS.md` 第 3 節 R4-2「審查與修正」）：以前函式依 mangled name 分類，只看 `kern::scalar`、`kern::avx512`、`kern::ifma` 開頭的函式；ODR 只和非 kernel 的 object、`libhexl.a` 比。所以 avx512 TU 裡全域 namespace 的 IFMA 函式，以及 scalar 和 avx512 兩個 TU 共用的 inline 函式，都會被當成 PASS。現在這兩種都會報出來 [M]（兩個在 repository 外故意改壞的 build：以前 PASS、exit 0，現在 FAIL、exit 1）。
