@@ -411,7 +411,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - 方法：程式是 7010691，`-DSELECTED_FUNC=BOOTSTRAP`。用 `taskset -c 2 nice -n 10` 執行，對等設定和 preset 成對交錯，順序 AB、BA、AB…。每次執行取報表的 `Amortized`（每個 message 的時間），比值是同一對裡的 preset ÷ 對等設定。所有執行的解密都是 PASS。
 - 同一次執行裡的幾次 bootstrap 可以差 ±20%，同一個 binary 前後兩次執行也會差到 20%，所以只比成對的比值。
 
-| n | 成對數（`BENCH_ITERS`） | 對等設定（ms／message，中位數） | preset（ms／message，中位數） | preset ÷ 對等設定：中位數（最小–最大） | 模型 [Mod] |
+| n | 成對數（`BENCH_ITERS`） | 對等設定（ms／message，中位數） | preset（ms／message，中位數） | preset ÷ 對等設定：中位數（最小–最大）；7010691，工作區沒有對齊 | 模型 [Mod] |
 | --- | --- | --- | --- | --- | --- |
 | 2048 | 10（5） | 3.38 | 2.84 | ×0.830（0.734–0.903） | ×0.82 |
 | 4096 | 6（3） | 3.12 | 2.46 | ×0.804（0.753–0.872） | ×0.82 |
@@ -419,6 +419,15 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 
 - n=8192 的 preset 在每一對都比較慢。對照組是 key switch 仍在 q、但用兩把金鑰（對等設定加 `-DTWO_KEY=ON`），各 4 對：兩把金鑰 ÷ 一把金鑰 ×1.073（0.977–1.147），preset ÷ 兩把金鑰在 q ×0.988（0.934–1.134）。所以在 Q′ 做 key switch 本身和模型一樣不改變速度，多出來的時間跟著 two-key 模式（P3-A）[Inf]。兩者的 transform 和乘加次數完全相同，profile 裡變慢的是主迴圈的 transform 段（+7.7%）；第二輪已經記錄過同樣的現象（第 5 節「第二輪時間量測的說明」）。R4-5 的計時找到原因：7010691 的工作區沒有 64-byte 對齊，對齊的位置隨 build 而不同（這三個 n=8192 build 只有一把金鑰的對等設定剛好對齊）；40678cc 全部對齊之後，兩把金鑰 ÷ 一把金鑰是 ×0.985，preset ÷ 對等設定是 ×0.982（第 3 節 R4-5「VM 計時 [M]」）。所以上面「跟著 two-key 模式」的推論不成立。
 - 預設路徑沒有變慢：n=2048 對等設定，7010691 ÷ 970a43f，6 對（`BENCH_ITERS=3`）×1.007（0.920–1.145）。
+
+**2026-12-07 補記：對齊之後重量。** 上表三列都是在 7010691 的 build 上量的，那時的工作區沒有 64-byte 對齊，而且對齊的位置隨 build 而不同（R4-5 的計時用 gdb 看到 n=2048 對等設定是 48／16 mod 64、n=2048 preset 是 48／32），所以 n=2048 的 ×0.830 和 n=4096 的 ×0.804 混進了這個效應。在工作區都對齊的程式（6acfae1）重量：preset 和它的對等設定是兩個 binary，`taskset -c 2 nice -n 10` 成對交錯，各 8 對（n=2048 `BENCH_ITERS=5`，n=4096 `BENCH_ITERS=3`；n=4096 的對等設定是 `-DACC_WIDTHS=5,5,5,5,5 -DKS_PARAM=SHORT`），所有執行的解密都是 PASS：
+
+| n | `NTRU_KERNELS=hexl`（預設的路徑） | `NTRU_KERNELS=auto`（ifma） | 7010691（上表） | 模型 [Mod] |
+| --- | --- | --- | --- | --- |
+| 2048 | ×0.842（0.804–0.880） | ×0.835（0.789–0.904） | ×0.830 | ×0.82 |
+| 4096 | ×0.836（0.779–0.923） | ×0.815（0.797–0.877） | ×0.804 | ×0.82 |
+
+- 32 對都是 preset 比較快 [M]。所以 R4-1 的結論（n=2048、4096 的 preset 比對等設定快約 16–18%）在對齊之後仍成立；n=4096 對齊之後少了約 3 個百分點，符合舊的那一對混進了隨 build 而不同的對齊效應 [Inf，7010691 的 n=4096 build 沒有用 gdb 檢查]。n=8192 對齊之後是 ×0.982（R4-5）。兩個 back end 的比值是不同時間量的，彼此不成對；`auto` 本身的效果見第 3 節 R4-2「VM 計時 [M]」。
 
 計數（`ENABLE_PROFILE`，不隨金鑰改變；每次 bootstrap 的精確次數是另外把 profile 的計數器在程式結束時印出來，這段程式沒有放進 repository）、extKS 段的時間（profile 每組 3 次，n=8192 4 次，取中位數）、大小（報表的 sizes 行）和產生金鑰的時間（報表的 `KeyGen`）。每格左邊是對等設定，右邊是 preset：
 
@@ -733,7 +742,7 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 ```
 - 一個 binary 就能比，不用重新編譯；每次執行的 `kernels:` 行寫出實際用的 back end。`ENABLE_PROFILE` 的 build 一樣可以這樣交錯，比較 transform 段（計數必須相同）。
 - `FIXED_SEED` 的 build 在每個 back end 的 `CIPHERTEXT_HASH` 都必須相同；整個矩陣用 `scripts/bitid.sh check GOLDEN --env 'NTRU_KERNELS=...'`。
-- 計時的規則照 plan 6.3：固定 core、成對交錯、只比成對的比值；開發 VM 的數字只是這台 VM 的 [M]。預期（design_kernels 4.4 的微基準 [M]，in situ 還沒量）：IFMA52 engine 的 forward ×0.87–0.90、inverse ×0.88–0.91（對 HEXL 的 IFMA 路徑）；U32 engine 對 HEXL 關掉 IFMA 的路徑 ×0.61–0.64；transform 段 ×0.87–0.91，bootstrap ×0.93–0.95 [Mod]。
+- 計時的規則照 plan 6.3：固定 core、成對交錯、只比成對的比值；開發 VM 的數字只是這台 VM 的 [M]。預期（design_kernels 4.4 的微基準 [M]；in situ 的量測見本節最後的「VM 計時 [M]」）：IFMA52 engine 的 forward ×0.87–0.90、inverse ×0.88–0.91（對 HEXL 的 IFMA 路徑）；U32 engine 對 HEXL 關掉 IFMA 的路徑 ×0.61–0.64；transform 段 ×0.87–0.91，bootstrap ×0.93–0.95 [Mod]。
 
 **為什麼 `KERNELS` 預設仍是 `HEXL`：**
 - 新的 back end 逐位元相同，但速度的依據只有開發 VM 上的原型 [M]。論文機器 c8a.xlarge 是 Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]。
@@ -750,7 +759,7 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 - `scripts/check_isa.sh`：PASS（scalar 0 個 zmm、0 個 vpmadd52；avx512 0 個 vpmadd52；ifma 170 個 vpmadd52；三個 kernel TU 都沒有 weak／COMDAT 符號）。在 repository 外的副本裡故意改壞：scalar TU 用 AVX-512 編、avx512 TU 的表指向 IFMA52 engine、scalar TU 用 `std::vector`，三種都被報出，exit 1。
 - 測試抓不抓得到錯（在 repository 外的副本裡，一次改壞一處，`NTRU_TESTS=kern-ntt`）：forward 用了相鄰組的 twiddle，18 項中 14 項失敗；CANON 少了最後的 Barrett，14 項失敗；規劃器把 inverse 的 reduction 放晚一個 stage，6 項失敗（每個有 reduction 的 U32 情況，加上規劃的比對）。最後這個在基底向量上不會出錯（值不夠大，不會溢位），抓到它的是隨機和極端的輸入，以及和模型規劃的比對。
 - CMake：`KERNELS=FOO`、`KERNELS=auto`（小寫）報錯；`KERNELS=IFMA` 而編譯器不接受 IFMA、`KERNELS=AVX512` 而不接受 AVX-512 VL（都用 cache 裡的檢查結果模擬）報錯；`KERNELS=AUTO` 配 `LEGACY_BOOTSTRAP` 警告；同一個 build 目錄重跑 cmake 不帶 `KERNELS` 就回到 `HEXL`（cache 裡沒有 `KERNELS`）。
-- 這一部分沒有計時；速度在之後的計時階段量（plan 6.3）。
+- 這一部分沒有計時；速度在之後的計時階段量（plan 6.3），結果見本節最後的「VM 計時 [M]」。
 
 **第二部分：Q ≥ 2^26 的上限規劃、`ACC_Q`、`[p4b-bounds]`、報表的 CPU 數、c8a 的原型**（`include/kernels/Bounds.h`、`include/kernels/Kernels.h`、`src/kernels/dispatch.cpp`、`include/helper.h`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`src/P2_ref.cpp`、`include/Threads.h`、`main.cpp`、`include/Tests.h`、`CMakeLists.txt`、`scripts/experiments/kernels/`）
 
@@ -873,6 +882,35 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 - Profile 的計數（`ENABLE_PROFILE`，`FIXED_SEED=7`）：n=2048 VAR8 P0（sign step 自己的路徑）在 40678cc、這一版的 `hexl` 和 `auto` 下，External Products 和整個計數表完全相同（每個 message 的 sign step 137.93 次 forward、45.98 次 inverse、275.87 次乘加），`CIPHERTEXT_HASH` 都是 `b464f0c3e07644a8`；n=2048 對等設定（P2）的計數表也和 40678cc 相同（920 次主迴圈 transform、3,864.22 次乘加），`CIPHERTEXT_HASH` `130a55edc5127671`。
 - `scripts/check_isa.sh`：修正後的 build（序列、`THREADS=4`、上面會分段的 P0 build）PASS；三個故意改壞的 build 都 FAIL、exit 1。`-Wall -Wextra`（`THREADS=4` 的 TEST build）：22 個警告都是以前就有的，修改的程式沒有警告。
 - 這一部分沒有計時。
+
+**VM 計時 [M]**（這台 4 vCPU 的開發 VM，程式是 6acfae1。下面是同一台 VM 上成對量測的比值，不是論文數字；論文要用的數字只能來自 c8a，見第 7 節。）
+
+- 方法：同一個 binary 用 `NTRU_KERNELS` 換 back end（`hexl` 就是 40678cc 的路徑），`taskset -c 2 nice -n 10`，成對交錯（AB、BA、AB…）；比值是新 ÷ 舊（< 1 是變快），寫中位數（最小–最大）。沒有 `FIXED_SEED`。每組開始前確認機器空閒，執行期間其他程式平均只用 0.01–0.09 個 CPU；176 次執行的解密都是 PASS，每次的 `kernels:` 行都是要求的 back end。
+- 這一天 VM 的抖動比 R4-5 計時時大：同一次執行的幾次 bootstrap 差到 ±10–20%，同一個 binary 前後兩次執行差到 ±10%，比這一步的效果還大，所以只看成對的比值。Profile 的列另外寫「抵掉之後」的比值：transform 段的成對比值除以同一段程式的段（分解＋乘加＋搬移，兩個 back end 跑的程式相同）的成對比值，把整個 process 一起變快、變慢的部分抵掉。
+
+| 比較 | 設定（`BENCH_ITERS`） | 成對數 | transform 段 | 整個 bootstrap | 預期 |
+| --- | --- | --- | --- | --- | --- |
+| `auto`（ifma）÷ `hexl` | n=2048 對等設定，`ENABLE_PROFILE`（5） | 20 | ×0.996（0.921–1.139）；抵掉之後 ×0.980（0.956–0.999） | ×1.008（0.935–1.141） | ×0.87–0.91；bootstrap ×0.93–0.95 [Mod] |
+| `avx512` ÷ `hexl`，兩邊都 `HEXL_DISABLE_AVX512IFMA=1` | 同上 | 6 | ×0.700（0.631–0.734）；抵掉之後 ×0.676（0.664–0.692） | ×0.812（0.736–0.850） | ×0.61–0.64 |
+| `auto` ÷ `hexl` | n=2048 對等設定（5） | 6 | — | ×0.985（0.875–1.064） | ×0.93–0.95 |
+| `auto` ÷ `hexl` | n=2048 升高模數的 preset（5） | 6 | — | ×0.984（0.964–1.030） | |
+| `auto` ÷ `hexl` | n=8192 對等設定（2） | 6 | — | ×0.996（0.943–1.026） | |
+
+- 計數：profile 的 52 次執行（`hexl`、`ifma`、`avx512`）的計數表完全相同，也和 40678cc 相同：每個 message 920 次主迴圈 transform、3,864.22 次乘加，每次 bootstrap 377,856 個 external product。
+- IFMA52 engine 在 bootstrap 裡只讓 transform 段快了約 1–3%（抵掉時只用分解和搬移兩段是 ×0.988；同一個 process 裡交錯是 ×0.97，見下面），整個 bootstrap 在雜訊之內，沒有達到預期。所以檢查了三件事 [M]：
+  - engine 有沒有用到：gdb 數第一次計時的 bootstrap（`auto`）裡的呼叫：HEXL 的 NTT 只有 base ring 的 external key switch 用的 8,192 次 forward 和 1 次 inverse；accumulator ring 的 NTT 全部是 IFMA52 engine，都從 `decompose_at` 呼叫。
+  - 對齊：主迴圈交給 engine 的列 mod 64 都是 0，走 aligned 的 load／store（停下來之前記到的 912,220 次 forward、228,056 次 inverse 全部是）；只有 finalize 的 `Poly` 列（48 mod 64）走 unaligned，每個 message 1 次（921 次 transform 裡的 1 次）。`hexl` 下 HEXL 拿到的也是同樣對齊的列。
+  - plan：forward CANON、inverse 0 次 reduction，和設計相同。
+- 為什麼比預期小 [M]：用 repository 外的小程式，在同一個 process 裡交錯量 HEXL 和這一步的 `kern::AccNtt`（VAR8 的 Q，各 200 輪）：
+  - 預期的 ×0.87–0.90 是 design_kernels 4.4 的微基準。那裡的 HEXL 是 out of place（`ComputeForward(y, x, 1, 1)` 先把 8 KiB 複製到 y 再原位算），原型的數字則扣掉了複製的時間；profile 報表的 `kernel NTT` 那一行也是兩邊 out of place。bootstrap 裡每 5 次 transform 有 4 次是 digit 列上的原位 forward，HEXL 這時不用複製：cache 熱的時候 engine ÷ HEXL 在 out of place 是 ×0.91–0.93，原位只有 ×0.93–0.96。
+  - inverse 讀的是 16 MiB 的 accumulator 陣列裡的一列，不在 L1、L2，兩個 back end 都多花約 1 µs：cache 熱的時候 ×0.86，照 bootstrap 的順序是 ×0.92–0.95。
+  - 照一層 P2 的順序（inverse、分解、4 次原位 forward、讀 160 KiB 金鑰的乘加）量，1 次 inverse 加 4 次 forward 合計 ×0.95–0.96。同一個 process 裡放兩個 scheme（`hexl` 和 `ifma`，各自的金鑰）交錯跑整個 bootstrap，transform 段抵掉之後是 ×0.966、×0.968（兩種建構順序各 8 輪）。U32 也一樣：cache 熱、out of place 的 ×0.62–0.69，照一層的順序 ×0.70–0.71，bootstrap 裡 ×0.70。
+- 所以下一步（乘加）的成本模型要用 in situ 的 NTT 因子：IFMA52 的 CANON 約 ×0.95–0.99，U32 對關掉 IFMA 的 HEXL 約 ×0.70；同樣的順序裡 engine 的 forward 用 TWO_Q 是 ×0.95、RAW 是 ×0.89 [M]。這一步單獨在這台 VM 上大約只省 bootstrap 的 1–2% [Inf]，使用者要的約 1.3 倍要靠下一步的 blocked MAC。
+- 兩個 process 成對交錯時，`auto` 的乘加段相對於分解和搬移段慢了約 1.6%（20 對中 18 對；同一個 process 裡交錯時是 ×1.00），抵掉了一部分 transform 的收穫。乘加的程式兩邊相同；engine 的表（約 88 KiB）讓之後配置的列換了位置（gdb：digit 列 mod 4096 差 128 bytes，都仍 64-byte 對齊），比較可能是這種配置位置的效應 [Inf]。下一步的 blocked MAC 要注意列之間的相對位置。
+- 沒有 IFMA 的機器（用 `HEXL_DISABLE_AVX512IFMA=1` 模擬）上，`avx512` 已經讓整個 bootstrap 快了約 19%（×0.81）。
+- `KERNELS` 的預設仍是 `HEXL`：這台 VM 上 `auto` 的整個 bootstrap 和 `hexl` 分不出來（×0.98–1.01），c8a 上的關卡 G-K0 也還沒有跑。
+- 多執行緒（參考，各 2 次）：`THREADS=4` 的 n=2048 升高模數 preset，`BENCH_THREADS=1,4`、`OMP_WAIT_POLICY=passive OMP_PROC_BIND=close OMP_PLACES=cores`：`hexl` 的 T = 1 是 3.06、T = 4 是 0.93 ms／message，`auto` 是 2.74、0.87；報表寫 `affinity 4 CPUs`，沒有錯的超額警告（第二部分「報表的 CPU 數」）。
+- R4-1 的 preset ÷ 對等設定在對齊之後的重量，見第 3 節 R4-1「VM 計時 [M]」的 2026-12-07 補記。
 
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
