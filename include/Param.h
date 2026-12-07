@@ -343,4 +343,26 @@ inline uint64_t ks_default_drop(int b) {
     static std::vector<uint32_t> aut_gadget_widths = { AUT_PRESET_WIDTHS };
 #endif
 
+
+//---------------------------------------------------------------------------
+//   R4-3 (Stack A): the P2 schedule (include/Schedule.h), P2 builds only (CMake checks both options)
+//
+//   p2_schedule_spec  cmake -DP2_SCHEDULE=<spec>: the P2 layers first to last, e.g. "2,3,3" or "2/A5,3/A4,3/A5";
+//                     "" (unset) = today's layout 2,2,...[,1]
+//   acc_drop_bits     cmake -DACC_DROP_BITS=W: untagged P2 layers use the default gadget without its lowest digit
+//                     (W = that digit's width; mean-zero rounding); 0 (unset) = the exact default gadget
+//   Each definition exists only when its option is set, so default builds keep today's compile flags.
+//---------------------------------------------------------------------------
+
+#if defined(P2_SCHEDULE_SPEC)
+    static const char* p2_schedule_spec = P2_SCHEDULE_SPEC;
+#else
+    static const char* p2_schedule_spec = "";
+#endif
+#if defined(ACC_DROP_BITS_OVERRIDE)
+    static uint32_t acc_drop_bits = ACC_DROP_BITS_OVERRIDE;
+#else
+    static uint32_t acc_drop_bits = 0;
+#endif
+
 #endif

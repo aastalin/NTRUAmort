@@ -19,6 +19,7 @@
 #include <vector>
 #include "NTRU.h"
 #include "NoiseModel.h"
+#include "Schedule.h"
 
 namespace tests {
 
@@ -4525,6 +4526,18 @@ inline void test_approx_decomposition(const AmortizedScheme& scheme)
         cases.push_back({ "ACC_DROP_BITS=" + std::to_string(gQ.width[0]) + " form of gadget_Q " + helper::gadget_str(gQ),
                           helper::init_gadget_widths(std::vector<uint32_t>(gQ.width.begin()+1, gQ.width.end()), Q, gQ.width[0]),
                           Q, size_t(1) << 22 });
+        // the gadget the run time gives the untagged P2 layers under ACC_DROP_BITS=W (include/Schedule.h; with an empty
+        // P2_SCHEDULE: today's layout)
+        const p2::Schedule sd = p2::Schedule::parse("", Q, l_pos, gQ, gQ.width[0]);
+        const p2::Schedule st = p2::Schedule::today(l_pos, gQ);
+        bool same_layers = sd.layers.size()==st.layers.size();
+        for( size_t m=0; m<sd.layers.size() && same_layers; m++ ) {
+            same_layers &= sd.layers[m].k==st.layers[m].k && sd.layers[m].bit_offset==st.layers[m].bit_offset && sd.layers[m].gadget==0;
+        }
+        check(sd.gadgets.size()==1 && approx::same_gadget(sd.gadgets[0], cases.back().g) && same_layers && !sd.is_default
+              && st.is_default && approx::same_gadget(st.gadgets[0], gQ),
+              "Schedule::parse(\"\", Q, l_pos, gadget_Q, W) (ACC_DROP_BITS=W alone): this form on today's layers, which "
+              "Schedule::today() lays out with gadget_Q");
     } else {
         printf("    skip: gadget_Q %s has one digit: ACC_DROP_BITS has no form at this build's gadget\n", helper::gadget_str(gQ).c_str());
     }
