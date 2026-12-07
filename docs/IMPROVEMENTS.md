@@ -65,6 +65,7 @@ cmake -DPARAM=CONFIG_AMORTIZED_2048 -DSELECTED_FUNC=BOOTSTRAP . && make -j4 && .
 | `P_FAIL_CLAIM` | −1 到 −999（不設） | R4-0：宣稱的 log2 p_fail。參數報表拿模型和它、和它減 2 比，FAILURE_PROBABILITY 多印 claim gate（見第 3 節 R4-0）。R4-1：two-key build 沒給 `TWO_KEY_SIGMA` 時，σ_e 改取模型 p_fail ≤ 2^(c−2) 的最大值（固定 2 bit 的餘裕）；`TWO_KEY` 但沒有 `KS_QBITS` 時 cmake 會警告（在 q 的 key switch 每把金鑰有偏移，claim gate 通常會 FAIL）。除此之外不改變任何金鑰或參數 |
 | `THREADS` | 1–1024（1） | R4-5：一次 bootstrap 用幾個執行緒。1 是序列 build（不用 OpenMP）；k ≥ 2 時用 OpenMP 編譯（找不到時 cmake 報錯），執行時 `OMP_NUM_THREADS` 優先於它，`NTRU_THREAD_SCHED` 選排程（`dynamic`，預設；或 `static`）。輸出和序列 build 逐位元相同，不論執行緒數和排程。LEGACY 的 blind rotation、native 參數組維持序列，`ENABLE_PROFILE` 的 build 只用一個執行緒（cmake 警告）。見第 3 節 R4-5 |
 | `BENCH_THREADS` | 逗號分隔的執行緒數，例如 `1,2,3,4`（不設） | R4-5：BOOTSTRAP 在原本的計時之後，用同一組金鑰和輸入，輪流對每個執行緒數計時 `BENCH_ITERS` 輪，印出每個執行緒數的 latency、吞吐量、core-time、加速和效率，並檢查密文都相同。要 `THREADS` ≥ 2，不能和 `ENABLE_PROFILE` 一起用 |
+| `KERNELS` | `HEXL`、`AUTO`、`IFMA`、`AVX512`、`SCALAR`（HEXL） | R4-2：accumulator ring 的 kernel back end 的預設值。`HEXL` 是 40678cc 的程式路徑；`AVX512`、`IFMA` 用不需逐層修正的 NTT engine（U32／IFMA52）；`AUTO` 選 CPU 和上限允許的最好的一個。執行時環境變數 `NTRU_KERNELS`（`hexl`、`scalar`、`avx512`、`ifma`、`auto`）優先於它（產生金鑰之前讀一次）。每個 back end 的輸出都逐位元相同；指定 CPU 沒有的 back end 時印出原因並 exit 1。編譯器不接受 `-mavx512ifma`（或 AVX-512 F/DQ/VL）時 `IFMA`（`AVX512`）報錯；配 `LEGACY_BOOTSTRAP` 時警告。見第 3 節 R4-2 |
 | `ENABLE_PROFILE` | 原有 | 現在多了 P0-0 的分項計數、分段時間與 HEXL NTT 量測 |
 
 範例：
@@ -641,6 +642,117 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
   - 用 `OMP_PROC_BIND=close OMP_PLACES=cores` 時，`threads:` 第二行寫 `affinity 1 CPU`，並印出紅字 `WARNING: 4 threads on 1 CPU: oversubscribed threads are slow ...`。這個警告是錯的：`affinity_cpus()` 用 `sched_getaffinity(0)` 讀到的是主執行緒的 mask，而 libgomp 啟動時已經把主執行緒綁到第一個 place（一個 core）；同一批執行的 T = 4 是 ×3.5–4.0。
   - GCC 13 的 `OMP_DISPLAY_ENV=true` 對沒設的變數印出預設值（`OMP_NUM_THREADS = '1'`、`OMP_WAIT_POLICY = 'PASSIVE'`），實際上程式拿到 4 個執行緒（`omp_get_max_threads()`），等待方式也是先空轉；紀錄以報表的 `threads:` 行為準。
 
+### R4-2 Kernel，第一部分：back end、CPU dispatch、不需逐層修正的 NTT（`include/kernels/`、`src/kernels/`、`include/NTRU.h`、`src/NTRU.cpp`、`main.cpp`、`include/Tests.h`、`CMakeLists.txt`、`scripts/bitid.sh`、`scripts/check_isa.sh`）
+
+使用者的第 2 項（「Kernel：IFMA 乘加做 register blocking、不需逐層修正的 NTT。整體約快 1.3 倍」）分兩步做：
+- 這一步（plan W2）：kernel 的架構與 CPU dispatch、不需逐層修正的 NTT engine（本節這一部分），以及 Q ≥ 2^26 的上限規劃（本節第二部分）。
+- 下一步（plan W5）：register blocking 的乘加（MAC）、32-bit 的金鑰 panel、Python 的成本與大小模型。這一步把它要接的介面先定好：`include/kernels/Kernels.h` 宣告 plan 3.6 的 block 介面，`include/kernels/impl.h` 放它要用的取模方法（Split52、DoubleMullo，這一步先做單元測試）。
+
+沒有新選項時（`KERNELS` 預設 `HEXL`，`NTRU_KERNELS` 沒設），程式走 40678cc 的路徑：金鑰、密文和報表原有的每一行都相同，只多一行 `kernels:`（驗證見本部分最後）。
+
+**Back end。**
+
+| back end | accumulator ring 的 NTT（N = 1024） | 乘加 | CPU |
+| --- | --- | --- | --- |
+| `hexl` | HEXL | `helper.h`（40678cc 的） | 任何 |
+| `scalar` | HEXL（自己的迴圈在下一步和乘加一起做） | `helper.h` | 任何 |
+| `avx512` | U32 engine | `helper.h`（下一步：U32 加 DoubleMullo） | AVX-512 F/DQ/VL |
+| `ifma` | IFMA52 engine | `helper.h`（下一步：IFMA52 加 Split52） | 再加 AVX-512 IFMA |
+| `auto` | CPU 和上限允許的最好的一個：`ifma`，否則 `avx512`，否則 `scalar` | | |
+
+- `-DKERNELS=HEXL|AUTO|IFMA|AVX512|SCALAR`（預設 `HEXL`）：build 的預設 back end。和其他選項一樣只在傳入的那次 cmake 有效，值不對時報錯。編譯器不接受 `-mavx512f -mavx512dq -mavx512vl -mavx512ifma`（`check_cxx_compiler_flag`）時不編 IFMA 的 kernel，`KERNELS=IFMA` 報錯（AVX-512 F/DQ/VL 和 `KERNELS=AVX512` 也一樣）；配 `LEGACY_BOOTSTRAP` 時警告（原本的 blind rotation 不用 kernel）。STATUS 的 `Blind rotation:` 那一行印出 `KERNELS` 和編進來的 kernel TU。
+- `NTRU_KERNELS=hexl|scalar|avx512|ifma|auto`（環境變數，不分大小寫）：執行時優先於 build 的預設。只在產生金鑰之前讀一次（第一個 `AmortizedScheme` 建構時）；其他值報錯並 exit 1。
+- 指定一個 CPU 沒有的 back end，例如沒有 IFMA 的 CPU 上 `NTRU_KERNELS=ifma`，印出原因並 exit 1，絕不偷偷換成別的。`auto` 選 CPU 有的最好的一個，報表寫出選了什麼、為什麼。
+- CPU 的能力用 CPUID 加 XGETBV 判斷（作業系統有沒有開 AVX-512 的狀態，和 HEXL 用的 cpu_features 相同）。`HEXL_DISABLE_AVX512IFMA`、`HEXL_DISABLE_AVX512DQ` 照 HEXL 的讀法（有設就算，不看值；後者也停用 IFMA）：CPU 被當成沒有 IFMA、沒有 AVX-512。所以 `auto` 在 `HEXL_DISABLE_AVX512IFMA=1` 時選 `avx512`、在 `HEXL_DISABLE_AVX512DQ=1` 時選 `scalar`，指定被停用的 back end 是錯誤；以前「關掉 IFMA」的實驗照舊有意義（HEXL 和 kernel 都當成沒有 IFMA 的 CPU）。
+- 程式裡：`AmortizedScheme::set_kernels(kern::Backend)` 在 `gen_sk_key()` 之前可以換 back end（測試用），之後丟例外（下一步的金鑰格式會跟著 back end）。`kernel_plan()` 傳回 plan，`acc_engine()` 傳回 engine（`hexl`、`scalar` 是 null）。
+
+**報表。** BOOTSTRAP 和 FAILURE_PROBABILITY 的參數報表在 `threads:` 兩行之後、TEST 在開頭的 `Tests:` 之後，多一行 `kernels:`。例如 n=2048 VAR8 P2、`NTRU_KERNELS=auto`（實際是一行，這裡斷開）：
+```
+  kernels: ifma (requested auto by NTRU_KERNELS=auto: the CPU has AVX-512 IFMA) | CPU avx512f/dq/vl/ifma,
+    HEXL_DISABLE_AVX512IFMA unset, HEXL_DISABLE_AVX512DQ unset | NTT IFMA52 engine (HEXL's tables, no per-stage
+    correction): forward CANON, inverse 0 sum-path reductions; U32 inverse plan: 1 (after stage 6) | MAC helper.h
+    (u32 products, LazyReducer) | bounds at Q=25417729 (2^24.599), D=4, K=4: NTT IFMA52 forward 21Q<2^52 yes; ...
+```
+- 內容：解析出的 back end；要求的 back end 和它的來源（`KERNELS=HEXL (build default)`、`NTRU_KERNELS=...` 或 `set_kernels(...)`）；`auto` 的理由；CPU 的 AVX-512 旗標和兩個 `HEXL_DISABLE_*`；NTT engine、forward 的輸出模式、inverse 的 reduction，以及 U32 的 inverse 規劃（不論用哪個 back end 都印）；乘加的路徑；design_kernels 第 7 節每一個上限在這個 Q 和 gadget 下的判斷（不等式和 yes／NO）。
+- 某個元件的上限在這個 Q 不成立時，那個元件改用 HEXL，這一行寫出原因，例如 Q = 536,881,153（2^29）時的 `avx512`：`NTT HEXL (U32 engine refused at Q = 536881153 (forward: 19 Q < 2^32 fails (19 Q = 10200741907)): HEXL's NTT runs)`。
+- 這是報表行，不是 `BITID` 行：沒有任何 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 行和 back end 有關。`LEGACY_BOOTSTRAP` build 的這一行最後註明沒有用到 kernel。`scripts/bitid.sh` 從這一行記下每次執行實際用的 back end（`scripts/README.md`「Kernel back end 的檢查」）。
+
+**為什麼每個 back end 都逐位元相同**（design_kernels 第 3 節）：
+- 儲存的不變量：kernel 呼叫之間存下來的值（accumulator 列、金鑰、test vector、digit 列）都是 [0, Q) 的標準剩餘，和以前一樣；超過 Q 的值只出現在一次呼叫的內部。
+- 引理 U：兩個實作算同一個 x ↦ M·x mod Q，又都傳回 [0, Q) 的值，結果就相同（標準剩餘唯一）[P]。
+- 引理 M：engine 從同一個 HEXL `NTT` 物件複製 `GetRootOfUnityPowers()`、`GetInvRootOfUnityPowers()`，走同一個網路：forward 是 Cooley–Tukey，m 組的 stage 第 i 組用 W[m+i]；inverse 是 Gentleman–Sande，每個 stage 用連續的 twiddle，最後一個 stage 和 HEXL 一樣把和乘 N⁻¹、差乘 W_last·N⁻¹。所以是同一個線性映射。一個線性映射由它在基底上的值決定，測試對全部 2N 個單位向量（值 1 和 Q−1）和 HEXL 比，把映射釘住；以後 HEXL 換了 root 的選法也會被抓到。
+- 引理 S（Shoup 乘法）：w < Q、w′ = ⌊w·2^β/Q⌋、y < 2^β 時，q̂ = ⌊w′y/2^β⌋ 滿足 wy/Q − 2 < q̂ ≤ wy/Q，所以 T = wy − q̂Q ∈ [0, 2Q) [P]。IFMA52（β = 52）的 q̂ 是 `vpmadd52huq(w′, y)`，T = (lo52(wy) + lo52(q̂(2^52 − Q))) mod 2^52，因為 0 ≤ T < 2^52 所以精確；U32（β = 32）用 `vpmuludq`（每個 lane 的低 32 bit），T = wy − q̂Q 在 64 bit 裡算。Barrett 同理：R = ⌊2^β/Q⌋，x < 2^β 時 x − ⌊xR/2^β⌋Q ∈ [0, 2Q)。
+- 所以只要下面的上限成立（每個被乘數、每個 Barrett 的輸入都 < 2^β），而且 CANON 和 inverse 的輸出是標準剩餘，engine 的輸出就和 HEXL `ComputeForward`、`ComputeInverse(., ., 1, 1)` 逐位元相同。乘加這一步還是 `helper.h` 的，沒有變。
+
+**NTT engine**（`kern::AccNtt`，accumulator ring，N = 1024；原型 design_kernels 的 `smallntt.h`，這一步重寫成 aligned／unaligned、in place／out of place 都可以，並加上輸出模式）：
+- Forward：Cooley–Tukey，butterfly (X, Y) ↦ (X + T, X + 2Q − T)，T = W·Y mod Q ∈ [0, 2Q)，X 不修正。輸入是標準剩餘，第 s 個 stage 之後的值 < (1 + 2s)Q，所以第 10 個 stage 的被乘數 < 19Q，原始輸出 < 21Q [P]。要 19Q < 2^β，以及最後的 Barrett 要 21Q < 2^β：IFMA52 是 Q < 2^47.6；U32 是 Q < 2^27.6（21Q < 2^32，Q ≤ 204,522,252）。
+- 輸出模式（`kern::FwdMode`）：CANON（Barrett 加一次 min，[0, Q)，就是 HEXL 的 `(1, 1)`）、TWO_Q（只做 Barrett，[0, 2Q)）、RAW（不取模，< 21Q）。每個模式的輸出都 ≡ NTT mod Q 且在上限以下。這一步只用 CANON；TWO_Q、RAW 留給下一步的乘加（在它的上限允許的地方），測試已經檢查它們。HEXL 那條路徑的 TWO_Q 給 `(1, 1)`、RAW 給 `(1, 4)`（< 4Q），也符合這兩個模式的約定。
+- Inverse：Gentleman–Sande，butterfly (X, Y) ↦ (X + Y, W·(X − Y + cQ) mod Q)。進入第 s 個 stage 的值 < b_s·Q（b_0 = 1），c_s 是 ≥ b_s 的 2 的冪次，所以 X − Y + c_sQ ∈ (0, 2c_sQ)；乘的那一邊回到 [0, 2Q)，加的那一邊加倍：b_{s+1} = max(2b_s, 2)。每個 stage 要 2c_sQ < 2^β 和 2b_sQ < 2^β [P]。規劃器：下一個 stage 會違反時，在這個 stage 之後把加的那一邊用 Barrett 降到 [0, 2Q)。IFMA52 在 2^10·Q < 2^52（Q < 2^42）時一次都不用；U32 在論文的 Q 是 0 次，VAR2／VAR4／VAR8 各 1 次（stage 8／7／6 之後），108,986,369 和 203,274,241 各 2 次（stage 4、8 和 3、6 之後）[M，和原型相同]。最後一個 stage 把 N⁻¹、W_last·N⁻¹ 併進去再減一次 Q：輸出一律是標準剩餘（分解和 modulus switch 需要）。
+- 上限不成立時 engine 拒絕（`kern::BoundError`，訊息寫出違反的不等式），dispatcher 改用 HEXL 的 NTT，`kernels:` 行寫出原因（見上面的例子）；N ≠ 1024 也一樣。
+- 表格在 scheme 設定時（在任何平行區域之前）從 HEXL 的 engine 複製，之後只讀：`forward()`、`inverse()` 是 const，只寫給它的列，任何執行緒都可以呼叫（R4-5 的規則）。workspace 和 accumulator 的列是 64-byte 對齊的，engine 用 aligned 的 load／store；`Poly` 的列（finalize 用的 `w.fin`）沒有對齊，engine 改用 unaligned 的（依指標在執行時判斷，所以對齊不會退步）。
+
+**接進 bootstrap 的地方：**
+- `decompose_ntt_to(d_hat, g, ThreadWs&, dig_out, FwdMode = CANON)`（plan 3.5）是分解的本體：1 次 INTT、分解、`g.fwd()` 次 forward NTT，digit 列寫進 `dig_out`。有 engine 時用 engine，沒有時就是 40678cc 的 HEXL 呼叫（同樣的參數、同樣的順序）。原本的 `decompose_ntt(ThreadWs&, ...)` 變成它的 wrapper；P0 的 sign step 和 CMux 層、P2 的每一層、奇數的 1-bit 層都經過它。
+- `finalize_ntt` 每一列的 INTT 也走 engine。
+- 不變的：LEGACY 路徑、產生金鑰、`make_lut`、加密、external key switch（n 點的 NTT）、測試自己的 HEXL 呼叫。參照實作（`src/P2_ref.cpp`）有自己的 `decompose_ntt_ref`、`finalize_ntt_ref`，直接呼叫 HEXL，所以它們仍是獨立的逐位元基準；這一步沒有改它們用到的 `helper.h` 函式（R4-5 的說明）。
+- Profile：engine 的呼叫在同樣的 `PROF_COUNT_*`、`PROF_SEG(SEG_NTT)` 裡，計數不變，transform 段就是 engine 的時間。
+
+**程式的組成**（design_kernels 6.3）：
+- `include/kernels/Kernels.h`：`Backend`、`Caps detect()`、`FwdMode`、`Plan make_plan(...)`（每個元件用哪個 engine、每一個上限的判斷和不等式、報表行）、`AccNtt`、取模的常數，以及下一步要實作的 block 介面（plan 3.6：`scatter_block`、`split_block`、`single_block` 的 mode 和參數）。
+- `include/kernels/Bounds.h`：所有上限的不等式，用 128-bit 整數精確地算，沒有其他相依；規劃器、engine 和測試都用它。
+- `include/kernels/impl.h`：template（IFMA52 和 U32 的算術、Shoup 與 Barrett、`AccNtt<Arith>`、design_kernels 5.2 的 Split52 和 DoubleMullo）。
+- `src/kernels/scalar.cpp`、`avx512.cpp`、`ifma.cpp`：各自在自己的 namespace（`kern::scalar`、`kern::avx512`、`kern::ifma`）裡 instantiate `impl.h`，只 export 一張函式表（`include/kernels/abi.h`）。編譯選項各自設定：scalar 是 `-O3 -fno-lto -mno-avx512f`；avx512 是 `-mavx512f -mavx512dq -mavx512vl -mno-avx512ifma -mprefer-vector-width=512 -O3 -fno-lto`；ifma 再加 `-mavx512ifma`，只在編譯器接受時才編。三個檔案是一個沒有 IPO／LTO、也沒有 `-march=native` 的 object library（`ntru_kern`），連進 `ntru_lib`（`ntru_lib` 用 `-flto` 編譯）。
+- ODR 規則：kernel TU 不用 STL，也不用和其他 TU 共用的 inline 函式或 template；`impl.h` 的內容都在各 TU 自己的匿名 namespace 裡（internal linkage），每個 kernel TU 只有 `table()` 一個全域符號。否則 linker 可能保留某個 TU 用 AVX-512 編出來的那一份共用函式，讓其他路徑也呼叫它。`scripts/check_isa.sh` 檢查這一點和指令集（`scripts/README.md`）。
+- `src/kernels/dispatch.cpp` 是普通的 TU（用 library 的選項）：CPU 偵測、讀請求、規劃、從 HEXL 建 engine 的表。
+
+**Q 的範圍與每個元件**（design_kernels 第 7 節；不等式見 `include/kernels/Bounds.h` [P]；括號裡的 reduction 是 U32 inverse 的規劃 [M]；MAC 的兩欄是下一步的乘加，這一步的 plan 已經算出它們的判斷，報表也印出）：
+
+| Q 的範圍 | 例子 | NTT IFMA52 | NTT U32 | MAC IFMA52（下一步） | MAC U32（下一步） |
+| --- | --- | --- | --- | --- | --- |
+| < 2^23.8 | 論文 2^19.8、VAR2 2^22.3、VAR4 2^23.5 | 不修正 | 不修正（0–1 次） | 可，RAW 的 digit 也可（21Q·Q < 2^52） | 可 |
+| 2^23.8 – 2^25.5 | VAR8 2^24.6 | 不修正 | 不修正（1 次） | 可，CANON 或 TWO_Q 的 digit（2Q·Q < 2^52） | 可 |
+| 2^25.5 – 2^26 | — | 不修正 | 不修正 | 可，CANON 的 digit（Q² < 2^52） | 可 |
+| 2^26 – 2^27.6 | 108,986,369（2^26.7）、203,274,241（2^27.6） | 不修正 | 不修正（2 次） | 不可（Q² ≥ 2^52） | 可：K·D·(Q−1)² + Q < 2^62 |
+| 2^27.6 – 2^31 | — | 不修正 | 拒絕（21Q ≥ 2^32）→ HEXL | 不可 | 每 ⌊(2^62 − 1 − Q)/(Q−1)²⌋ 個乘積取模一次 |
+| ≥ 2^31 | — | 不修正到 2^42，但 scheme 不能用這種 Q（`LazyReducer` 只到 2^31） | — | 不可 | 不可（`LazyReducer` 只到 2^31） |
+
+- 這一步實際跑的只有兩個 NTT 欄：`avx512` 在 Q ≥ 204,522,253 時用 HEXL 的 NTT。`ifma` 在 `LazyReducer` 允許的範圍（Q < 2^31）一律用 IFMA52 engine。
+- 參照路徑（`helper.h` 的 `inner_product_lazy`、P2 的 K_0）在 Q ≥ 2^26 的上限，以及 `ACC_Q` 的檢查，是本節第二部分。
+
+**同一個 binary 上 A/B：**
+```bash
+cmake -S . -B build -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DSELECTED_FUNC=BOOTSTRAP \
+      -DBENCH_ITERS=5 && make -C build -j4
+for r in 1 2 3 4 5 6; do                       # 成對交錯：hexl, auto, hexl, auto, ...
+  NTRU_KERNELS=hexl taskset -c 2 ./build/ntru_bench | grep -E '^  kernels:|Amortized'
+  NTRU_KERNELS=auto taskset -c 2 ./build/ntru_bench | grep -E '^  kernels:|Amortized'
+done
+# 沒有 IFMA 的 CPU 的樣子：HEXL 和 kernel 都當成沒有 IFMA
+HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=hexl   ./build/ntru_bench   # HEXL 的 AVX512-DQ 路徑
+HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
+```
+- 一個 binary 就能比，不用重新編譯；每次執行的 `kernels:` 行寫出實際用的 back end。`ENABLE_PROFILE` 的 build 一樣可以這樣交錯，比較 transform 段（計數必須相同）。
+- `FIXED_SEED` 的 build 在每個 back end 的 `CIPHERTEXT_HASH` 都必須相同；整個矩陣用 `scripts/bitid.sh check GOLDEN --env 'NTRU_KERNELS=...'`。
+- 計時的規則照 plan 6.3：固定 core、成對交錯、只比成對的比值；開發 VM 的數字只是這台 VM 的 [M]。預期（design_kernels 4.4 的微基準 [M]，in situ 還沒量）：IFMA52 engine 的 forward ×0.87–0.90、inverse ×0.88–0.91（對 HEXL 的 IFMA 路徑）；U32 engine 對 HEXL 關掉 IFMA 的路徑 ×0.61–0.64；transform 段 ×0.87–0.91，bootstrap ×0.93–0.95 [Mod]。
+
+**為什麼 `KERNELS` 預設仍是 `HEXL`：**
+- 新的 back end 逐位元相同，但速度的依據只有開發 VM 上的原型 [M]。論文機器 c8a.xlarge 是 Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]。
+- 使用者在 c8a 上的關卡 G-K0（plan 8.2：原型的 `build_and_run.sh`，n=2048 L5 的 in situ C/A ≤ 0.85）還沒有跑。要不要把預設改成 `AUTO` 是使用者的決定（plan 8.3 第 1 點），在下一步的乘加和 c8a 的量測之後。
+- 預設不變，所以沒有選項的 build 和 40678cc 走同樣的程式路徑。要用新的 kernel：編譯時 `-DKERNELS=AUTO`，或執行時 `NTRU_KERNELS=auto`。
+
+**驗證（這一部分，開發機）[M]：**
+- TEST（全部群組）：n=2048 VAR8 P2 序列 build，`NTRU_KERNELS` 沒設（`KERNELS=HEXL`）、`hexl`、`auto`（→ ifma）、`avx512`、`scalar`，以及 `HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`（→ avx512），各 132 項全部通過；n=2048 VAR8 P0（沒有 `ENABLE_P2`）在 `auto` 下 132 項；`THREADS=4` 的 n=2048 VAR8 P2 在 `OMP_NUM_THREADS=4 NTRU_KERNELS=auto` 下 137 項，全部通過。`[boot]`、`[p2]`、`[threads]` 等群組拿被測的程式和直接呼叫 HEXL 的參照實作逐位元比，所以在 `auto`、`avx512` 下也證明了 engine 接進 bootstrap（每一層、每一列、finalize，`THREADS=4` 時也在真的 team 上）之後仍逐位元相同。
+- `[kern-ntt]`：兩個 engine 在列出的每個 Q 都是 0 個不一致；模型和 engine 的 RAW forward、inverse 逐位元相同，兩邊的 inverse 規劃也相同。觀察到的最大值：forward 的原始輸出 17.0–18.7 Q（上限 21 Q），forward 的被乘數 15.7–17.0 Q（上限 19 Q），U32 inverse 的被乘數 2^28.9–2^31.4（上限 2^32）。
+- 逐位元（`scripts/bitid.sh check S2_40678cc.txt --quick`）：預設 build 10 組 PASS，沒有改變、缺少或新增的行；同一個 build 目錄加 `--env 'NTRU_KERNELS=auto'`（紀錄：`kernels=ifma in 10 runs`）、`--env 'NTRU_KERNELS=avx512'`（`kernels=avx512 in 10 runs`），以及 `--cmake '-DKERNELS=AUTO'` 的 build，也都 10 組 PASS，每一行都相同。
+- 整份報表和 40678cc 比（`FIXED_SEED=7`；n=2048 VAR8 P2、論文參數 P0、升高模數的 preset，BOOTSTRAP 和 FAILURE_PROBABILITY）：原有的每一行都按順序保留，只多出 `kernels:` 一行；BOOTSTRAP 另外只有計時的數字不同。
+- 其他 build：LEGACY（`NTRU_KERNELS=auto`：`kernels:` 行註明沒有用到 kernel，密文雜湊和 golden 相同）；native n=1024（沒有 `kernels:` 行）；`ENABLE_PROFILE`（`hexl` 和 `auto` 的 transform、乘加、分解次數表完全相同。profile 報表另外印一行這次執行用的 engine 的 NTT 微基準，並把 HEXL NTT 那一行的緩衝區改成 64-byte 對齊，和 bootstrap 的工作區一樣，兩行才能比）；編譯器不接受 `-mavx512ifma` 的 build（用 cache 裡的檢查結果模擬：只編 scalar 和 avx512 的 TU；`KERNELS=AUTO` 選 avx512 並寫出原因，密文雜湊相同，`NTRU_KERNELS=ifma` exit 1）。`-Wall -Wextra`：新的程式沒有警告。
+- critique F3 的 build（`-DACC_Q=108986369 -DACC_WIDTHS=7,7,7,6 -DAUT_WIDTHS=7,7,7,6`）：`[kern-ntt]`、`[kern-red]` 在 `hexl`、`auto`、`avx512` 下各 25 項全部通過；plan 寫出 MAC IFMA52 不可（Q² ≥ 2^52）、MAC U32 可（K·D ≤ 388）、U32 inverse 2 次。其他群組停在 `[lazy]` 的 `inner_product_lazy: modulus must be below 2^26`：這是本節第二部分要放寬的上限。
+- `scripts/check_isa.sh`：PASS（scalar 0 個 zmm、0 個 vpmadd52；avx512 0 個 vpmadd52；ifma 170 個 vpmadd52；三個 kernel TU 都沒有 weak／COMDAT 符號）。在 repository 外的副本裡故意改壞：scalar TU 用 AVX-512 編、avx512 TU 的表指向 IFMA52 engine、scalar TU 用 `std::vector`，三種都被報出，exit 1。
+- 測試抓不抓得到錯（在 repository 外的副本裡，一次改壞一處，`NTRU_TESTS=kern-ntt`）：forward 用了相鄰組的 twiddle，18 項中 14 項失敗；CANON 少了最後的 Barrett，14 項失敗；規劃器把 inverse 的 reduction 放晚一個 stage，6 項失敗（每個有 reduction 的 U32 情況，加上規劃的比對）。最後這個在基底向量上不會出錯（值不夠大，不會溢位），抓到它的是隨機和極端的輸入，以及和模型規劃的比對。
+- CMake：`KERNELS=FOO`、`KERNELS=auto`（小寫）報錯；`KERNELS=IFMA` 而編譯器不接受 IFMA、`KERNELS=AVX512` 而不接受 AVX-512 VL（都用 cache 裡的檢查結果模擬）報錯；`KERNELS=AUTO` 配 `LEGACY_BOOTSTRAP` 警告；同一個 build 目錄重跑 cmake 不帶 `KERNELS` 就回到 `HEXL`（cache 裡沒有 `KERNELS`）。
+- 這一部分沒有計時；速度在之後的計時階段量（plan 6.3）。
+
+
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
 | 測試 | 內容 |
@@ -663,11 +775,13 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
 | `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
 | `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（23,256 個 plan 的不變量，含有空 owner 的 2n/A 和 4096 個 owner，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同；T2、T4、T5 的每個情況先在新的 context、再在工作列都填上舊值的同一個 context 上各跑一次。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；`ep_ntt` 拿到 15 位的 gadget 時把執行緒 0 的 digit 列配置到夠用、結果等於直接分解的，digit 列放不下 gadget 的工作區被拒絕；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
+| `[kern-ntt]` | R4-2，每個 TEST build 都跑，測硬體能跑的每個 engine（和 `NTRU_KERNELS`、`HEXL_DISABLE_*` 無關；第 3 節 R4-2）：IFMA52 和 U32 engine 在 Q = 925,697、5,308,417、11,778,049、25,417,729、108,986,369、203,274,241、這個 build 的 Q，以及 536,881,153（2^29，只有 IFMA52；U32 必須拒絕）。每個 Q：全部 2N 個基底向量 ×｛1, Q−1｝、全部 Q−1、交錯、150 個隨機和 150 個小的有號 digit，forward CANON 和 inverse 等於 HEXL `ComputeForward`／`ComputeInverse(., ., 1, 1)`，TWO_Q／RAW ≡ HEXL mod Q 且 < 2Q／21Q，in place 和 out of place、對齊和沒對齊的列都相同。另寫一個 engine 的模型（照設計寫，有自己的 reduction 規劃器），它的 RAW forward 和 inverse 和 engine 逐位元相同，每個 stage 看到的最大值都在規劃器的上限以內，兩邊的 reduction 規劃也相同。上限在邊界上的判斷（21Q < 2^32 在 204,522,252／204,522,253，19Q < 2^32、21Q < 2^52 同樣）、IFMA52 拒絕 19Q < 2^52 ≤ 21Q 的質數、N = 512 被拒絕、U32 的 inverse 在 Q > 2^30 無法規劃；dispatcher：`auto` 的選擇、`HEXL_DISABLE_*`、指定不能用的 back end 丟 `kern::Unavailable` 並寫出原因、上限不成立時改用 HEXL 並寫出不等式；scheme：`gen_sk_key()` 之後 `set_kernels()` 被拒絕，每個可用的 back end 的 `decompose_ntt_to` 給出和 `hexl` 相同的 digit 列 |
+| `[kern-red]` | R4-2：Split52、DoubleMullo 和 scalar 的取模，在每個 preset 的 Q、108,986,369、203,274,241 和這個 build 的 Q：邊界值（0、Q−1、Q、2^51 ± 1、2^52 ± 1、2^62 − 1）、kQ ± 2（k 從 1 到 ⌊(2^62−1)/Q⌋ 的頭尾各 4,096 個、2 的冪次和相鄰的值、10 萬個隨機的 k）和 4M 個 < 2^62 的隨機值都等於 x mod Q（Split52 另外到 2^63），也測 in place 和不是 8 的倍數的長度；以及三種取模對 Q 的限制在邊界上的判斷 |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
 
-R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。
+R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。R4-2 的 `[kern-ntt]` 在每個 build 加 18 項（這個 build 的 Q 不在列出的 Q 裡時多一項；CPU 沒有 IFMA 或沒有 AVX-512 時，那個 engine 的項目略過）、`[kern-red]` 加 7 項（同樣，這個 build 的 Q 不在列出的 Q 裡時多一項）：n=2048 VAR8 P2 序列 build 共 132 個，`THREADS=4` 的 build 137 個。兩個群組排在 `[threads]` 之後，不抽亂數（只用測試自己的產生器），所以其他群組的金鑰不變；TEST 開頭多一行 `kernels:`。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；

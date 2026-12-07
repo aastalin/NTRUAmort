@@ -255,9 +255,44 @@ scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 
 - `LEGACY_BOOTSTRAP` 的設定在 `THREADS` build 裡只有最後的 external key switch 用多執行緒，cmake 會印警告；它的紀錄一樣要每一行相同。
 - `BENCH_THREADS`（一個 process 裡輪流對幾個執行緒數計時）不在矩陣裡：它只印計時和一行 `ciphertexts identical across thread counts`，不產生 `BITID` 行。
 
+### Kernel back end 的檢查（R4-2）
+
+每個 kernel back end（`docs/IMPROVEMENTS.md` 第 3 節 R4-2）的輸出都和 `hexl` 逐位元相同，也沒有任何 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 行和 back end 有關，所以換一個 back end 的執行直接拿同一份 golden 檔比對，每一行都必須相同（沒有改變、缺少的行；和沒有選項的同一份程式比，也不應該有新增的行）：
+
+```sh
+G=/home/user/builds/golden/S2_40678cc.txt     # 40678cc 的紀錄（序列 build）
+scripts/bitid.sh check $G --full --env 'NTRU_KERNELS=auto' --build /path/b_new
+scripts/bitid.sh check $G --full --env 'NTRU_KERNELS=avx512' --build /path/b_new
+scripts/bitid.sh check $G --quick --env 'HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto' --build /path/b_new
+scripts/bitid.sh check $G --quick --cmake '-DKERNELS=AUTO' --build /path/b_auto
+scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 NTRU_KERNELS=auto' --build /path/b_thr
+```
+
+- `NTRU_KERNELS`（`hexl`、`scalar`、`avx512`、`ifma`、`auto`）在執行時選 back end，`--env` 不同時可以共用同一個 `--build`（make 不會重新編譯）；`--cmake '-DKERNELS=...'` 改變 build 的預設，要另一個 build 目錄。
+- 每次執行的報表有一行 `kernels:`，第一個字是實際用的 back end。紀錄裡每個設定、每個函式多一行註解 `# kernels <名稱> <函式> <back end>`（沒有這一行的舊版本、或執行失敗時是 `?`），`record`／`check` 最後印出每種 back end 各有幾次執行，例如 `kernels of the runs (from their kernels: report lines): kernels=avx512 in 51 runs`，用來確認真的用了那個 back end（`auto` 會印出它選到的，例如 `kernels=ifma`，`HEXL_DISABLE_AVX512IFMA=1` 時是 `kernels=avx512`）。這幾行是註解，不參與比對；比 R4-2 舊的紀錄印 `not recorded`。
+- 指定一個 CPU 沒有的 back end（或被 `HEXL_DISABLE_*` 停用的）時，每次執行都 exit 1，`check` 會把這些設定列為失敗：不會偷偷換成別的 back end。
+- `LEGACY_BOOTSTRAP` 的設定也印出解析出的 back end，但原本的 blind rotation 不用 kernel（報表那一行最後註明）；它的紀錄一樣要每一行相同。
+
 ### 程式這邊對應的部分
 
 - `-DFIXED_SEED=s`（cmake，非負整數，預設不設）：程式裡每個取樣器第一次使用時建立自己的亂數產生器；第 k 個建立的用 `seed_seq{s, k}` 初始化（`include/Util.h` 的 `make_seeded_rng()`）。整個執行過程（金鑰、密文、雜訊）因此可以重現。cmake 會出 warning，BOOTSTRAP 和 FAILURE_PROBABILITY 的報表也會印一行紅字：**只能用來做比對，絕不能用來產生真正的金鑰**。沒有設定時，程式和原本完全相同（256 bit 的 `random_device` 種子）。
 - `CIPHERTEXT_HASH <16 位十六進位>`：BOOTSTRAP 在計時迴圈之後，對 bootstrap 輸出的 n 個係數依序做雜湊。`FAILURE_HASH`：同一個雜湊函式依序套用到 FAILURE_PROBABILITY 每一次試驗的輸出（所有金鑰組，依試驗順序）。兩行在每個 build 都會印出。
 - `BITID <名稱> <值>`：執行結束時一起印出，一行一個值，浮點數用 `%.17g`（可以逐位元還原）。包括 `param.*`（R4-1 起含 `param.q_ks`，key switch 的模數）、`gadget.*`、`blind_rotation.*`、`size.*`（位元組）、`model.*`（各 E 項、σ、log2 p_fail）、`two_key.*`、`lut.*`、`claim.*`、`ks.*`（R4-1，只在升高模式：Q′、Q′ 上的 gadget、KSK、E_ms1／E_ms2 和兩個 E_ks 項）、`sec.*`、`ciphertext_hash`、`verification`，以及 FAILURE_PROBABILITY 的 `failure_hash`、`fail.*`（每組金鑰和合併的 count、mean、rms、max，失敗數、r、SE、由實測 RMS 算出的 p_fail）、`probe.*`（每個 probe 的每組金鑰和合併統計）。人看的報表內容不變，只是多了這些行。
-- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
+- `NTRU_TESTS=<tag>[,<tag>...]`（執行 TEST 時的環境變數）：只跑列出的測試群組（`ntt`、`decomp`、`gadget`、`p1`、`lazy`、`ep`、`extKS`、`boot`、`p2`、`lut`、`twokey`、`ksraise`（R4-1）、`threads`（R4-5）、`kern-ntt`、`kern-red`（R4-2）、`seed`，不分大小寫）；最後印出被略過的群組。名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2，不會產生金鑰；一個檢查都沒有執行時也是 exit 2，不會把「0 checks, 0 failed」當成通過。`[seed]` 只在 `FIXED_SEED` build 執行，檢查同一個 process 裡兩次產生的金鑰不同。
+
+## `check_isa.sh`：kernel TU 的指令集與 ODR 檢查（R4-2，T8）
+
+```sh
+scripts/check_isa.sh BUILD_DIR [--hexl LIBHEXL_A]
+```
+
+讀一個已經編好的 build 目錄（`ntru_bench`，以及 `ntru_kern`、`ntru_lib`、`ntru_bench` 的 object 檔），不會重新編譯。檢查：
+1. `kern::avx512` 和 `kern::scalar` 的每個函式（kernel 的 object 檔和 binary 裡）都沒有 `vpmadd52*` 指令：沒有 IFMA 的 AVX-512 CPU 要能跑它們。
+2. `kern::scalar` 的函式沒有用到 `zmm` 暫存器（可攜的路徑）。
+3. ODR：kernel TU 定義的 weak 或 COMDAT 符號，沒有一個也被這次連結的其他 TU（`ntru_lib`、`ntru_bench` 的 object 檔和 `libhexl.a`）定義。否則 linker 可能只保留其中一份，例如用 AVX-512 編出來的那份，再讓每個呼叫者都用它（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 的 ODR 規則）。
+
+另外確認檢查本身有看到東西：binary 裡要有 `kern::scalar`、`kern::avx512`（以及有編的話 `kern::ifma`）的函式，`kern::ifma` 的函式裡要有 `vpmadd52` 指令。函式依 mangled name 分類（`kern::scalar` 是 `_ZN4kern6scalar...`）。全部通過時 exit 0，有違反時印出函式或符號並 exit 1，參數或檔案有問題時 exit 2。
+
+- 需要 `objdump`、`readelf`、`c++filt`，以及看得懂 LTO object 的 `gcc-nm`（`ntru_lib` 用 `-flto` 編譯；可以用 `NM=...` 換）。
+- `libhexl.a` 預設從 `CMakeLists.txt` 的 `HEXL_DIR`（`/usr/local/`）找，`--hexl` 可以指定。
+- 輸出每個 kernel object 和 binary 裡各 namespace 的函式數、指令數、`vpmadd52` 和 `zmm` 的個數，以及每個 kernel TU 的 weak／COMDAT 符號數（現在都是 0：`include/kernels/impl.h` 的內容都在各 TU 自己的匿名 namespace 裡）。
