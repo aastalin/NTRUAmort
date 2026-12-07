@@ -1546,6 +1546,29 @@ inline void layer0(const AccRing& R, const uint64_t* in, uint64_t* out, const Po
     }
 }
 
+// the P0 sign step (R4-2, [p4b-bounds]): row k with a = scaled[k] != 0 becomes ACC NTT(X^a) + <g^-1(D), bsk>
+// with D = ACC (NTT(X^-a) - NTT(X^a)) mod Q (folded keys: digit row 0 is D itself); a row with a = 0 is
+// unchanged (the skip rule). Every sum in 128 bits, one % per output.
+inline void sign_step(const AccRing& R, const uint64_t* in, uint64_t* out, const Poly& scaled, const std::vector<Poly>& bsk)
+{
+    const uint64_t Qm = R.Q;
+    const size_t L = R.g->L;
+    std::vector<uint64_t> Drow(N), D, tmp, mp(N), mn(N);
+    for( size_t k=0; k<n; k++ ) {
+        const uint64_t* acc = in + k*N;
+        uint64_t* o = out + k*N;
+        if( scaled[k]==0 ) { std::copy(acc, acc + N, o); continue; }
+        R.tab->monomial_pair(mp.data(), mn.data(), scaled[k]);
+        for( size_t i=0; i<N; i++ ) Drow[i] = static_cast<uint64_t>(u128(acc[i])*((mn[i] + Qm - mp[i]) % Qm) % Qm);
+        digit_rows(R, Drow.data(), D, tmp);
+        for( size_t i=0; i<N; i++ ) {
+            u128 s = u128(acc[i])*mp[i];
+            for( size_t j=0; j<L; j++ ) s += u128(D[j*N + i])*bsk[j].get_ntt_data()[i];
+            o[i] = static_cast<uint64_t>(s % Qm);
+        }
+    }
+}
+
 // random rows mod Qm in the form of the keys (NTT values only); high: in the top sixteenth [Q - Q/16, Q),
 // which about doubles the sums of products with random operands (closer to the bounds' worst case)
 inline std::vector<Poly> random_rows(size_t rows, uint64_t Qm, std::mt19937_64& gen, bool high = false)
@@ -2393,9 +2416,10 @@ inline void test_kern_ntt(AmortizedScheme& scheme)
             try { e = std::make_unique<kern::AccNtt>(h, a); }
             catch( const kern::BoundError& ex ) { refused = ex.what(); }
             if( !e ) {
-                const std::string msg = std::string(kern::name(a)) + " Q=" + std::to_string(Qm) + ": refused, as 19Q < 2^"
+                // the refusal names the binding bound 21 Q < 2^beta (which 19 Q >= 2^beta implies), as the plan's verdict does
+                const std::string msg = std::string(kern::name(a)) + " Q=" + std::to_string(Qm) + ": refused, as 21Q < 2^"
                                       + std::to_string(bt) + " fails (" + refused + ")";
-                check(!expect && refused.find("19 Q < 2^" + std::to_string(bt) + " fails")!=std::string::npos, msg.c_str());
+                check(!expect && refused.find("21 Q < 2^" + std::to_string(bt) + " fails")!=std::string::npos, msg.c_str());
                 continue;
             }
             if( !expect ) { check(false, (std::string(kern::name(a)) + " Q=" + std::to_string(Qm) + ": accepted although a forward bound fails").c_str()); continue; }
@@ -2427,6 +2451,27 @@ inline void test_kern_ntt(AmortizedScheme& scheme)
             const bool t = throws_with([&] { kern::AccNtt e(h512, kern::Arith::U32); }, "N = 1024 only");
             ok &= t;
             seen += std::string("N=512 ") + (t ? "refused" : "NOT REFUSED AS EXPECTED") + "; ";
+        }
+        // an engine the hardware cannot run is refused when it is built (kern::Unavailable), not with a
+        // SIGILL at its first call: the caps of a CPU without IFMA, and of one without AVX-512 (for the
+        // kernel TUs this binary has); the engines of this CPU's caps are accepted
+        {
+            intel::hexl::NTT h8(N1, 25417729);
+            kern::Caps no_ifma = caps, no_avx512;
+            no_ifma.avx512ifma = false;
+            auto refused_hw = [&](kern::Arith a, const kern::Caps& c) {
+                try { kern::AccNtt e(h8, a, c); }
+                catch( const kern::Unavailable& ex ) { return std::string(ex.what()).find("the CPU or the OS cannot run it")!=std::string::npos; }
+                catch( const std::exception& ) { return false; }
+                return false;
+            };
+            bool t = true;
+            if( caps.built_ifma ) t &= refused_hw(kern::Arith::IFMA52, no_ifma) && refused_hw(kern::Arith::IFMA52, no_avx512);
+            if( caps.built_avx512 ) t &= refused_hw(kern::Arith::U32, no_avx512);
+            if( run_u32 ) t &= !throws_with([&] { kern::AccNtt e(h8, kern::Arith::U32, no_ifma); }, "");
+            if( run_ifma ) t &= !throws_with([&] { kern::AccNtt e(h8, kern::Arith::IFMA52); }, "");
+            ok &= t;
+            seen += std::string("engines without the hardware (caps without IFMA / AVX-512) ") + (t ? "refused" : "NOT REFUSED AS EXPECTED") + "; ";
         }
         const kern::InvPlan p30 = kern::plan_inverse((uint64_t(1) << 30) + 1, 32), p29 = kern::plan_inverse((uint64_t(1) << 30) - 1, 32);
         ok &= !p30.ok && p30.refused.find("2 c Q < 2^32")!=std::string::npos && p29.ok;
@@ -2467,7 +2512,7 @@ inline void test_kern_ntt(AmortizedScheme& scheme)
         const kern::Plan pn = kern::make_plan(kern::Backend::IFMA, "test", all, 25417729, 2048, sh);
         const kern::Plan pi = kern::make_plan(kern::Backend::IFMA, "test", all, 25417729, N1, sh);
         const kern::Plan ph = kern::make_plan(kern::Backend::HEXL, "test", all, 25417729, N1, sh);
-        ok &= pq.resolved==kern::Backend::AVX512 && pq.ntt==kern::NttEngine::HEXL && pq.ntt_note.find("19 Q < 2^32 fails")!=std::string::npos;
+        ok &= pq.resolved==kern::Backend::AVX512 && pq.ntt==kern::NttEngine::HEXL && pq.ntt_note.find("21 Q < 2^32 fails")!=std::string::npos;
         ok &= pn.ntt==kern::NttEngine::HEXL && pn.ntt_note.find("N = 2048")!=std::string::npos;
         ok &= pi.ntt==kern::NttEngine::IFMA52 && ph.ntt==kern::NttEngine::HEXL && pi.fwd==kern::FwdMode::CANON;
         ok &= pi.line().rfind("ifma (requested ifma by test)", 0)==0;
@@ -2710,12 +2755,14 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
         auto unred = [&](size_t L) { return u128(Qm) + u128(3)*L*Qm*Qm + u128(3)*L*q2 < kTwo62; };
         t.Ld = pbt::last_true(1024, [&](size_t L) { return kb::derived_k0_unreduced_ok(L, Qm); });
         ok &= t.Ld>=1 ? unred(t.Ld) && !unred(t.Ld + 1) && !kb::derived_k0_unreduced_ok(t.Ld + 1, Qm) : !unred(1);
-        // the plan follows the bounds: in place below 4 sources per reduction, refused at 0, reduced derivation past Ld
-        for( size_t L : { size_t(1), t.L4, t.L4 + 1, t.L1, t.L1 + 1, t.Ld, t.Ld + 1 } ) {
+        // the plan follows the bounds: in place below 4 sources per reduction, refused at 0, reduced derivation past
+        // Ld; a layer body with K = 8 one-hot keys (critique F12(c)) reduces in place below 8 (L8 + 1: 4 <= spr < 8)
+        const size_t L8 = pbt::last_true(1024, [&](size_t L) { return kb::src_per_reduce(L, Qm)>=8; });
+        for( size_t L : { size_t(1), t.L4, t.L4 + 1, t.L1, t.L1 + 1, t.Ld, t.Ld + 1, L8, L8 + 1 } ) {
             if( L==0 ) continue;
             const kern::RefPlan p = kern::plan_reference(Qm, L, L, 4);
-            ok &= p.spr==kb::src_per_reduce(L, Qm) && p.in_place(false)==(p.spr<4) && p.derived_unreduced==(L<=t.Ld)
-                  && p.in_place(true)==(!p.derived_unreduced && p.spr<4)
+            ok &= p.spr==kb::src_per_reduce(L, Qm) && p.in_place(false, 4)==(p.spr<4) && p.derived_unreduced==(L<=t.Ld)
+                  && p.in_place(true, 4)==(!p.derived_unreduced && p.spr<4) && p.in_place(false, 8)==(p.spr<8)
                   && kern::ref_refusal(p, kern::RefStage::P2_MIDDLE_STORED).empty()==(p.spr>=1)
                   && kern::ref_refusal(p, kern::RefStage::P2_MIDDLE_DERIVED).empty()==(p.derived_unreduced || p.spr>=1)
                   && (!p.derived_unreduced || p.k3==static_cast<uint64_t>(u128(3)*L*Qm*Qm));
@@ -2761,7 +2808,9 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
     }
 
     // ---- (2) inner_product_lazy on both sides of its boundary, against the term-by-term mul_mod_u64 sums: all
-    // operands Q-1 (the largest sums) and random ones, with and without an addend, in place (out = a[0])
+    // operands Q-1 (the largest sums) and random ones, with and without an addend, and in place: out over a[0],
+    // over a[L-1] (the P0 sign step's extra product ACC NTT(X^a) with out = ACC, which the chunked loop reads in
+    // its last chunk: reviewer finding R-R1), over a middle operand and over the addend
     for( size_t qi=0; qi<Qs.size(); qi++ ) {
         const uint64_t Qm = Qs[qi], T = th[qi].T;
         const helper::LazyReducer red(Qm);
@@ -2774,29 +2823,40 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
         std::vector<uint64_t> A(Lmax*len), B(Lmax*len), add(len), out(len), expect(len);
         std::vector<const uint64_t*> a(Lmax), b(Lmax);
         bool ok = true;
-        std::string paths;
+        std::string paths, bad;
+        static const char* const kUse[] = { "out", "out+add", "out=a[0]", "out=a[L-1]", "out=a[L/2]", "out=add" };
         for( size_t L : Ls ) {
             for( int pat=0; pat<2; pat++ ) {
                 for( auto& x : A ) x = pat==0 ? Qm - 1 : gen() % Qm;
                 for( auto& x : B ) x = pat==0 ? Qm - 1 : gen() % Qm;
                 for( auto& x : add ) x = pat==0 ? Qm - 1 : gen() % Qm;
                 for( size_t j=0; j<L; j++ ) { a[j] = A.data() + j*len; b[j] = B.data() + j*len; }
-                for( int use_add=0; use_add<3; use_add++ ) {   // none, an addend, in place over a[0]
+                for( int use=0; use<6; use++ ) {
+                    const bool with_add = use==1 || use==5;
                     for( size_t k=0; k<len; k++ ) {
-                        uint64_t e = use_add==1 ? add[k] : 0;
+                        uint64_t e = with_add ? add[k] : 0;
                         for( size_t j=0; j<L; j++ ) e = (e + mul_mod_u64(A[j*len + k], B[j*len + k], Qm)) % Qm;
                         expect[k] = e;
                     }
-                    if( use_add==2 ) {
-                        std::vector<uint64_t> a0(A.begin(), A.begin() + len);
-                        a[0] = a0.data();
-                        helper::inner_product_lazy(a0.data(), a.data(), b.data(), L, nullptr, len, red);
-                        ok &= a0==expect;
-                        a[0] = A.data();
+                    bool same;
+                    if( use<2 ) {
+                        helper::inner_product_lazy(out.data(), a.data(), b.data(), L, with_add ? add.data() : nullptr, len, red);
+                        same = out==expect;
+                    } else if( use<5 ) {
+                        // out is a copy of operand row j, passed as that operand too
+                        const size_t j = use==2 ? 0 : use==3 ? L - 1 : L/2;
+                        std::vector<uint64_t> io(A.begin() + j*len, A.begin() + (j + 1)*len);
+                        a[j] = io.data();
+                        helper::inner_product_lazy(io.data(), a.data(), b.data(), L, nullptr, len, red);
+                        same = io==expect;
+                        a[j] = A.data() + j*len;
                     } else {
-                        helper::inner_product_lazy(out.data(), a.data(), b.data(), L, use_add==1 ? add.data() : nullptr, len, red);
-                        ok &= out==expect;
+                        std::vector<uint64_t> io(add);
+                        helper::inner_product_lazy(io.data(), a.data(), b.data(), L, io.data(), len, red);
+                        same = io==expect;
                     }
+                    ok &= same;
+                    if( !same ) bad += " L=" + std::to_string(L) + " " + kUse[use] + (pat==0 ? " (all Q-1)" : " (random)");
                 }
             }
             const uint64_t c = helper::ip_lazy_chunk(L, Qm);
@@ -2804,7 +2864,8 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
             paths += (paths.empty() ? "" : ", ") + std::string("L=") + std::to_string(L) + (c ? " chunked" : " once");
         }
         const std::string msg = "Q=" + std::to_string(Qm) + ": inner_product_lazy == term-by-term mul_mod_u64 sums (all Q-1 and random "
-                                "operands, with and without an addend, in place; at L = 4T+8 one reduction would wrap 2^64): " + paths;
+                                "operands, with and without an addend, in place over a[0], a[L-1] (the sign step), a middle operand and "
+                                "the addend; at L = 4T+8 one reduction would wrap 2^64): " + paths + (bad.empty() ? "" : "; WRONG:" + bad);
         check(ok, msg.c_str());
     }
 
@@ -2868,7 +2929,7 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
                             // where the plan does not reduce a seam's two partial sums first, the fix-up adds them
                             // unreduced: head + its predecessor's tail must be below 2^62 too (seam rows as
                             // AmortizedScheme::seam_row lays them out: slot, head/tail, row u of K-1 = 3)
-                            if( !Re.ref.in_place(derived==1) && !ctx.plans.empty() ) {
+                            if( !Re.ref.in_place(derived==1, 4) && !ctx.plans.empty() ) {
                                 const par::LayerPlan& pl = ctx.plans.back();
                                 auto seam = [&](const par::Piece& pc, bool tail, size_t u) {
                                     return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*3 + u)*N;
@@ -2892,7 +2953,7 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
                 const kern::RefPlan& p = R.ref;
                 seen += (seen.empty() ? "" : "; ") + std::string("L=") + std::to_string(L) + (derived ? " derived " : " stored ")
                       + (derived && p.derived_unreduced ? "unreduced" : derived ? "reduced" : "")
-                      + (p.in_place(derived==1) ? std::string(derived ? ", " : "") + "in place every " + std::to_string(p.spr)
+                      + (p.in_place(derived==1, 4) ? std::string(derived ? ", " : "") + "in place every " + std::to_string(p.spr)
                                                 : std::string(derived ? "" : "once"))
                       + (same && below ? "" : " FAILED");
             }
@@ -2926,6 +2987,77 @@ inline void test_p4b_bounds(AmortizedScheme& scheme)
                                 + (run_u32 && kb::fwd_final_ok(Qm, 32) ? " + U32" : "") + " engines: memcmp-equal to the term-by-term "
                                 "model, every workspace and seam row left below 2^62: " + seen + (refused.empty() ? "" : "; " + refused);
         check(ok, msg.c_str());
+    }
+
+    // ---- (3b) the P0 sign step of this scheme's code at a ring (reviewer finding R-R1): its inner product has L + 1
+    // terms, the last one ACC NTT(X^a) with out = ACC. At 872132609 (T = 6) L = 5 reduces once, L = 6 and 15 take
+    // the chunked loop; at 1416849409 (2^30.4, T = 2; layer 0 is refused there, the sign step is not) every L >= 2
+    // is chunked; at the largest prime = 1 mod 2048 with (Q-1)(2Q-1) < 2^62 the step runs, at the next one it is
+    // refused before any row is computed. Owners 1, 7 reversed, n/A (and a real team of 4), fresh and stale rows,
+    // HEXL's NTT and the IFMA52 engine (U32 refuses these moduli), accumulators in the top sixteenth of [0, Q),
+    // some zero exponents (the skip rule), against the term-by-term model.
+    {
+        const uint64_t Q304 = kt::ntt_prime_from(static_cast<uint64_t>(std::ldexp(std::pow(2.0, 0.4), 30)));
+        uint64_t Qsign = (uint64_t(1518500250)/2048)*2048 + 1;   // the largest prime = 1 mod 2048 the sign step takes
+        while( !intel::hexl::IsPrime(Qsign) ) Qsign -= 2048;
+        const uint64_t Qover = kt::ntt_prime_from(Qsign + 1);     // the next one
+        Poly sc(n, q);
+        {
+            std::mt19937_64 g0(0x51e9);
+            for( size_t s=0; s<n; s++ ) sc[s] = (s % 97==5) ? 0 : g0() % (2*N);
+        }
+        struct SignCase { uint64_t Qm; std::vector<size_t> Ls; };
+        const std::vector<SignCase> scs = { { Qs[3], { 5, 6, 15 } }, { Q304, { 2, 15 } }, { Qsign, { 2 } } };
+        for( const auto& sc0 : scs ) {
+            const uint64_t Qm = sc0.Qm;
+            std::mt19937_64 gen(Qm ^ 0x5197);
+            for( auto& x : src ) x = Qm - 1 - gen() % (Qm/16);
+            bool ok = kb::sign_step_ok(Qm);
+            std::string seen;
+            for( size_t L : sc0.Ls ) {
+                pbt::TestRing tr(Qm, L);
+                std::vector<std::unique_ptr<kern::AccNtt>> engines;
+                if( run_ifma ) engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::IFMA52));
+                if( run_u32 && kb::fwd_final_ok(Qm, 32) ) engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::U32));
+                const AccRing R = tr.ring(nullptr);
+                const auto bsk = lm::random_rows(L, Qm, gen, true);
+                lm::sign_step(R, src.data(), ref.data(), sc, bsk);
+                bool same = true;
+                auto run = [&](const AccRing& Re, const ThreadCase& c) {
+                    BootContext ctx;
+                    apply_case(ctx, c);
+                    same &= !fresh_then_stale(ctx, [&](bool) {
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        scheme.sign_rotate_ntt(Re, ctx, work.data(), sc, bsk);
+                        return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    });
+                };
+                for( const auto& c : cases ) run(R, c);
+                for( const auto& e : engines ) run(tr.ring(e.get()), cases[1]);
+                ok &= same;
+                const uint64_t chunk = helper::ip_lazy_chunk(L + 1, Qm);
+                seen += (seen.empty() ? "" : ", ") + std::string("L=") + std::to_string(L)
+                      + (chunk ? " chunked (a reduction every " + std::to_string(chunk) + " products)" : std::string(" once"))
+                      + (same ? "" : " FAILED");
+            }
+            std::string msg = "Q=" + std::to_string(Qm) + ": the P0 sign step at a ring of this modulus (L + 1 products, out = ACC = the "
+                              "last operand), owners 1, 7 reversed, " + std::to_string(n/A1) + (par::threads_enabled() ? " (and on a real team of 4)" : "")
+                            + ", fresh and stale, HEXL" + (run_ifma ? " + IFMA52" : "") + ": memcmp-equal to the term-by-term model: " + seen;
+            if( Qm==Qsign ) {
+                // one prime further the step is refused, with the violated inequality, before any row is computed
+                pbt::TestRing tr(Qover, 2);
+                const AccRing R = tr.ring(nullptr);
+                const auto bsk = lm::random_rows(2, Qover, gen);
+                BootContext ctx;
+                std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                const bool refused = throws_with([&] { scheme.sign_rotate_ntt(R, ctx, work.data(), sc, bsk); }, "(Q-1)(2Q-1) < 2^62 fails");
+                const bool untouched = std::memcmp(work.data(), src.data(), n*N*sizeof(uint64_t))==0;
+                ok &= !kb::sign_step_ok(Qover) && refused && untouched;
+                msg += "; the largest such prime with (Q-1)(2Q-1) < 2^62; at the next one, " + std::to_string(Qover) + ", the step is "
+                     + (refused && untouched ? "refused before any row is computed" : "NOT REFUSED AS EXPECTED");
+            }
+            check(ok, msg.c_str());
+        }
     }
 
     // ---- (4) up to 2^30.4: LazyReducer, mul_u32, the modulus switch, HEXL's NTT

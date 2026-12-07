@@ -668,6 +668,25 @@ void AmortizedScheme::check_acc_config(const helper::Gadget& g) const
     helper::gadget_decompose_raw_check(g);
 }
 
+// R4-2: the checks of a stage at a ring (the P2 layers, the sign step), before any row is computed (rule
+// R6): the ring is consistent (its tables, engines, reducer and plan are for its modulus and gadget), the
+// gadget fits the kernels' operand arrays and the decomposition, and one product fits the reducer
+// (kern::ref_refusal). For the scheme's ring these are check_acc_config(gadget_Q)'s checks.
+void AmortizedScheme::check_ring(const AccRing& ring, const char* who)
+{
+    const std::string at = std::string(who) + ": ";
+    if( !ring.g || !ring.tab || !ring.hexl ) throw std::logic_error(at + "the ring has no gadget, NTT tables or HEXL engine");
+    if( ring.red.mod!=ring.Q || ring.tab->Q!=ring.Q || ring.hexl->GetModulus()!=ring.Q || ring.hexl->GetDegree()!=N
+        || (ring.eng && ring.eng->modulus()!=ring.Q) || ring.ref.Q!=ring.Q || ring.ref.L!=ring.g->L ) {
+        throw std::logic_error(at + "the ring's reducer, tables, engines or plan are not for its modulus " + std::to_string(ring.Q)
+                               + " and gadget of " + std::to_string(ring.g->L) + " digits");
+    }
+    if( ring.g->L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
+    const std::string ip = kern::ref_refusal(ring.ref, kern::RefStage::INNER_PRODUCT);
+    if( !ip.empty() ) throw std::runtime_error(ip);
+    helper::gadget_decompose_raw_check(*ring.g);
+}
+
 AccRing AmortizedScheme::acc_ring() const
 {
     AccRing r;
@@ -681,18 +700,19 @@ AccRing AmortizedScheme::acc_ring() const
     return r;
 }
 
-// Every thread's accumulator-ring rows: N words each, and the digit rows 1..L-1 of the longest of
-// gadget_Q, gadget_aut (a scheme before gen_gadget_matrix() has none) and, when L_other > 0, the
-// gadget of L_other digits a caller of the public wrappers passes. Sizes only grow.
-void AmortizedScheme::prepare_ws(BootContext& ctx, size_t L_other) const
+// Every thread's accumulator-ring rows: N words each, and the forward digit rows (g.fwd(): rows 1..L-1
+// of an exact gadget, the rows decompose_ntt_to writes) of the longest of gadget_Q, gadget_aut (a
+// scheme before gen_gadget_matrix() has none) and, when given, the gadget `other` (a caller of the
+// public wrappers, or a ring). Sizes only grow.
+void AmortizedScheme::prepare_ws(BootContext& ctx, const helper::Gadget* other) const
 {
     const size_t T = static_cast<size_t>(ctx.team());
     if( ctx.ws.size()<T ) ctx.ws.resize(T);
     if( ctx.err.size()<T ) ctx.err.resize(T);
-    const size_t L = std::max<size_t>({ gadget_Q.L, gadget_aut.L, L_other, size_t(1) });
+    const size_t rows = std::max<size_t>({ gadget_Q.fwd(), gadget_aut.fwd(), other ? other->fwd() : size_t(0) });
     for( auto& w : ctx.ws ) {
         for( auto* v : { &w.coeff, &w.t, &w.D, &w.m, &w.R, &w.KS } ) if( v->size()<N ) v->resize(N);
-        if( w.dig.size()<(L-1)*N ) w.dig.resize((L-1)*N);
+        if( w.dig.size()<rows*N ) w.dig.resize(rows*N);
     }
 }
 
@@ -729,7 +749,7 @@ void AmortizedScheme::prepare_context(BootContext& ctx)
     prepare_ws(ctx);
 #if defined(BLIND_ROTATION_P2)
     if( has_p2_keys() ) {
-        prepare_p2_ws(ctx, 4, gadget_Q.L);
+        prepare_p2_ws(ctx, 4, gadget_Q);
         p2_plans(ctx);   // sizes the seam rows of every layer
         prepare_arrays(ctx, p2_has_last());
     }
@@ -1171,8 +1191,8 @@ void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const he
     const size_t L = g.L;
     // the rows are sized before (prepare_ws(): for gadget_Q and gadget_aut, and the wrappers for their
     // g); a gadget they do not fit is refused here instead of written past (inside a region the
-    // exception is rethrown after it, rule R6)
-    if( L==0 || w.dig.size()<(L-1)*N || w.coeff.size()<N || w.t.size()<N ) {
+    // exception is rethrown after it, rule R6). decompose_ntt_to writes g.fwd() digit rows.
+    if( L==0 || w.dig.size()<g.fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
         throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                  + " digits (size them with prepare_ws())");
     }
@@ -1201,23 +1221,54 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
     }
 }
 
+// R4-2: ep_ntt(w, ...) at a ring: the same calls, with the ring's gadget, its decomposition engines
+// (decompose_ring) and its reducer; for the scheme's ring (acc_ring()) exactly ep_ntt(w, ..., gadget_Q, ...)
+void AmortizedScheme::ep_ring(const AccRing& ring, ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key,
+                              const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b)
+{
+#ifdef ENABLE_PROFILE
+    ++ep_count;
+#endif
+    const size_t L = ring.g->L;
+    decompose_ring(ring, w, d_hat);
+    {
+        PROF_SEG(prof::SEG_MAC);
+        if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
+        const uint64_t* a[helper::kMaxTerms];
+        const uint64_t* b[helper::kMaxTerms];
+        size_t t = 0;
+        a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
+        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
+        PROF_COUNT_MAC(ring.Q, t);   // the extra X^a * ACC term of the sign step included
+        helper::inner_product_lazy(out, a, b, t, add, N, ring.red);
+    }
+}
+
 // ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk): same CMux as sign_rotate(),
 // with the rotations done as products by NTT(X^{+-a}) taken from a table.
 // R4-5: rows are independent and each is updated in place by its owner only, in one region (row
 // ranges of par::run_rows; one range for one thread: the serial loop).
-void AmortizedScheme::sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
+// R4-2: at a ring, as the P2 layers (the scheme's acc_ring(): check_ring makes check_acc_config(gadget_Q)'s
+// checks there; a test's ring at another modulus runs the same code). The ring's plan refuses the step
+// where ACC (NTT(X^-a) + Q - NTT(X^a)) can reach 2^62, (Q-1)(2Q-1) >= 2^62.
+void AmortizedScheme::sign_rotate_ntt(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk)
 {
-    check_acc_config(gadget_Q);
-    const std::string sign = kern::ref_refusal(kplan.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
+    check_ring(ring, "sign_rotate_ntt");
+    const std::string sign = kern::ref_refusal(ring.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
     if( !sign.empty() ) throw std::runtime_error("sign_rotate_ntt: " + sign);
-    prepare_ws(ctx);
-    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_rows(w, acc, scaled, bsk, k_b, k_e); });
+    prepare_ws(ctx, ring.g);
+    par::run_rows(ctx, n, false, [&](ThreadWs& w, size_t k_b, size_t k_e) { sign_rotate_rows(ring, w, acc, scaled, bsk, k_b, k_e); });
 }
 
-void AmortizedScheme::sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
+void AmortizedScheme::sign_rotate_rows(const AccRing& ring, ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
                                        size_t k_b, size_t k_e)
 {
     PROF_CAT(prof::CAT_SIGN);
+    const uint64_t Qr = ring.Q;
+    const helper::LazyReducer red = ring.red;
+    const uint64_t* pw = ring.tab->psi_pow.data();
+    const uint64_t* ex = ring.tab->slot_exp.data();
     for( size_t k=k_b; k<k_e; k++ ) {
         const uint64_t a = scaled[k];
         if( a==0 ) continue;   // same skip rule as sign_rotate() (val==0)
@@ -1227,8 +1278,6 @@ void AmortizedScheme::sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& s
             PROF_SEG(prof::SEG_MOVE);
             // m = NTT(X^a), D^ = ACC^ * (NTT(X^-a) - m)
             const uint64_t mask = 2*N-1;
-            const uint64_t* pw = ntt_tab.psi_pow.data();
-            const uint64_t* ex = ntt_tab.slot_exp.data();
             uint64_t* m = w.m.data();
             uint64_t* D = w.D.data();
             for( size_t i=0; i<N; i++ ) {
@@ -1236,17 +1285,18 @@ void AmortizedScheme::sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& s
                 const uint64_t mp = pw[e & mask];
                 const uint64_t mn = pw[(0-e) & mask];
                 m[i] = mp;
-                D[i] = red_Q.reduce(helper::mul_u32(acc_k[i], mn + Q - mp));
+                D[i] = red.reduce(helper::mul_u32(acc_k[i], mn + Qr - mp));
             }
-            PROF_COUNT_MAC(Q, 1);   // D^ = ACC^ (NTT(X^-a) - NTT(X^a))
+            PROF_COUNT_MAC(Qr, 1);   // D^ = ACC^ (NTT(X^-a) - NTT(X^a))
         }
 
 #ifdef ENABLE_PROFILE
         ++ep_count_sign;
 #endif
 
-        // ACC^ <- ep(D^) + ACC^ * m, one reduction
-        ep_ntt(w, acc_k, w.D.data(), bsk, gadget_Q, nullptr, acc_k, w.m.data());
+        // ACC^ <- ep(D^) + ACC^ * m, one reduction: out = acc_k is also the extra product's operand, which
+        // inner_product_lazy reads before it stores the slot (in the chunked loop too)
+        ep_ring(ring, w, acc_k, w.D.data(), bsk, nullptr, acc_k, w.m.data());
     }
 }
 

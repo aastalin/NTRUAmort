@@ -117,7 +117,8 @@ struct InvPlan {
 };
 InvPlan plan_inverse(uint64_t Q, unsigned beta);
 // the forward engine's bounds at (Q, beta): empty if 19 Q < 2^beta and 21 Q < 2^beta hold, else the
-// violated inequality
+// violated inequality: 21 Q < 2^beta (the raw outputs, the final Barrett step's input; it implies the
+// multiplicands' 19 Q < 2^beta), as the plan's verdict names it
 std::string forward_refusal(uint64_t Q, unsigned beta);
 
 // what the plan's bound verdicts depend on besides Q (from the scheme's gadgets)
@@ -134,12 +135,13 @@ struct Shape {
 // 40678cc (one reduction per inner product and per output, the unreduced K_0 derivation). Made at
 // set-up (scheme construction, gen_gadget_matrix(); the tests make it for other moduli), read-only
 // afterwards: the layer bodies read it inside the parallel regions. The P2 fields are for the layers'
-// K = 4 one-hot keys whatever the build (the tests run P2 layers in P0 builds too).
+// K = 4 one-hot keys whatever the build (the tests run P2 layers in P0 builds too); the middle
+// layers' in-place reductions take the K of the layer body that asks (in_place()).
 struct RefPlan {
     uint64_t Q = 0;
     size_t L = 0;                      // digits of the accumulator gadget
     size_t L_aut = 0;                  // digits of the automorphism gadget
-    size_t K = 4;                      // one-hot keys of a P2 layer
+    size_t K = 4;                      // one-hot keys of a P2 layer (layer 0's bound K (Q-1)^2 < 2^62)
     bool reducer = false;              // 2^11 < Q < 2^31 (helper::LazyReducer, helper::mul_u32)
     // inner_product_lazy (helper::ip_lazy_chunk): one reduction while L (Q-1)^2 + Q < 2^62 (the
     // template kernels), else a reduction every ip_chunk products
@@ -159,8 +161,10 @@ struct RefPlan {
     bool layer0 = true;                // P2 layer 0: K (Q-1)^2 < 2^62, else refused
     bool sign = true;                  // P0 sign step: (Q-1)(2Q-1) < 2^62, else refused
 
-    // in-place reductions of a middle layer's rows (stored K_0, or derived and reduced): spr < K
-    bool in_place(bool derived) const { return !(derived && derived_unreduced) && spr<K; }
+    // in-place reductions of the rows of a middle layer with K one-hot keys (stored K_0, or derived and
+    // reduced): an output sums K contributions, so its rows are reduced in place when spr < K. K is the
+    // layer body's own (its template K; critique F12(c)), not the plan's.
+    bool in_place(bool derived, size_t K_layer) const { return !(derived && derived_unreduced) && spr<K_layer; }
 };
 RefPlan plan_reference(uint64_t Q, size_t L, size_t L_aut, size_t K = 4);
 // the stages of the reference path a plan may refuse
@@ -215,9 +219,12 @@ const Table* table_for(Arith a);   // the TU that holds the engine of arithmetic
 // loads and stores) or not (a Poly's rows); in place or out of place; inputs canonical.
 class AccNtt {
 public:
-    // throws BoundError naming the violated inequality (N != 1024, 19 Q or 21 Q >= 2^beta, no
-    // inverse plan), and std::runtime_error if this binary lacks the kernel TU of `a`
-    AccNtt(const intel::hexl::NTT& hexl, Arith a);
+    // throws BoundError naming the violated inequality (N != 1024, 21 Q >= 2^beta, no inverse plan),
+    // std::runtime_error if this binary lacks the kernel TU of `a`, and Unavailable if the hardware
+    // (caps: CPU and OS, Caps::hw_avx512() / hw_ifma()) cannot run it, instead of a SIGILL at the first
+    // call. HEXL_DISABLE_* do not matter here: make_plan() honours them when it picks an engine, and
+    // the tests run every engine the hardware runs.
+    AccNtt(const intel::hexl::NTT& hexl, Arith a, const Caps& caps = detect());
     AccNtt(const AccNtt&) = delete;
     AccNtt& operator=(const AccNtt&) = delete;
 

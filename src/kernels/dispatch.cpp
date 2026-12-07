@@ -325,14 +325,16 @@ std::string ref_refusal(const RefPlan& r, RefStage s)
     return "";
 }
 
+// 21 Q < 2^beta first: it is the binding bound (it implies the multiplicands' 19 Q < 2^beta), the one the
+// plan's verdict "21Q<2^beta" names; the second test only states the multiplicand bound too
 std::string forward_refusal(uint64_t Q, unsigned beta)
 {
     const std::string pw = "2^" + std::to_string(beta);
-    if( !bounds::fwd_mult_ok(Q, beta) ) {
-        return "forward: 19 Q < " + pw + " fails (19 Q = " + num(u128(bounds::kFwdMultBound)*Q) + ")";
-    }
     if( !bounds::fwd_final_ok(Q, beta) ) {
         return "forward: 21 Q < " + pw + " fails (21 Q = " + num(u128(bounds::kFwdRawBound)*Q) + ")";
+    }
+    if( !bounds::fwd_mult_ok(Q, beta) ) {
+        return "forward: 19 Q < " + pw + " fails (19 Q = " + num(u128(bounds::kFwdMultBound)*Q) + ")";
     }
     return "";
 }
@@ -499,7 +501,7 @@ std::string Plan::line() const
 //   The NTT engine
 //---------------------------
 
-AccNtt::AccNtt(const intel::hexl::NTT& hexl, Arith a) : arith_(a)
+AccNtt::AccNtt(const intel::hexl::NTT& hexl, Arith a, const Caps& caps) : arith_(a)
 {
     const uint64_t N = hexl.GetDegree();
     const uint64_t Q = hexl.GetModulus();
@@ -514,6 +516,11 @@ AccNtt::AccNtt(const intel::hexl::NTT& hexl, Arith a) : arith_(a)
     fwd_fn_ = t ? (a==Arith::IFMA52 ? t->fwd_ifma52 : t->fwd_u32) : nullptr;
     inv_fn_ = t ? (a==Arith::IFMA52 ? t->inv_ifma52 : t->inv_u32) : nullptr;
     if( !fwd_fn_ || !inv_fn_ ) throw std::runtime_error(who + "this binary has no kernel TU with this engine");
+    // the hardware, not HEXL_DISABLE_* (make_plan() honours those): a refusal here, not a SIGILL at the first call
+    if( !(a==Arith::IFMA52 ? caps.hw_ifma() : caps.hw_avx512()) ) {
+        throw Unavailable(who + "the CPU or the OS cannot run it (it needs AVX-512 F/DQ/VL" + (a==Arith::IFMA52 ? " and IFMA" : "")
+                          + " with the AVX-512 state enabled; CPU: " + caps.cpu_flags() + ")");
+    }
 
     // HEXL's tables: W = GetRootOfUnityPowers() (forward, W[m + i] for group i of the stage with m
     // groups), V = GetInvRootOfUnityPowers() (inverse, consecutive per stage: N/2 twiddles for t = 1

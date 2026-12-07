@@ -415,8 +415,11 @@ private:
 
     /* R4-5: serial set-up of a context, before a stage runs (sizes only grow) */
     void check_acc_config(const helper::Gadget& g) const;                        // configuration checks before any region (R6)
+    // R4-2: the same checks for a stage at a ring (the scheme's acc_ring(), or a test's), and that the ring's
+    // reducer, tables, engines and plan are for its modulus and gadget
+    static void check_ring(const AccRing& ring, const char* who);
     void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
-    void prepare_p2_ws(BootContext& ctx, size_t K, size_t L) const;              // P2 layer rows of every thread (L digits)
+    void prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g) const;   // P2 layer rows of every thread (g: the ring's gadget)
     void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
     // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
@@ -439,6 +442,9 @@ private:
                              const helper::Gadget& g, ThreadWs& w, uint64_t* dig_out, kern::FwdMode mode);
     // decompose_ntt(w, src, g) of the P2 layers at a ring: its gadget's digit rows 1..L-1 into w.dig (CANON)
     static void decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src);
+    // ep_ntt(w, ...) at a ring, with the ring's gadget, engines and reducer (the sign step of sign_rotate_rows)
+    void ep_ring(const AccRing& ring, ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key,
+                 const uint64_t* add, const uint64_t* mul_a, const uint64_t* mul_b);
 
     /* R4-5: reference oracles (src/P2_ref.cpp): the 7010691 bodies with a workspace of their own */
     struct RefWs;
@@ -490,9 +496,10 @@ public:
     int threads() const { return ctx0.threads; }
     void set_schedule(par::Sched s) { ctx0.sched = s; }
     par::Sched schedule() const { return ctx0.sched; }
-    // accumulator-ring rows of every thread, sized for gadget_Q and gadget_aut, and for a gadget of
-    // L_other digits when one is given (the public decompose_ntt / ep_ntt wrappers take any gadget)
-    void prepare_ws(BootContext& ctx, size_t L_other = 0) const;
+    // accumulator-ring rows of every thread, sized for gadget_Q and gadget_aut, and for the gadget `other`
+    // when one is given (the public decompose_ntt / ep_ntt wrappers take any gadget; a ring has its own):
+    // the digit rows follow g.fwd(), the rows decompose_ntt_to writes
+    void prepare_ws(BootContext& ctx, const helper::Gadget* other = nullptr) const;
     // R4-5: size everything a bootstrap of this build needs in ctx, for ctx's thread count and schedule:
     // every thread's workspace (accumulator-ring, P2 and key-switch rows), the accumulator arrays, the
     // finalize rows, the key-switch partial sums, the plans of the P2 layers and their seam rows.
@@ -520,21 +527,28 @@ public:
     // digits j >= 1 of g^{-1}(INTT(d_hat)), forward-transformed, into the digit workspace (1 INTT + L-1 NTT).
     // The wrappers without a workspace take any gadget g and size thread 0's digit rows for it; the
     // ThreadWs kernels refuse a workspace whose digit rows do not fit g (sized by prepare_ws()).
-    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g) { prepare_ws(ctx0, g.L); decompose_ntt(ctx0.ws[0], d_hat, g); }
+    void decompose_ntt(const uint64_t* d_hat, const helper::Gadget& g) { prepare_ws(ctx0, &g); decompose_ntt(ctx0.ws[0], d_hat, g); }
     void decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const helper::Gadget& g);
     const uint64_t* digit_ntt(size_t j) const { return ctx0.ws[0].dig.data() + (j-1)*N; }   // j >= 1, after decompose_ntt()
     void ep_ntt(uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                 const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr) {
         check_acc_config(g);
-        prepare_ws(ctx0, g.L);
+        prepare_ws(ctx0, &g);
         ep_ntt(ctx0.ws[0], out, d_hat, key, g, add, mul_a, mul_b);
     }
     void ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, const std::vector<Poly>& key, const helper::Gadget& g,
                 const uint64_t* add=nullptr, const uint64_t* mul_a=nullptr, const uint64_t* mul_b=nullptr);
     // sign step: ACC_k <- X^{a_k} ACC_k + ep(ACC_k (X^{-a_k} - X^{a_k}), bsk), in place, row by row
     void sign_rotate_ntt(uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk) { sign_rotate_ntt(ctx0, acc, scaled, bsk); }
-    void sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
-    void sign_rotate_rows(ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk, size_t k_b, size_t k_e);
+    void sign_rotate_ntt(BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk) {
+        sign_rotate_ntt(acc_ring(), ctx, acc, scaled, bsk);
+    }
+    // R4-2: the sign step at a ring (the scheme's acc_ring(), or a test's at another modulus and gadget; bsk:
+    // L folded key rows at the ring's modulus), as the P2 layers; it throws, before any row is computed,
+    // where the ring's plan refuses it ((Q-1)(2Q-1) >= 2^62)
+    void sign_rotate_ntt(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk);
+    void sign_rotate_rows(const AccRing& ring, ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
+                          size_t k_b, size_t k_e);
     void mpmul_ntt(uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,
                    const std::vector<Poly>& ksk, const NttLayerHook& layer_hook = {}) { mpmul_ntt(ctx0, acc, buf, bsk, ksk, layer_hook); }
     void mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf, const std::vector<std::vector<Poly>>& bsk,

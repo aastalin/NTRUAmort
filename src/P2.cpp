@@ -190,11 +190,11 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 
 // P2 rows of every thread: (3K + L) N words. First layer: K products, K-2 wrapped products, two
 // monomial rows, U-1 ring rows, U-1 head rows, L rev rows (3K - 2 + L); middle layers: K-1 head
-// rows, K ring rows, L rev rows, K product rows (3K - 1 + L). L: the digits of the ring's gadget.
-void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K, size_t L) const
+// rows, K ring rows, L rev rows, K product rows (3K - 1 + L). L: the digits of the ring's gadget g.
+void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g) const
 {
-    prepare_ws(ctx, L);
-    const size_t need = (3*K + L)*N;
+    prepare_ws(ctx, &g);
+    const size_t need = (3*K + g.L)*N;
     for( auto& w : ctx.ws ) if( w.p2.size()<need ) w.p2.resize(need);
 }
 
@@ -403,10 +403,12 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
     // R4-2 (design_presets 3.5 items 2, 3): the derived K_0 is derived unreduced (k3 = 3 L Q^2: a
     // multiple of Q above P_1 + P_2 + P_3) where the ring's plan allows it, else from reduced P_v; with
     // fewer than K sources per reduction (stored K_0, or the reduced derivation's wrapped terms) a row is
-    // reduced in place whenever its contributions since its assignment reach a multiple of spr
+    // reduced in place whenever its contributions since its assignment reach a multiple of spr. The
+    // guard takes this body's K (critique F12(c)): an output sums K contributions, whatever K the plan
+    // was made for.
     const bool unreduced = k0_derived && ring_Q.ref.derived_unreduced;
     const uint64_t K3 = ring_Q.ref.k3;
-    const uint64_t spr = ring_Q.ref.in_place(k0_derived) ? ring_Q.ref.spr : 0;
+    const uint64_t spr = ring_Q.ref.in_place(k0_derived, K) ? ring_Q.ref.spr : 0;
     auto filled = [&](uint64_t* dst, size_t cnt) {   // cnt: contributions in dst, from its first (assigned) one
         if( spr && cnt<K && cnt % spr==0 ) helper::reduce_row(dst, dst, N, red);
     };
@@ -529,31 +531,14 @@ std::vector<const par::LayerPlan*> AmortizedScheme::p2_plans(BootContext& ctx)
     return out;
 }
 
-// R4-2: the checks of a layer at a ring, before any row is computed (rule R6): the ring is consistent
-// (its tables, engines, reducer and plan are for its modulus and gadget), the gadget fits the kernels'
-// operand arrays and the decomposition, and one product fits the reducer (kern::ref_refusal). For the
-// scheme's ring these are check_acc_config(gadget_Q)'s checks.
-static void check_ring(const AccRing& ring, const char* who)
-{
-    const std::string at = std::string(who) + ": ";
-    if( !ring.g || !ring.tab || !ring.hexl ) throw std::logic_error(at + "the ring has no gadget, NTT tables or HEXL engine");
-    if( ring.red.mod!=ring.Q || ring.tab->Q!=ring.Q || ring.hexl->GetModulus()!=ring.Q || ring.hexl->GetDegree()!=N
-        || (ring.eng && ring.eng->modulus()!=ring.Q) || ring.ref.Q!=ring.Q || ring.ref.L!=ring.g->L ) {
-        throw std::logic_error(at + "the ring's reducer, tables, engines or plan are not for its modulus " + std::to_string(ring.Q)
-                               + " and gadget of " + std::to_string(ring.g->L) + " digits");
-    }
-    if( ring.g->L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");
-    const std::string ip = kern::ref_refusal(ring.ref, kern::RefStage::INNER_PRODUCT);
-    if( !ip.empty() ) throw std::runtime_error(ip);
-    helper::gadget_decompose_raw_check(*ring.g);
-}
-
 // decompose_ntt(w, src, gadget_Q) at a ring: the digit rows 1..L-1 of the ring's gadget into w.dig
+// (the layers' checks at a ring: AmortizedScheme::check_ring, src/NTRU.cpp)
 void AmortizedScheme::decompose_ring(const AccRing& ring, ThreadWs& w, const uint64_t* src)
 {
     const size_t L = ring.g->L;
-    // the rows are sized before (prepare_p2_ws); a gadget they do not fit is refused instead of written past
-    if( L==0 || w.dig.size()<(L-1)*N || w.coeff.size()<N || w.t.size()<N ) {
+    // the rows are sized before (prepare_p2_ws, prepare_ws); a gadget they do not fit is refused instead of
+    // written past (decompose_at writes g.fwd() digit rows)
+    if( L==0 || w.dig.size()<ring.g->fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
         throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                  + " digits (size them with prepare_ws())");
     }
@@ -568,7 +553,7 @@ void AmortizedScheme::p2_layer0(const AccRing& ring, BootContext& ctx, uint64_t*
     // R4-2: an output sums K products of reduced values: K (Q-1)^2 < 2^62 (fails from Q = 2^30 on)
     const std::string why = kern::ref_refusal(ring.ref, kern::RefStage::P2_LAYER0);
     if( !why.empty() ) throw std::runtime_error("p2_layer0: " + why);
-    prepare_p2_ws(ctx, K, ring.g->L);
+    prepare_p2_ws(ctx, K, *ring.g);
     constexpr size_t R = K/2 - 1;   // seam rows: U-1
     const par::LayerPlan& plan = p2_plan0(ctx);
     run_layer(ring, ctx, acc, plan, R, false, [&](ThreadWs& w, const par::Piece& pc) { p2_first_piece<K>(ring, ctx, w, acc, scaled, key, pc); });
@@ -589,10 +574,10 @@ void AmortizedScheme::p2_layer2(const AccRing& ring, BootContext& ctx, uint64_t*
     const bool k0_derived = key.onehot[0].empty();
     const std::string why = kern::ref_refusal(ring.ref, k0_derived ? kern::RefStage::P2_MIDDLE_DERIVED : kern::RefStage::P2_MIDDLE_STORED);
     if( !why.empty() ) throw std::runtime_error("p2_layer2: " + why);
-    prepare_p2_ws(ctx, K, ring.g->L);
+    prepare_p2_ws(ctx, K, *ring.g);
     constexpr size_t R = K-1;   // seam rows
     const par::LayerPlan& plan = p2_plan2(ctx, layer);
-    run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(k0_derived),
+    run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(k0_derived, K),
               [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<K>(ring, ctx, tw, acc, layer, key, pc); });
 }
 
