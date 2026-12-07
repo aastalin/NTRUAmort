@@ -230,12 +230,12 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 ```
 
 - `noise(p, "p2")` 有 schedule 時：n_ep = 0、`E_layers` = h Σ(digit + dropped)、`E_dropped` = 其中捨去的部分、有尾層時 n_aut = 1；不看 `--p2-odd-ksaut`（C++ 一律這樣算）。paper 和 corrected 模型不看 schedule。沒有 schedule 時算法完全不變。
-- 這個模型對每層的 σ 保守 1–5 %（design_stacka §4.1 的精確動差）。n=2048、ς² = 8、p = 4 的三層 `2/A5,3/A4,3/A5`：digit／捨去 1.121e7／2.802e6、6.714e7／4.475e7、2.241e7／2.802e6，加上 KS(4,8,4) 是 2^-110.08、σ 4790.30 [Mod]。
+- 這個模型對每層的 σ 保守 1–5 %（design_stacka §4.1 的精確動差 [Exact]）。n=2048、ς² = 8、p = 4 的三層 `2/A5,3/A4,3/A5`：digit／捨去 1.121e7／2.802e6、6.714e7／4.475e7、2.241e7／2.802e6，加上 KS(4,8,4) 是 2^-110.08、σ 4790.30 [Mod]。
 - `P2_DERIVE_K0`（`--p2-k0-derived`）只能用在精確的 2-bit 層：schedule 裡有近似或 3-bit 層時報錯（C++ 的 `set_p2_schedule` 也拒絕：推出需要 ⟨g⁻¹(c), g⟩ = c，近似 gadget 不成立；3-bit 層推出要 14 個雜訊單位而不是 8）。
 
 **乘加次數的兩種算法。**
-- 沒有 schedule：`macs_per_msg(p, "p2")` 照舊，不算第一層的單項式乘積（文件的 h(16a + L_Q b)）：n=2048 對等設定 3,680。所有預設輸出都用這個算法。
-- 有 schedule：C++ profile 的算法，第一層的 K 個單項式乘積算進去，h Σ_m (K′_m R_m + 第 0 層的 K)（K′ = K − 1：K_0 推出），尾層 R；只有第 0 層繞回的 source 的合併金鑰乘積 h·2R_0/n 另外列（`mac_wrap_extra`）。今天的排法用兩種算法正好差 4h：n=2048 對等設定 3,864 = 3,680 + 4·46，profile 量到 3,864.22（多的 0.22 就是 wrap 那一項）。
+- 沒有 schedule：`macs_per_msg(p, "p2")` 照舊，不算第一層的單項式乘積（文件的 h(16a + L_Q b)）：n=2048 對等設定 3,680 [Exact]。所有預設輸出都用這個算法。
+- 有 schedule：C++ profile 的算法，第一層的 K 個單項式乘積算進去，h Σ_m (K′_m R_m + 第 0 層的 K)（K′ = K − 1：K_0 推出），尾層 R；只有第 0 層繞回的 source 的合併金鑰乘積 h·2R_0/n 另外列（`mac_wrap_extra`）。今天的排法用兩種算法正好差 4h：n=2048 對等設定 3,864 = 3,680 + 4·46 [Exact]，profile 量到 3,864.22（S3b 的矩陣驗證 [M]；多的 0.22 就是 wrap 那一項）。
 - 其他計數：`transforms_per_msg` = h Σ L_m（近似層的 transform 數和同樣 L 的精確層相同）；`encv_per_coeff` = Σ EncV_m（第一層 K + K − 2、中間層 K + K − 1、尾層 1，K_0 推出少 1；3-bit 中間層 15）；`rows_per_coeff` = Σ EncV_m R_m；`bsk_bytes` = h N Σ EncV_m R_m 個字組。`word_bytes=4`（32-bit panel）只算跑 block 的 one-hot 層，尾層一律 8 byte。
 
 **每層的 MAC plan：`mac_plan_layers(p, backend, k0_derived=False, blocks="current")`。**
@@ -254,8 +254,8 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 ```
 
 - (path, fwd) 來自 `mac_plan_layers`。今天的排法經過這條路算出的每一段，和原本的算法逐 bit 相同（`selftest` 檢查）。
-- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。目前的 `kernels-vm` 沒有 K8 值（S4b 的 in-situ gate 和計時才會量），所以 `blocks="all"` 的 K = 8 層用 0.235 計價，比 S4 spec §0.2 的 0.26–0.35 [E] 樂觀約 1 個百分點（n=2048 2^-100：×0.740 對 ×0.748–0.777）。每單位成本固定不變是假設 [A]。
-- `kernels-vm` 只有一個 c_move（×0.9），參照程式的層也用它，所以這裡 S4a 狀態的數字比 S4 spec §0.2（gains.py 對參照層用 ×1.0）低 0.2–0.5 %。
+- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。目前的 `kernels-vm` 沒有 K8 值（S4b 的 in-situ gate 和計時才會量），所以 `blocks="all"` 的 K = 8 層用 0.235 計價，比 S4 spec §0.2 的 0.26–0.35 [E] 樂觀約 1 個百分點（n=2048 2^-100：×0.740 對 ×0.748–0.777 [Mod]）。每單位成本固定不變是假設 [A]。
+- `kernels-vm` 只有一個 c_move（×0.9），參照程式的層也用它，所以這裡 S4a 狀態的數字比 S4 spec §0.2（gains.py 對參照層用 ×1.0）低 0.2–0.5 % [Mod]。
 
 **`eval --p2 --schedule S [--acc-drop-bits W] [--blocks current|all]`**：
 - 雜訊表的 P2 欄多 `E_layers` 和 `dropped parts` 兩列；`# dE_ep terms` 是 0，`# E_ksaut terms` 有尾層時是 1。
