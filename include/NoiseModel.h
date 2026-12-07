@@ -42,6 +42,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include "helper.h"
 
 namespace noise {
@@ -221,6 +222,70 @@ inline void print_lut(const Budget& b, double E_out, uint64_t q_, const char* la
            static_cast<unsigned long>(b.p), label, std::sqrt(E_out), static_cast<double>(q_)/(4.0*b.p), std::sqrt(b.E_round));
     printf("    p_fail per output read by the next bootstrap: 2^%.1f (alone), 2^%.1f (sum of two outputs)\n",
            log2_pfail_lut(b, E_out, q_, 1.0), log2_pfail_lut(b, E_out, q_, 2.0));
+}
+
+// R4-0 (moved here from main.cpp by R4-4, unchanged): exact equal-tailed 95% interval [lo, hi] of a
+// Poisson(lambda) count: P(X < lo) <= 2.5% and P(X > hi) <= 2.5%
+inline std::pair<uint64_t, uint64_t> poisson_interval95(double lambda)
+{
+    if( !(lambda>0) ) return {0, 0};
+    const double log_l = std::log(lambda);
+    const uint64_t stop = static_cast<uint64_t>(lambda + 40.0*std::sqrt(lambda) + 100.0);
+    double cdf = 0;
+    uint64_t lo = 0;
+    bool have_lo = false;
+    for( uint64_t x=0; ; x++ ) {
+        cdf += std::exp(static_cast<double>(x)*log_l - lambda - std::lgamma(static_cast<double>(x)+1.0));
+        if( !have_lo && cdf>0.025 ) { lo = x; have_lo = true; }
+        if( cdf>=0.975 || x>=stop ) return {lo, x};
+    }
+}
+
+// R4-4: the same with tail probability `tail` on each side, P(X < lo) <= tail and P(X > hi) <= tail
+// (FAILURE_PROBABILITY: 0.005, a 99% interval; the tests: 0.0005)
+inline std::pair<uint64_t, uint64_t> poisson_interval(double lambda, double tail)
+{
+    if( !(lambda>0) ) return {0, 0};
+    const double log_l = std::log(lambda);
+    const uint64_t stop = static_cast<uint64_t>(lambda + 40.0*std::sqrt(lambda) + 100.0);
+    double cdf = 0;
+    uint64_t lo = 0;
+    bool have_lo = false;
+    for( uint64_t x=0; ; x++ ) {
+        cdf += std::exp(static_cast<double>(x)*log_l - lambda - std::lgamma(static_cast<double>(x)+1.0));
+        if( !have_lo && cdf>tail ) { lo = x; have_lo = true; }
+        if( cdf>=1.0-tail || x>=stop ) return {lo, x};
+    }
+}
+
+// R4-4: P(|X| > t) for X ~ N(mu, s^2): a LUT output whose error is X decrypts to the wrong value (half box
+// t = q/(4p)); the formula of NoiseStats::pr_fail_gaussian
+inline double lut_dec_prob(double mu, double s, double t)
+{
+    if( !(s>0) ) return std::abs(mu)>t ? 1.0 : 0.0;
+    return 0.5*( std::erfc((t-mu)/(s*std::sqrt(2.0))) + std::erfc((t+mu)/(s*std::sqrt(2.0))) );
+}
+
+// R4-4: P(|X + Z| > t, |X| <= t) / P(|X| <= t) for X ~ N(mu, s^2), Z ~ N(0, sz^2): the next bootstrap misreads an
+// input whose own decryption was right (X its error, Z the rounding to Z_2N and the two-key switch, sz^2 =
+// E_round + V_2k). The integral of phi((x - mu)/s)/s [Q((t - x)/sz) + Q((t + x)/sz)] over [-t, t], Q(y) =
+// erfc(y/sqrt 2)/2, by the midpoint rule with 20000 equal steps.
+inline double lut_misread_prob(double mu, double s, double sz, double t)
+{
+    if( !(s>0) || !(sz>0) || !(t>0) ) return 0.0;
+    const int steps = 20000;
+    const double h = 2.0*t/steps;
+    const double inv_s = 1.0/s, inv_sz2 = 1.0/(sz*std::sqrt(2.0));
+    const double norm = 1.0/(s*std::sqrt(2.0*M_PI));
+    double sum = 0.0;
+    for( int i=0; i<steps; i++ ) {
+        const double x = -t + (static_cast<double>(i)+0.5)*h;
+        const double u = (x-mu)*inv_s;
+        const double dens = norm*std::exp(-0.5*u*u);
+        sum += dens*0.5*( std::erfc((t-x)*inv_sz2) + std::erfc((t+x)*inv_sz2) );
+    }
+    const double inside = 1.0 - lut_dec_prob(mu, s, t);
+    return inside>0 ? sum*h/inside : 0.0;
 }
 
 }  // namespace noise

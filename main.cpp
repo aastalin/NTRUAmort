@@ -1167,23 +1167,6 @@ double ratio_at_claim(const noise::Budget& model, double claim)
     return lo;
 }
 
-// R4-0: exact equal-tailed 95% interval [lo, hi] of a Poisson(lambda) count:
-// P(X < lo) <= 2.5% and P(X > hi) <= 2.5%
-std::pair<uint64_t, uint64_t> poisson_interval95(double lambda)
-{
-    if( !(lambda>0) ) return {0, 0};
-    const double log_l = std::log(lambda);
-    const uint64_t stop = static_cast<uint64_t>(lambda + 40.0*std::sqrt(lambda) + 100.0);
-    double cdf = 0;
-    uint64_t lo = 0;
-    bool have_lo = false;
-    for( uint64_t x=0; ; x++ ) {
-        cdf += std::exp(static_cast<double>(x)*log_l - lambda - std::lgamma(static_cast<double>(x)+1.0));
-        if( !have_lo && cdf>0.025 ) { lo = x; have_lo = true; }
-        if( cdf>=0.975 || x>=stop ) return {lo, x};
-    }
-}
-
 // R4-0: added after "this key set: ...": the key set against this build's model
 void print_key_ratio(const NoiseStats& key_stats, const noise::Budget* model)
 {
@@ -1365,22 +1348,70 @@ std::vector<int64_t> lut_noise(AmortizedScheme& scheme, Poly& c, const Poly& m, 
 }
 
 size_t lut_wrong = 0, lut_outputs = 0, lut_restarts = 0;
+// R4-4: wrong outputs that are misread inputs (|e| >= 1.5 q/(4p)), and per key set the trials that read a chained
+// input (the previous trial's output: not the key set's first trial, and the previous trial had no wrong output)
+size_t lut_misreads = 0;
+std::vector<size_t> lut_chained_key;
 
-// R4-0: wrong LUT outputs against the count expected from the measured rms: lambda = N p, p this
-// build's p_fail formula at the measured rms; k must lie in the exact Poisson 95% interval of
-// lambda, and be 0 when lambda < 2^-10
-void print_lut_poisson(const noise::Budget& model)
+// R4-4: one count against its expected Poisson count lambda: inside the exact equal-tailed 99% interval (the
+// 95% interval and count / lambda are printed too), or 0 when lambda < 2^-10. Prints the tail of the line.
+bool print_poisson_verdict(size_t count, double lambda)
 {
-    const double log2_p      = model_log2_pfail(model, stats_bootstrap.rms()*stats_bootstrap.rms());
-    const double log2_lambda = std::log2(static_cast<double>(lut_outputs)) + log2_p;
-    const double lambda      = std::exp2(log2_lambda);
-    const auto [lo, hi] = poisson_interval95(lambda);
-    const bool tiny = log2_lambda < -10.0;
-    const bool pass = tiny ? (lut_wrong==0) : (lut_wrong>=lo && lut_wrong<=hi);
-    printf("%s[LUT] wrong outputs %zu of %zu; expected lambda = N p(measured rms) = %.3g (2^%.1f); "
-           "Poisson 95%% interval [%llu, %llu]: %s%s%s\n", pass ? "" : RED, lut_wrong, lut_outputs, lambda, log2_lambda,
-           static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), pass ? "PASS" : "FAIL",
-           tiny ? " (lambda < 2^-10: no wrong output allowed)" : "", pass ? "" : RESET);
+    const bool tiny = !(lambda >= std::exp2(-10.0));
+    char ratio[32];
+    if( lambda>0 ) snprintf(ratio, sizeof(ratio), "%.3f", static_cast<double>(count)/lambda);
+    else           snprintf(ratio, sizeof(ratio), "-");
+    if( tiny ) {
+        const bool pass = count==0;
+        printf("count / lambda = %s (lambda < 2^-10: no failure allowed): %s\n", ratio, pass ? "PASS" : "FAIL");
+        return pass;
+    }
+    const auto [lo, hi]     = noise::poisson_interval(lambda, 0.005);
+    const auto [lo95, hi95] = noise::poisson_interval95(lambda);
+    const bool pass = count>=lo && count<=hi;
+    printf("count / lambda = %s; Poisson 99%% interval [%llu, %llu] (95%%: [%llu, %llu]): %s\n", ratio,
+           static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo95),
+           static_cast<unsigned long long>(hi95), pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// R4-4: the wrong outputs of the chain, split by event, each against its own expected Poisson count (the tail
+// runs of design_presets 2.8). An output-decryption failure is the output's own error leaving the half box
+// t = q/(4p): lambda_dec = sum over key sets of N_k P(|X_k| > t), X_k ~ N(mean_k, sigma_k^2) the key set's
+// measured (misread-free) output error. A misread input is a chained input that the bootstrap read as another
+// message (its output encrypts another table entry, |e| >= 1.5 t): lambda_mis = n sum over key sets of
+// c_k P(|X_k + Z| > t | |X_k| <= t), c_k the key set's chained trials, Z^2 = E_round + V_2k (the measured two-key
+// switch, 0 with one key). Misread outputs are kept out of every statistic (their error measures the table, not
+// the noise).
+void print_lut_tails(const noise::Budget& model)
+{
+    const double t = static_cast<double>(q)/(4.0*static_cast<double>(model.p));
+    const Probe* tkp = find_probe("two-key switch");
+    const double V_2k = (tkp && tkp->pooled.count()>0) ? tkp->pooled.rms()*tkp->pooled.rms() : 0.0;
+    const double sz2 = model.E_round + V_2k;
+    double lambda_dec = 0, lambda_mis = 0;
+    size_t chained = 0;
+    for( size_t k=0; k<stats_bootstrap_key.size(); k++ ) {
+        const NoiseStats& s = stats_bootstrap_key[k];
+        const size_t c_k = k<lut_chained_key.size() ? lut_chained_key[k] : 0;
+        chained += c_k;
+        lambda_dec += static_cast<double>(s.count())*noise::lut_dec_prob(s.mean(), s.sigma(), t);
+        if( c_k ) lambda_mis += static_cast<double>(n)*static_cast<double>(c_k)*noise::lut_misread_prob(s.mean(), s.sigma(), std::sqrt(sz2), t);
+    }
+    const size_t trials = lut_outputs/n;
+    const size_t dec_fail = lut_wrong - lut_misreads;
+    printf("[LUT] wrong outputs %zu of %zu: %zu output-decryption failures and %zu misread inputs (|e| >= 1.5 q/(4p): the "
+           "bootstrap read a chained input as another message; kept out of every statistic above); %zu of %zu trials read a "
+           "chained input\n", lut_wrong, lut_outputs, dec_fail, lut_misreads, chained, trials);
+    printf("[LUT] output decryption: %zu failures; lambda_dec = sum over key sets of N_k P(|X_k| > q/(4p)), X_k ~ N(mean_k, "
+           "sigma_k^2) measured = %.3g (2^%.1f); ", dec_fail, lambda_dec, std::log2(lambda_dec));
+    const bool pass_dec = print_poisson_verdict(dec_fail, lambda_dec);
+    printf("[LUT] misread inputs: %zu; lambda_mis = n x sum over chained trials of P(|X_k + Z| > q/(4p) | |X_k| <= q/(4p)), "
+           "Z^2 = E_round + V_2k(measured) = %.4g: %.3g (2^%.1f); ", lut_misreads, sz2, lambda_mis, std::log2(lambda_mis));
+    const bool pass_mis = print_poisson_verdict(lut_misreads, lambda_mis);
+    const bool pass = pass_dec && pass_mis;
+    printf("%s[LUT] wrong outputs: %s (each count inside its exact Poisson 99%% interval; 0 where lambda < 2^-10)%s\n",
+           pass ? "" : RED, pass ? "PASS" : "FAIL", pass ? "" : RESET);
 }
 
 // P3-C: a chain of LUT bootstraps. From the second trial on, the input is the previous output, so
@@ -1403,6 +1434,9 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     };
     Poly msg(n, q), ct(n, q), gt(n, q);
     fresh(msg, ct);
+    const double misread_at = 1.5*static_cast<double>(q)/(4.0*static_cast<double>(p));   // R4-4: 1.5 q/(4p)
+    bool chained_input = false;   // R4-4: this trial reads the previous trial's output
+    size_t chained = 0;           // R4-4: trials of this key set that read a chained input
     for( size_t i=0; i<TRIALS; i++ ) {
         const auto lut = scheme.make_lut(random_lut_table(p, true));
         record_two_key_noise(scheme, ct);
@@ -1411,17 +1445,37 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
         for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
 
         auto err_bs = lut_noise(scheme, bs, gt, p);
+        // R4-4: a wrong output with |e| >= 1.5 q/(4p) is a misread input (the bootstrap read this trial's chained
+        // input as another message, so the output encrypts another table entry and e measures the table, not the
+        // noise): it is counted apart and kept out of the statistics. A trial without a misread records err_bs
+        // exactly as before (same samples, same order).
+        auto dec = scheme.decrypt_msg(bs, p);
+        size_t wrong = 0, misread = 0;
+        for( size_t j=0; j<n; j++ ) {
+            if( dec[j]==gt[j] ) continue;
+            ++wrong;
+            if( std::abs(static_cast<double>(err_bs[j])) >= misread_at ) ++misread;
+        }
+        if( misread ) {
+            std::vector<int64_t> kept;
+            kept.reserve(n - misread);
+            for( size_t j=0; j<n; j++ ) {
+                if( dec[j]!=gt[j] && std::abs(static_cast<double>(err_bs[j])) >= misread_at ) continue;
+                kept.push_back(err_bs[j]);
+            }
+            err_bs.swap(kept);
+        }
         stats_bootstrap.record_vector(err_bs);
         key_stats.record_vector(err_bs);
         for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
 
-        auto dec = scheme.decrypt_msg(bs, p);
-        size_t wrong = 0;
-        for( size_t j=0; j<n; j++ ) wrong += (dec[j]!=gt[j]);
+        if( chained_input ) ++chained;
         lut_wrong += wrong;
+        lut_misreads += misread;
         lut_outputs += n;
         if( wrong ) { ++lut_restarts; fresh(msg, ct); }
         else        { msg = gt; ct = bs; }
+        chained_input = (wrong==0);   // the next trial reads this output
         record_ext_ks_pipeline(scheme, i);   // R4-1
 
         if( (i+1)%100 == 0 ) {
@@ -1431,6 +1485,7 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     printf("  this key set: %zu samples, mean %.1f, sigma %.1f, rms %.1f\n",
            key_stats.count(), key_stats.mean(), key_stats.sigma(), key_stats.rms());
     print_key_ratio(key_stats, model);
+    lut_chained_key.push_back(chained);   // R4-4: next to the key set's statistics (print_key_ratio)
     if( !summary ) return;
     print_failure_summary(threshold, model, keys);
     if( model ) {
@@ -1446,7 +1501,7 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     }
     printf("LUT outputs decrypted to the wrong value: %zu/%zu (chain restarted %zu times)\n",
            lut_wrong, lut_outputs, lut_restarts);
-    if( model ) print_lut_poisson(*model);
+    if( model ) print_lut_tails(*model);
 }
 #endif
 
