@@ -207,6 +207,14 @@ if [ "$MATRIX" = quick ]; then
              "2048_raised|$P $(raised 2048)")
 else
     for n in 2048 4096 8192; do add_n $n; done
+    # R4-4 (full matrix only, n=2048): the 4b presets (4-word and 8-word CBD keys, Q >= 2^26, MSG_BITS=3), the
+    # sigma_e floor with a smaller h, and kappa. Their pairs are NO-GOLDEN against a golden older than R4-4.
+    P="-DPARAM=CONFIG_AMORTIZED_2048"
+    CONFIGS+=("2048_var16_lut2|$P -DACC_PARAM=VAR16 -DENABLE_P2=ON -DMSG_BITS=2"
+              "2048_var64_lut3|$P -DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DTWO_KEY_SIGMA=2 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6"
+              "2048_var128_lut3|$P -DACC_PARAM=VAR128 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DTWO_KEY_SIGMA=2 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6"
+              "2048_qsigma_h35|$P $P2 -DTWO_KEY=ON -DHAMMING=35 -DL_POS=8 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=26"
+              "2048_kappa2|$P $P2 -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-56 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DLUT_KAPPA=2")
 fi
 if [ -n "$ONLY" ]; then
     SELECTED=()
