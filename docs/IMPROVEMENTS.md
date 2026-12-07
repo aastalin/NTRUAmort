@@ -485,13 +485,15 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
   - Digit 直接分解進工作區的列（`helper::gadget_decomposition_rows`，和 `gadget_decomposition` 是同一個迴圈），在原位做 NTT；digit 和收集列不再每次配置 `Poly`。
 
 **參照實作（`src/P2_ref.cpp`）。** 7010691 的 `p2_layer0`、`p2_layer2`、`cmux_layer_ntt`、`sign_rotate_ntt`、`finalize_ntt`、`keySwitching`，以及它們用到的 `decompose_ntt`、`ep_ntt`。用 script 從 `git show 7010691:...` 複製，只做機械式的改名：函式名加 `_ref`；被移除的成員 `ws_*`、`p2_ws` 換成它們自己的工作區，大小和 7010691 相同。只有測試呼叫它們。它們是這一步、以及之後 kernel 和 Stack A 兩步的逐位元基準（plan 3.11）。
+- 複製的只是這幾個函式本身：它們和被測的程式共用 `helper.h` 的分解、內積和 reducer，以及 HEXL 的 NTT。這一步只把分解的檢查拆成獨立的函式（`gadget_decomposition_check`、`gadget_decompose_raw_check`），迴圈本體逐字相同，bitid 的 51 組也證明輸出不變。之後改這些共用函式的步驟（kernel、Stack A），要讓參照實作繼續用原本的版本（例如 kernel 那一步的 `hexl` back end），它才仍是獨立的基準。
 
 **測試 `[threads]`**（每個 TEST build 都跑，見第 4 節）：沒有 OpenMP 時用模擬的 owner，`plan_owners = P` 讓一個執行緒依序跑 P 個 owner，正向或反向，所以每個 piece、seam 和 fix-up 在任何 build 都會被測到。比對對象是參照實作，用 `memcmp` 逐位元比；陣列和金鑰都是測試自己產生的亂數（逐位元比對不需要加密）。只有 T5 為升高模數的那組 key switch 從取樣器產生金鑰；`[threads]` 排在其他群組後面（之後只有 `[seed]`，它只檢查兩組金鑰不同），所以前面的群組抽到的數不變。
-- T1 規劃器：n = 1024–8192、M = n/w ≥ K 的每個位移、K = 4／8／16、S = 4／8／16（A = min(max(S, K), M)）、P = 1..64、4T、n/A，共 22,572 個 plan [M]：piece 依類別順序剛好蓋住 [0, n)；長度是 A 的倍數且 ≥ K − 1；P = 1 時全是整個類別；seam 數 ≤ 2(P − 1)；各 owner 範圍大小最多差 A；每個被切開的類別，pred 剛好形成一個環。另外檢查不合法的輸入會被拒絕。
+- T1 規劃器：n = 1024–8192、M = n/w ≥ K 的每個位移、K = 4／8／16、S = 4／8／16（A = min(max(S, K), M)）、P = 1..64、4T、n/A，以及 owner 比 block 多、有空 owner 的 2n/A 和 4096（dynamic 排程的 4T 最多是 4 × 1024），共 23,256 個 plan [M]：piece 依類別順序剛好蓋住 [0, n)；長度是 A 的倍數且 ≥ K − 1；P = 1 時全是整個類別；seam 數 ≤ 2(P − 1)；各 owner 範圍大小最多差 A；每個被切開的類別，pred 剛好形成一個環。另外檢查不合法的輸入會被拒絕。
 - T2 第一層和這個 build 的每個 2-bit 層：P = 1、3、7、64、n/A，正向和反向，K_0 存的和推出的兩種，都和 `p2_layer0_ref`／`p2_layer2_ref` 逐位元相同。
 - T3 極端情況：P = n/A（每個 piece 一個 block，seam 最多）；每類 source 最少的那一層（n=2048、8192 是 M = K = 4，只有整個類別的小 piece；n=1024、4096 是 M = 8）。
 - T4 sign step（含指數為 0 時跳過的規則）、每個 CMux 層、P2 的奇數 1-bit 層（位移 2^(ℓ_pos−1)）：P = 1、2、3、7、64 個列範圍，正向和反向，和參照實作逐位元相同。
 - T5 `finalize_ntt` 和 `keySwitching`：owner 數 1、2、3、4、7（7 整除不了 n 和 N），正向和反向，以及不帶 context，在 q 和升高的 Q′（2^28 的表中質數，預設 gadget）各一次：和 `finalize_ntt_ref`／`keySwitching_ref` 相同，也和原本的逐項取模版本（`[extKS]` 的 `reference_key_switch`）相同。
+- T2、T4、T5 的每個情況在同一個 context 上跑兩次：第一次是新的 context（同時把它配置成這個情況需要的大小），第二次之前把 context 裡所有的工作列、P2 列、seam 列、key switch 的累加列和部分和、finalize 列都填上固定的值 0x0F0F0F0F0F0F0F0F（< 2^60，加錯了也不超出 reducer 的輸入上限），CMux 的輸出列也一樣。兩次都要和參照實作逐位元相同。新的 context 的列都是 0，一列的第一個貢獻該「指定」卻寫成「累加」時，在那裡結果仍然正確；`ctx0` 和多執行緒用的 context 會留著上一層、上一次 bootstrap 的值，那時才會算錯（審查時發現：這樣改壞 seam 的程式，序列 build 原本測不到）。
 
 **驗證（第一部分，程式是 89ff15f，開發機，序列 build）[M]：**
 - TEST（全部群組）全部通過：n=2048 VAR8 P2 104 項、n=8192 VAR8 P2（有奇數 1-bit 層）107 項、n=2048 VAR8 P0（沒有 `ENABLE_P2`）104 項、n=2048 VAR8 P2 加 `P2_DERIVE_K0` 104 項、n=2048 升高模數的 preset（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-120 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8`）105 項。`NTRU_TESTS=threads` 在 n=1024、4096 是 17、21 項，也全部通過。
@@ -518,7 +520,8 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
   - dynamic：P2 的每一層切給 4T 個 owner，每個執行緒做完一個 owner 再拿下一個（`omp for schedule(dynamic,1)`）。以列為單位的階段（P0 的 sign step 和 CMux 層、P2 的奇數 1-bit 層、finalize 的列）每 16 列一塊，同樣做完再拿：繞回的 CMux 列（多一次 `ksk_aut` 的 external product）和機器的抖動就被吸收掉。
   - static：每層 T 個 owner，每個執行緒一個（一段連續的範圍）。
   - 兩種排程算出來的每個 piece、每一列都相同，只是誰算的不同；design_threads 在這台 VM 上量到 dynamic 比較快（第 0、5.1 節 [M]）。
-- `OMP_PROC_BIND`、`OMP_PLACES`：照 OpenMP 的定義綁定執行緒，量速度時建議 `OMP_PROC_BIND=close OMP_PLACES=cores`。報表印出這兩個變數和 affinity mask 的 CPU 數，執行緒比 CPU 多時印紅字警告（可以試 `OMP_WAIT_POLICY=passive`）。
+- `OMP_PROC_BIND`、`OMP_PLACES`：照 OpenMP 的定義綁定執行緒，量速度時建議 `OMP_PROC_BIND=close OMP_PLACES=cores`。報表印出這兩個變數、`OMP_WAIT_POLICY` 和 affinity mask 的 CPU 數；實際的 team 比 CPU 多時印紅字警告（可以試 `OMP_WAIT_POLICY=passive`）。
+- `OMP_THREAD_LIMIT`、`OMP_DYNAMIC`（以及巢狀區域）可能讓 OpenMP 給的 team 比要求的 T 小；工作照樣依實際的 team 分配（R7），輸出不變，報表寫出實際的 team（見下面的報表）。
 - 序列 build 一律 1 個執行緒，不看這些變數（報表註明 `OMP_NUM_THREADS`、`NTRU_THREAD_SCHED` 被忽略）；profile build 也是 1 個執行緒。`set_threads()` 在這兩種 build 一律變成 1，其他 build 限制在 1–1024。
 
 平行區域（每個階段一個；檢查、工作區與 seam 列的配置、plan 的查詢都在進入之前，序列地做）：
@@ -542,10 +545,11 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 - BOOTSTRAP 和 FAILURE_PROBABILITY 的參數報表多兩行 `threads:`，例如 n=2048 VAR8 P2、4 個執行緒：
   ```
     threads: 4 (OMP_NUM_THREADS=4 (overrides THREADS=4)), schedule dynamic (NTRU_THREAD_SCHED unset): P2 layers in 16 owners (4 per thread, dealt one at a time): pieces per layer 16/16/16/32, split 16/16/16/0; rows in chunks of 16 dealt one at a time; external key switch in 4 index ranges
-      OMP_PROC_BIND unset, OMP_PLACES unset, affinity 4 CPUs; context: workspaces 4 x 0.34 MiB, arrays 32.06 MiB, seams 0.75 MiB
+      OMP_PROC_BIND unset, OMP_PLACES unset, OMP_WAIT_POLICY unset, affinity 4 CPUs; context: workspaces 4 x 0.34 MiB, arrays 32.06 MiB, seams 0.75 MiB
   ```
   序列 build 是 `threads: 1 (serial build: THREADS=1, no OpenMP): one owner: every P2 layer runs whole classes (the serial loop)`，加上同樣的第二行。報表印出之前先把 context 配置好（`prepare_context()`：工作區、陣列、finalize 列、部分和、各層的 plan 和 seam 列），所以之後的 bootstrap 不再配置記憶體。
-- BOOTSTRAP 的計時表多三行：`Throughput`（每秒 message 數 = n × 次數 ÷ 時間）、`Core-time / msg`（T × latency ÷ n；和別人單執行緒的結果比，要用這一個）、`CPU time / msg`（整個 process 的 CPU 時間 ÷ (n × 次數)，包含等待中的執行緒）。
+- 印第一行之前先開一個空的平行區域，看 OpenMP 現在給 T 個執行緒的區域多大的 team。比 T 小時，第一行在來源後面註明，例如 `threads: 4 (OMP_NUM_THREADS=4 (overrides THREADS=4); OpenMP gives a region of 4 threads a team of 2 here (OMP_THREAD_LIMIT=2, OMP_DYNAMIC unset): the work is dealt over the actual team), schedule dynamic ...`，CPU 不夠的警告也用實際的 team。`OMP_DYNAMIC=true` 時 team 隨機器的負載變，這只是印報表那一刻的值。
+- BOOTSTRAP 的計時表多三行：`Throughput`（每秒 message 數 = n × 次數 ÷ 時間）、`Core-time / msg`（T × latency ÷ n；和別人單執行緒的結果比，要用這一個）、`CPU time / msg`（整個 process 的 CPU 時間 ÷ (n × 次數)，包含等待中的執行緒）。Core-time 的 T 是計時的那幾次 bootstrap 裡 OpenMP 實際給過的最大 team（`BootContext::max_team`）；和要求的 T 不同時寫成 `T = 2 threads: the largest team OpenMP gave, 4 asked for`。
 - `ENABLE_MEMORY_CHECK` 多印 context 的工作區、陣列和 seam 的位元組數。
 
 怎麼量速度：
@@ -556,18 +560,19 @@ OMP_PROC_BIND=close OMP_PLACES=cores NTRU_THREAD_SCHED=dynamic ./build/ntru_benc
 OMP_PROC_BIND=close OMP_PLACES=cores NTRU_THREAD_SCHED=static  ./build/ntru_bench
 ```
 - 一個 process、同一組金鑰和輸入。每一輪依列出的順序把每個執行緒數各跑一次，共 `BENCH_ITERS` 輪（交錯著跑，機器負載的變化平均分到每個執行緒數）；開始計時之前，先把每個執行緒數的 context 配置好。
-- 每個執行緒數一列：latency 的平均、標準差、最小、最大，amortized（latency ÷ n），每秒 message 數，core-time（T × latency ÷ n），對 T = 1（清單裡沒有 1 時對第一個值）的加速和效率；OpenMP 實際給的 team 比 T 小時，在 T 後面的括號裡註明。
+- 每個執行緒數一列：latency 的平均、標準差、最小、最大，amortized（latency ÷ n），每秒 message 數，core-time（T × latency ÷ n），對 T = 1（清單裡沒有 1 時對第一個值）的加速和效率；OpenMP 實際給的 team 比 T 小時，在 T 後面的括號裡註明，core-time 和效率也用實際的 team 算。
 - 最後一行 `ciphertexts identical across thread counts: yes (hash ... = CIPHERTEXT_HASH, ... bootstraps)`：每一次的輸出都和這次執行的 `CIPHERTEXT_HASH` 比；不同時印紅字 `NO` 和不同的那幾次。
 - 吞吐量（同時做幾個獨立的 bootstrap）：同時跑幾個單執行緒的 process，每個用 `taskset -c <core>` 綁一個 core；每個 process 有自己的金鑰和陣列（n=2048 每個約 0.1–0.2 GiB [Mod]）。設計在這台 VM 上量到 4 個 process 時每個的效率是 0.88–0.98（n=2048）、0.95–0.99（n=8192）[M, design_threads 第 0 節]。
 - **論文的主要比較仍是單執行緒的列**（`docs/COMPARISON.md` 第 9 節的規則）。多執行緒的數字另外列表，寫明 T、排程、綁定方式，並報 core-time per message；多執行緒的 amortized 時間不能直接和別人單執行緒的數字比。
 - 開發 VM 的數字只是這台 VM 的 [M]，論文用的數字只能來自 c8a（第 7 節）。
+- 加速只能在沒有其他工作的機器上量：先確認沒有其他 process 在用 CPU，不能只看 1 分鐘的 load average。`OMP_WAIT_POLICY` 沒設時，libgomp 的執行緒在每個 barrier 先空轉等待（執行緒數超過 CPU 數時才縮短空轉）；機器上還有其他工作時，空轉的執行緒和那些工作搶 CPU，T = 4 可能比 T = 2、甚至 T = 1 還慢。審查時在 1 分鐘 load 6–9 的這台 VM 上量到：n=2048 VAR8 P2、`BENCH_ITERS=2` 的 T = 4 對 T = 1 只有 ×0.77，`OMP_WAIT_POLICY=passive` 時 ×1.25；同一個 build 在空閒時是 ×3.45 [M]。所以共用、可能有其他負載的機器用 `OMP_WAIT_POLICY=passive`，並在紀錄裡寫明（報表的第二行 `threads:` 印出它）；要報的加速用空閒機器上的預設值量。
 
 測試（第二部分新增；第 4 節的 `[threads]`）：
 - OpenMP build 的 T2、T4、T5 另外用真的 team 重跑：T = 2、3、4 個執行緒，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A（T2）或 64（T4、T5）個 owner、反向。每一行寫出實際 team 的最大值；項數不變。
 - T6（OpenMP build；序列 build 印一行略過）：用 T = 1、T = 4 dynamic、T = 4 static 三個 context 跑整個 bootstrap，密文雜湊都相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑（測試主要的那組金鑰），以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數，預設 gadget，σ_e = 8）的 P0、P2 路徑。
-- T8：`set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024。OpenMP build 另外在 2 個執行緒的外層平行區域裡（`omp_set_max_active_levels(1)`：巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，和參照實作逐位元相同。
+- T8：`set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024。工作區（審查後加的一項）：公開的 `ep_ntt(out, d_hat, key, g)` 拿到比 `gadget_Q`、`gadget_aut` 長的 gadget（15 位，gadget 的上限）時，把執行緒 0 的 digit 列配置到夠用，digit 和輸出都等於直接分解的結果；digit 列放不下 gadget 的工作區會被拒絕（`decompose_ntt` 丟例外，不會寫到列外面）。OpenMP build 另外在 2 個執行緒的外層平行區域裡（`omp_set_max_active_levels(1)`：巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，和參照實作逐位元相同。
 - T9：在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的執行緒的例外（static 排程和單執行緒時是 thread 0），沒有 terminate；拿掉 hook 之後同一個 context 照常算出相同的結果。序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static，以及 T = 3 static 配 7 個 owner、反向。
-- 項數：每個 build 多 T8、T9 兩項；OpenMP build 再多 T6 四項和 T8 的巢狀區域一項。
+- 項數：每個 build 多 T8、T9 兩項（審查後 T8 再加工作區一項）；OpenMP build 再多 T6 四項和 T8 的巢狀區域一項。
 
 `bitid.sh` 的多執行緒檢查（用法見 `scripts/README.md`）：多執行緒的 build 拿序列 build 的 golden 檔比，每一行都要相同：
 ```bash
@@ -586,6 +591,29 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 - CMake：`THREADS` 是 0、04、abc、−2、1025，`BENCH_THREADS` 是 `1,,2`、`0,2`、`1 2`、`1,2000`，`BENCH_THREADS` 沒有 `THREADS` ≥ 2，`BENCH_THREADS` 加 `ENABLE_PROFILE`，以及找不到 OpenMP（`-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE`）時都報錯；超過 CPU 數、`LEGACY_BOOTSTRAP`、native、`ENABLE_PROFILE`、`BENCH_THREADS` 配 TEST／FAILURE_PROBABILITY／native 時警告；同一個 build 目錄重跑 cmake 不帶 `THREADS` 就回到序列 build（cache 裡沒有 `THREADS`）。序列 build 不連結 libgomp。`-Wall -Wextra` 下新程式沒有警告。
 - 速度：這一部分驗證時，這台 4 vCPU 的 VM 上同時有其他測試在跑（load average 5–6），一個 4 執行緒的 bootstrap 每個執行緒只分到 20–30% 的 CPU（`top -H`），所以這裡量到的加速沒有意義（上面那次 `BENCH_THREADS`：T = 2 ×1.84、T = 4 ×1.23）。T = 4 的加速，以及序列 build 對 7010691 的速度，在計時階段於空閒的機器上量。
 
+**審查（9c03615）與修正（da6ff60）[M]：**
+
+兩位驗證者（序列、多執行緒）和一位審查者檢查了 89ff15f–9c03615。驗證的結果：
+- 逐位元（`S1_7010691.txt`，full 矩陣 51 組）：序列 build PASS（ee43944 和 9c03615 各一次）；`THREADS=4` 在 `OMP_NUM_THREADS=4`、`OMP_NUM_THREADS=1`、`OMP_NUM_THREADS=4 NTRU_THREAD_SCHED=static` 下各 51 組 PASS，每一行都和序列 build 的 golden 相同。整份報表：序列 build 只比 7010691 多出 `threads:` 兩行（BOOTSTRAP 另外多計時表的三行）；多執行緒的報表除了 `threads:` 兩行和計時的數字，和序列 build 逐行相同。
+- `THREADS=4` 的完整 TEST：n=8192 VAR8 P2（`OMP_NUM_THREADS` 4／3／1）各 114 項、n=4096 升高模數的 preset（1／3／4）各 115 項，全部通過；序列 build 的 n=4096、8192 VAR8 P2 各 107 項全部通過。
+- BOOTSTRAP（`FIXED_SEED=7`）：n=2048 VAR8 P2 在 T = 2、3、4、7 兩種排程各 10 次，再加 41 次其他的執行（`OMP_THREAD_LIMIT`、`OMP_DYNAMIC`、`OMP_PROC_BIND`／`OMP_PLACES`、T = 16／64／1024、`taskset`，以及 P0、升高模數、LEGACY、n=8192 的路徑），密文雜湊全部等於 golden（121 次）；FAILURE_PROBABILITY（n=2048 升高模數，`FAIL_KEYS=2 FAIL_TRIALS=8`）序列和 4 個執行緒的報表除了 `threads:` 兩行完全相同。ASan＋UBSan（`THREADS=4`）沒有報告。
+
+找到的問題，以及 da6ff60 的處理：
+1. **測試看不到 seam 的第一個貢獻寫錯**（中；序列驗證者和審查者）。T2／T3、T4、T5 每個情況都用新的 context，列都是 0：把 middle layer 一個 split piece 的 carry tail 從「指定」改成「累加」（在 repository 外的副本裡），序列 build 的 `[threads]` 21 項全部通過，`THREADS=4` 只有整個 bootstrap 的 T6 抓到。修正：每個情況在同一個 context 上跑兩次，第二次之前把工作列都填上舊值（見上面「測試 `[threads]`」）。之後 kernel（`LAST_TAIL` block）和 Stack A（K = 8 的 seam）兩步會改寫的正是這段程式。
+2. **公開的 `ep_ntt`／`decompose_ntt` 拿比 `gadget_Q`、`gadget_aut` 長的 gadget 時寫到 digit 列外面**（低；序列驗證者和審查者）。7010691 是在 `decompose_ntt` 裡依 g 配置；9c03615 的 `prepare_ws` 只依 `gadget_Q`、`gadget_aut` 配置，ASan 報 heap-buffer-overflow（13 位的 gadget）。目前沒有程式傳別的 gadget，Stack A 的每層 gadget 會傳。修正：wrapper 依 g 配置執行緒 0 的 digit 列（`prepare_ws(ctx, L_other)`）；`decompose_ntt(ThreadWs&)` 在列放不下 gadget 時丟例外，不再寫到外面；T8 多一項檢查。同一個 ASan 程式在 da6ff60 沒有報告，輸出和 7010691 相同（out[0] = 2736561）。Stack A 加每層 gadget 時，`prepare_ws` 要依那些 gadget 裡最長的配置。
+3. **報表和 core-time 用要求的執行緒數，不是 OpenMP 實際給的 team**（低；多執行緒驗證者和審查者）。`OMP_NUM_THREADS=4 OMP_THREAD_LIMIT=2` 時只有 2 個執行緒在跑，報表卻寫 4 個，core-time 多算一倍，`BENCH_THREADS` 的 `4 (2)` 那一列效率是 0.48；`OMP_DYNAMIC=true` 在有負載時給 1–2 個執行緒，報表還印出 CPU 不夠的警告。修正見上面「報表」和「怎麼量速度」：同樣的執行改成印出 `OpenMP gives a region of 4 threads a team of 2 here`，core-time 用 T = 2，那一列的效率是 0.94；不再有錯的警告。密文雜湊不變。
+4. **機器有其他負載時，預設的空轉等待讓 T ≤ CPU 數反而比較慢**（低；多執行緒驗證者；效能，不影響正確性）。見上面「怎麼量速度」的最後一點；報表多印 `OMP_WAIT_POLICY`。
+5. **`[lut]` p = 4 的單一金鑰門檻偶爾失敗**（低；序列驗證者，既有的 P3-C 檢查）。這一步的驗證裡兩次（RMS ÷ 模型 1.170、1.182）。在 9c03615 的副本裡對 260 把新金鑰各算一次：RMS 多出來的部分是誤差的平均（q 上的 key switch 每把金鑰固定的偏移，R4-1），去掉平均之後的分散都在 0.92–1.11；唯一 RMS 超過 1.15 的金鑰（1.159）平均是 −0.60 σ、分散 0.99。模型只算變異數。修正：分散和平均分開檢查（見第 4 節 `[lut]` 那一列）。
+6. **參照實作和被測的程式共用 `helper.h` 的分解**（極小；序列驗證者）。這一步不是缺陷：迴圈本體逐字相同，bitid 也證明輸出不變；在上面「參照實作」那一段寫明共用了哪些函式，以及之後的步驟要怎麼保持參照實作獨立。
+7. **T1 沒有 owner 比 block 多的 plan**（極小；序列驗證者）。dynamic 排程的 4T 在 `THREADS` 大時會超過 n/A；T1 加上 2n/A 和 4096 個 owner（23,256 個 plan，全部通過；序列驗證者另外窮舉 n = 2^10–2^14、P = 1..4100 的 122,820 個 plan，也全部通過）。
+
+修正之後的驗證（da6ff60，開發機）：
+- TEST（全部群組）n=2048 VAR8 P2：序列 build 107 項、`THREADS=4`（`OMP_NUM_THREADS=4`）112 項，全部通過；`[threads]` 在序列 build 22 項、`THREADS=4` 27 項（T2、T4、T5 的每一行都是「fresh and on stale rows」，真的 team 最大是 4）。n=8192 VAR8 P2 的 `THREADS=4` build，`NTRU_TESTS=threads`（`OMP_NUM_THREADS=4`）29 項全部通過（P 最多 2048 個 owner，T4 含奇數 1-bit 層）。
+- 逐位元（`S1_7010691.txt`）：序列 build 的 quick 矩陣 10 組 PASS；`THREADS=4`、`OMP_NUM_THREADS=4` 的 full 矩陣 51 組 PASS（記錄的 51 次執行都是 T=4 dynamic），同一個 build 目錄再跑 quick 矩陣 10 組也 PASS（沒有重新編譯）；每一組都沒有改變、缺少或新增的行。序列 build 的整份報表和 7010691 比，原有的每一行都按順序保留，只多出 `threads:` 兩行（BOOTSTRAP 另外多計時表的三行）。
+- 測試抓不抓得到錯（從目前的程式一次改壞一行，在 repository 外的副本裡，序列 build，`NTRU_TESTS=threads`）：沒改的 22 項全部通過；middle layer 的 carry tail 不指定（上面第 1 點那個）6 項失敗、wrapped tail 6 項、middle layer head（也影響 P = 1）8 項、第一層的 tail 2 項、第一層的 head 2 項、key switch 的累加列不清零 4 項、wrapper 不依 g 配置 1 項（T8）；拿掉 `decompose_ntt` 的檢查時 T8 寫進空的列，程式直接當掉，不會悄悄通過。
+- 報表：同一個 n=2048 VAR8 P2 `THREADS=4` 的 BOOTSTRAP（`BENCH_THREADS=1,2,4`），`OMP_THREAD_LIMIT=2` 和 `OMP_NUM_THREADS=7 OMP_DYNAMIC=true` 時如第 3 點；`CIPHERTEXT_HASH` 都是 golden 的 `3a2d1604f8dc072b`。
+- `-Wall -Wextra`：序列和 `THREADS=4` 的 TEST、BOOTSTRAP build 沒有新的警告。
+
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
 
 | 測試 | 內容 |
@@ -603,16 +631,16 @@ scripts/bitid.sh check GOLDEN --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREAD
 | `[p2]` 端到端 | P2 bootstrap 的解密和 1-bit 版本相同，也等於 NAND |
 | `[lut]` test vector | p = 2、4、8、16：對全部 2N 個指數，(tv·X^e)₀ + offset 在每個訊息的格子裡等於表值，而且處處是 Q/(2p) 的倍數（捨入 ≤ 1）；p 不是 2 的冪時拒絕 |
 | `[lut]` p=2 | 二元金鑰上的 NOT 與常數表，全部 n 個輸出正確 |
-| `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確，RMS ÷ p 版模型在各組設定是 0.93–1.08（一把金鑰、一次 bootstrap；檢查門檻 0.8–1.15）；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
+| `[lut]` p=4 端到端 | f_Q = 1 + 8f′ 的金鑰：P0 路徑全部正確；輸出誤差去掉平均之後的分散 ÷ p 版模型在 0.8–1.15 之間，平均的絕對值小於 1 個模型 σ（一把金鑰、一次 bootstrap；三個數和 RMS 都印出）。模型是變異數；平均是這把金鑰在 q 做 key switch 的固定偏移（digit 平均 −1/2，R4-1），模型沒有算進去，所以分開檢查（R4-5 審查後；以前檢查 RMS ÷ 模型，偏移大的金鑰會到 1.17、1.18 而失敗）。n=2048 VAR8 P2、`ACC_WIDTHS=5,5,5,5,5` 的 260 把金鑰：分散 0.92–1.11，平均 −0.60～+0.41 σ（金鑰之間的標準差 0.19），RMS 0.93–1.16（1 把超過 1.15：平均 −0.60 σ、分散 0.99）；預設寬度的 30 把：分散 0.95–1.07，平均 −0.40～+0.31 σ [M]；原始路徑逐位元相同；P2 路徑正確；把輸出再 bootstrap 一次也全部正確；產生金鑰之後再改 p 會被拒絕 |
 | `[twokey]` | F 的權重約 n/2、f_s 權重 h 且通過 rejection 規則；key switch 雜訊 RMS ÷ 模型 0.98–1.02（門檻 0.95–1.05）；NAF digit 正確；NAND 在 P0、原始路徑（逐位元相同）、P2 路徑都正確；σ_e < 1 會被拒絕 |
 | `[twokey]` LUT | two-key 下 p = 4 的非對稱查表：繞回的起點依 f_s 決定，P0、P2 路徑全部正確 |
 | `[ksraise]` | R4-1，每個 TEST build 都跑（和 `KS_QBITS` 無關）：Q′ = 2^28 的表中質數、它的預設 gadget (512, 2, 10)、p = 4、σ_e = 8。(1) `set_ks_modulus` 在一把金鑰、2^28+1（合成數）、268,435,399（質數但 ≢ 1 mod 2n）、786,433（< q）、2,147,352,577（> 2^30）、`gen_sk_key()` 之後都會被拒絕並寫出原因，升高之後的 `set_two_key(false)` 也會被拒絕；(2) l′ = 2、drop′ = 10，每個 KSK word < Q′；(3) Q′ 上的分解（隨機值與 0、Q′−1、Q′/2、Q′/2+1）：digit 在 [−B′/2, B′/2)，重組誤差 ≤ 2^(drop′−1)；(4) `init_gadget(16, 16760833, 16)` 可以建立（沒有「丟失進位」的檢查），[2^24 − 2^15, Q′−1] 的 16,385 個輸入、以及最高位繞回的 16,385 個輸入，重組誤差都 ≤ 2^15（窮舉）；(5) Q′ 上延後取模的 key switch 和逐項取模的版本、加上同樣的 Q′ → q，逐位元相同；(6) 2 × n 個隨機 accumulator 經過 `finalize_ntt()`，誤差 RMS ÷ √(E_ms + E_ks) 在 0.95–1.05；(7) p = 4 查表走 P0 路徑全部正確，RMS ÷ 修正版模型在 0.8–1.15；(8) 原始路徑逐位元相同；(9) P2 路徑全部正確；(10) p = 2 的金鑰做 NAND 全部正確；(11) 只在 `KS_QBITS` build：這個 build 的 Q′ 是質數、≡ 1 mod 2^14、b 位，Q′ 上的 gadget l′ ≤ 4（其他 build 印一行略過） |
-| `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（22,572 個 plan 的不變量，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
+| `[threads]` | R4-5，每個 TEST build 都跑（第 3 節 R4-5）：T1 layer 的規劃器（23,256 個 plan 的不變量，含有空 owner 的 2n/A 和 4096 個 owner，以及拒絕不合法的輸入）；T2／T3 第一層、每個 2-bit 層和每類 source 最少的那一層，切成 piece（模擬 P = 1、3、7、64、n/A 個 owner，正向和反向，K_0 存的和推出的）之後和 7010691 的 layer 逐位元相同；T4 sign step、CMux 層、奇數 1-bit 層依列範圍切開後逐位元相同；T5 `finalize_ntt` 和 `keySwitching` 在 1、2、3、4、7 個 owner 下，於 q 和升高的 Q′，和 7010691 的版本以及逐項取模的 key switch 相同；T2、T4、T5 的每個情況先在新的 context、再在工作列都填上舊值的同一個 context 上各跑一次。第二部分：OpenMP build 的 T2、T4、T5 另外用真的 team 重跑（T = 2、3、4，dynamic 和 static，預設的 owner 數和指定的 7 個 owner，以及 T = 4 配 n/A 或 64 個 owner 反向），check 那一行寫出實際 team 的最大值；T6（OpenMP build）整個 bootstrap 在 T = 1、T = 4 dynamic、T = 4 static 的密文雜湊相同，T = 1 的輸出解密正確：NAND 的 P0、P2 路徑，以及 p = 4 查表、two keys、key switch 在 Q′（2^28 的表中質數）的 P0、P2 路徑；T8 `set_threads(4)`、`(0)`、`(5000)` 在序列和 profile build 都是 1，OpenMP build 是 4、1、1024；`ep_ntt` 拿到 15 位的 gadget 時把執行緒 0 的 digit 列配置到夠用、結果等於直接分解的，digit 列放不下 gadget 的工作區被拒絕；OpenMP build 在 2 個執行緒的外層平行區域裡（巢狀區域實際只有 1 個執行緒，要求的是 4 個）跑 2-bit 層和 sign step，仍和參照實作逐位元相同；T9 在每個 piece 都丟例外的 hook：區域結束後重新丟出 thread id 最小的那個（static 排程時是 thread 0），沒有 terminate，之後同一個 context 照常算出相同的結果（序列 build 用模擬的 7 個 owner，OpenMP build 另外用 T = 4 dynamic、static 和 T = 3 static 配 7 個 owner 反向） |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
 
-R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。
+R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；
@@ -839,7 +867,7 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 - **R4-1 的安全度（S4 與 f_s）**：`KS_QBITS` 的 preset 只有在原版 DvW estimator 和 Lattice Estimator 對 S4（使用者金鑰 F 在 Q′）和 f_s（σ_e = 1）都通過之後才能宣稱；輸入見第 3 節 R4-1 的「安全度的關卡」和 `docs/estimator_inputs.md`。n=2048 的 S4 先跑。
 - **R4-5 多執行緒的速度**：開發 VM 上只有成對的倍數，論文要用的數字要在 c8a 上量（design_threads 第 13 節）：
   - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出。
-  - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。
+  - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）；報表的 `threads:` 行要寫出 T 個執行緒，沒有「OpenMP gives ... a team of」的註記。
   - 吞吐量：4 個單執行緒的 process 同時跑，每個用 `taskset` 綁一個 core。
   - 16 vCPU 以上的機器：T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）；n=8192 在多執行緒時可能受記憶體頻寬限制（design_threads 8.2 [Inf]）。
   - 論文的主要比較仍是單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式，並報 core-time per message。
