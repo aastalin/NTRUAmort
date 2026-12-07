@@ -150,13 +150,13 @@ for t in "${KTUS[@]}"; do
         function flush(   s, mac, f, d, der) {
             if (fn == "") return
             gsub(/kern::[a-z0-9_]+::\(anonymous namespace\)::/, "", fn)
-            # scatter_body<Mac, true, 4u, D, derived, false>: aligned, K = 4, its own D (not 0: the runtime-D
-            # body), the MIDDLE shape
-            if (match(fn, /scatter_body<[A-Za-z0-9_]+(<[A-Za-z0-9_]+>)?, true, 4u, [1-9][0-9]*u, (false|true), false>/)) {
+            # scatter_body<Mac, true, S = 4u, K = 4u, D, derived, false, true>: aligned, S = K = 4, its own D (not 0:
+            # the runtime-D body), the MIDDLE shape (no wrap), an exact gadget
+            if (match(fn, /scatter_body<[A-Za-z0-9_]+(<[A-Za-z0-9_]+>)?, true, 4u, 4u, [1-9][0-9]*u, (false|true), false, true>/)) {
                 s = substr(fn, RSTART, RLENGTH)
                 split(s, f, ", ")
                 mac = f[1]; sub(/^scatter_body</, "", mac)
-                d = f[4]; sub(/u$/, "", d); der = f[5]
+                d = f[5]; sub(/u$/, "", d); der = f[6]
                 acc[mac] = acc[mac] (acc[mac] == "" ? "" : " ") "D" d (der == "true" ? "d" : "s") "=" nz
                 if (!(mac in seen)) { seen[mac] = 1; order[++no] = mac }
                 if (mac == "MacIFMA52" && der == "false" && d + 0 <= 5 && nz > 0) warn = warn " D=" d "(" nz ")"
