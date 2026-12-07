@@ -32,7 +32,9 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   extrapolated from a fit to the DvW boundary of the P1 presets, instance S5, NOT estimated; eval/lut --acc,
   eval --acc-q S2=Q, `accvar`); 4c, the floor sigma_e >= sigma_min = max(1, q/2^b) of the F -> f_s switch
   (eval/twokey --qsigma-bits b, CMake TWO_KEY_QSIGMA_BITS) and twokey --h / --lpos; 4a, kappa (LUT_KAPPA: the next
-  bootstrap reads sums of kappa outputs) in the automatic sigma_e and the claim (eval/twokey --kappa)
+  bootstrap reads sums of kappa outputs) in the automatic sigma_e and the claim (eval/twokey --kappa);
+  `estimator-inputs` sections 6 (S5: the 4b Q and the LWE view of f') and 7 (f_s at sigma_min) list the inputs the
+  original estimators must confirm
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -2825,6 +2827,8 @@ def cmd_estimator_inputs(a) -> int:
                      "____", "____"])
     print_table(hdr, rows)
     estimator_inputs_s4(tab, dvw, hdr)
+    estimator_inputs_s5(dvw, hdr)    # R4-4: sections 6 (4b, S5) and 7 (4c, f_s at sigma_min)
+    estimator_inputs_4c(dvw, hdr)
     return 0
 
 
@@ -2929,6 +2933,142 @@ def estimator_inputs_s4(tab: KsTable, dvw: str, hdr) -> None:
                      f"{delta_bits(acc, tot):.3f} (R_pos=2^{p.l_pos})", "____", "____"])
     print_table(hdr, rows)
     print("\nAdd a row for every other b you run (5.1 lists the whole table).")
+
+
+# R4-4 (4b) LWE view of f': every accumulator preset (paper and P1 at their Q, the 4b candidates at the Param.h Q, VAR64
+# also at its fit prime): (name, s2, Q, error distribution of the Lattice Estimator)
+S5_LWE_ROWS = (("paper", 0.5, Q_PAPER, "ND.CenteredBinomial(1)"), ("VAR2", 2.0, 5_308_417, "ND.Uniform(-2, 2)"),
+               ("VAR4", 4.0, 11_778_049, "ND.Uniform(-3, 3)"), ("VAR8", 8.0, 25_417_729, "ND.CenteredBinomial(16)"),
+               *((f"VAR{c.s2:g}", c.s2, c.Q, f"ND.CenteredBinomial({int(2 * c.s2)})") for c in P4B_CANDIDATES[:3]),
+               ("VAR64_fit", 64.0, 209_651_713, "ND.CenteredBinomial(128)"),
+               (f"VAR{P4B_CANDIDATES[3].s2:g}", P4B_CANDIDATES[3].s2, P4B_CANDIDATES[3].Q, "ND.CenteredBinomial(256)"))
+S5_BETA_MIN = 335                  # DvW requirement of the accumulator ring (N = 1024, lattice dimension 2048), as P1
+
+
+def estimator_inputs_s5(dvw: str, hdr) -> None:
+    """estimator-inputs section 6 (R4-4 4b, design_presets 3.2 / 3.7): S5 = the accumulator with noise wider than 8 at
+    an extrapolated Q (DvW at the fit, -0.5 and -1 bit primes and the Param.h presets) and the LWE view of f' for
+    every preset."""
+    A, B = acc_fit()
+    v128 = P4B_CANDIDATES[3]
+    rule_q = prime_below(dvw_log2Q(v128.s2) - 1.0)
+    print("\n## 6. R4-4 4b: accumulator noise wider than 8 (S5)\n")
+    print("With R4-4 the noise of bsk/ksk_aut may be as wide as the accumulator key f_Q = 1 + 2p f' (p = 2^MSG_BITS):")
+    print("s2 <= Var(f_Q) = 2p^2 (CMake, gen_sk_key() and noise_model.py refuse more), so the DvW input min(Var(f_Q), s2)")
+    print("is s2. The presets ACC_PARAM=VAR16 / VAR32 / VAR64 / VAR128 (noise CBD(2 s2); MSG_BITS >= 2 / 2 / 3 / 3) take")
+    print("Q from a fit to the DvW boundary of the four P1 presets, (ln Q)^2 = A + B ln s2 with "
+          f"A = {A:.5f}, B = {B:.5f}")
+    print("(noise_model.py accvar): Q is EXTRAPOLATED from the DvW fit (A, B), NOT estimated. No security claim for")
+    print("s2 > 8 before 6.1 and 6.2 pass with the ORIGINAL tools.")
+    print("A second instance DvW does not cover (design_presets 3.2): f_Q = 1 + 2p f', so every EncV or ksk_aut row c with")
+    print("a guessable message gives (2p c) f' - e = -c (+ known terms) mod Q: ring-LWE with secret f' (ternary,")
+    print("P(0) = 1/2) and error e, the bsk/ksk_aut noise (the \"LWE view of f'\"). It has never been run for any preset,")
+    print("VAR8 and the older ones included, so 6.2 lists it for every preset.")
+    print(f"Decision rule (plan C1): for each s2 the largest candidate <= 2^27.6 with beta >= {S5_BETA_MIN} (6.1) and "
+          "lambda >= 128 (6.2)")
+    print("becomes the preset Q; then Phase B of the 3/4-bit presets is re-derived (S5b, `lutpresets --acc-q`). VAR128")
+    print(f"lies outside the rule: its preset {v128.Q:,} (2^{math.log2(v128.Q):.3f}, also above 21 Q < 2^32) is an "
+          "experimental")
+    print(f"placeholder at the fit prime, listed for information; the rule's s2 = {v128.s2:g} candidate would be "
+          f"{rule_q:,} (2^{math.log2(rule_q):.3f}),")
+    print("the -1 bit prime of 6.1.")
+
+    print(f"\n### 6.1 DvW estimator (N = {N_ACC}, beta >= {S5_BETA_MIN})\n\n```sage")
+    print('load("estimator.sage")   # NTRUFatigue/estimator/estimator.sage (DvW), unmodified')
+    print(f"# S5: accumulator N = {N_ACC}, lattice dim {2 * N_ACC}; requirement beta >= {S5_BETA_MIN} (as for VAR2/4/8); "
+          "input = min(Var(f_Q), s2) = s2")
+    dvw_rows = []
+    for c in P4B_CANDIDATES:
+        for Q, role in accvar_rows(c.s2)[1]:
+            dvw_rows.append((c, Q, role))
+            print(f"{dvw.format(q=Q, n=N_ACC, var=float(c.s2))}   # VAR{c.s2:g}: Q = 2^{math.log2(Q):.3f}, {role}")
+    print("```\n")
+
+    print("### 6.2 Lattice Estimator: the LWE view of f' (every preset)\n")
+    print("Secret f' = ND.CenteredBinomial(1) (ternary, P(0) = 1/2); error the bsk/ksk_aut noise of the preset; dimension")
+    print(f"n = N = {N_ACC} (the accumulator degree, not the base n); m = 2N = {2 * N_ACC} (two ring samples) and "
+          f"m = 16N = {16 * N_ACC}")
+    print("(conservative: many EncV / ksk_aut rows). VAR64 also at its fit prime 209,651,713.\n\n```sage")
+    print("from estimator import *   # Lattice Estimator: LWE view of the accumulator (secret f', error the bsk noise)")
+    for name, s2, Q, xe in S5_LWE_ROWS:
+        base = f"acc_lwe_{name}"
+        for m, suf, note in ((2 * N_ACC, "", f"s2 = {s2:g}, log2(Q/sigma) = {math.log2(Q / math.sqrt(s2)):.2f}"),
+                             (16 * N_ACC, "_m16N", "conservative, 16 N samples")):
+            print(f"{base}{suf} = LWE.Parameters(n={N_ACC}, q={Q}, Xs=ND.CenteredBinomial(1), Xe={xe}, m={m}, "
+                  f"tag=\"ntru-amort-r4-acc-lwe-{name.replace('_', '-')}-Q{Q}{suf.replace('_', '-')}\")")
+            print(f"LWE.estimate({base}{suf})   # {name}: {note}")
+    print("```\n")
+
+    print("### 6.3 Record template (fill every ____ from the original tools)\n")
+    rows = []
+    for c, Q, role in dvw_rows:
+        k = msg_bits_for_noise(c.s2)
+        rows.append([f"S5 VAR{c.s2:g} {role.split(' (')[0]}", "accumulator (DvW)", N_ACC, 2 * N_ACC, f"{Q:,}", f"{math.log2(Q):.3f}",
+                     f"{c.s2:g} (noise s2; key var {2 * 4 ** k} at MSG_BITS >= {k})", "none: both halves noise",
+                     f"____ (need >= {S5_BETA_MIN})", "____", "n/a (LWE view: 6.2)", "n/a", "n/a", "____"])
+    for name, s2, Q, xe in S5_LWE_ROWS:
+        rows.append([f"acc LWE view {name}", "accumulator, LWE view of f'", N_ACC, 2 * N_ACC, f"{Q:,}",
+                     f"{math.log2(Q):.3f}", f"secret 0.5 (f'); error {s2:g} ({xe.replace('ND.', '')})",
+                     "LWE: secret f', error the bsk noise", "n/a (DvW: 6.1 / section 4)", "n/a",
+                     "____ (m=2N) / ____ (m=16N)", "n/a", "n/a (need lambda0 >= 128)", "____"])
+    print_table(hdr, rows)
+
+
+R4_4_FS_ROWS = ((2048, 35, (7, 8)), (4096, 26, (9, 10)), (8192, 23, (10, 11)))   # 4c: (n, h, l_pos) of design_presets 4.3
+R4_4_QSIGMA_BITS = 15             # GP25's level q/sigma_e = 2^15 (design_presets 4.3)
+
+
+def estimator_inputs_4c(dvw: str, hdr) -> None:
+    """estimator-inputs section 7 (R4-4 4c, design_presets 4.5): the sparse key f_s with the smaller h at the floor
+    sigma_e = sigma_min = q/2^15, the weakest sigma_e a TWO_KEY_QSIGMA_BITS=15 build can pick."""
+    b = R4_4_QSIGMA_BITS
+    print(f"\n## 7. R4-4 4c: two keys with a smaller h, f_s at the floor sigma_min = q/2^{b}\n")
+    print(f"With -DTWO_KEY=ON -DHAMMING=h -DTWO_KEY_QSIGMA_BITS={b} a build refuses a sigma_e below sigma_min = "
+          f"max(1, q/2^{b})")
+    print(f"(GP25's level q/sigma_e = 2^{b}). sigma_min is the weakest sigma_e such a build can pick (the automatic "
+          "sigma_e, the")
+    print("largest within P_FAIL_CLAIM - 2, is at or above it), so f_s is recorded at sigma_e = sigma_min. The DvW input")
+    print("min(h/n, sigma_e^2 + 1/2) = h/n does not depend on sigma_e. As in section 2, ND.SparseTernary models exactly")
+    print("h/2 entries +1 and h/2 entries -1, while the C++ sampler gives each of the h nonzero coefficients an "
+          "independent")
+    print("sign (a larger key space): record this modelling choice with lambda0. The record needs lambda0 - delta >= 128")
+    print("with the exact delta of the build's l_pos (7.3; the C++ report prints it as \"rejection sampling of the "
+          "sparse key\").")
+    print("These configurations are candidates gated by these runs (design_presets 4.3): none is a preset before they "
+          "pass.")
+    print("\n### 7.1 DvW estimator (input h/n)\n\n```sage")
+    print('load("estimator.sage")   # DvW: input min(h/n, sigma_e^2 + 1/2) = h/n')
+    for n, h, _ in R4_4_FS_ROWS:
+        q = paper_params(n).q
+        print(f"{dvw.format(q=q, n=n, var=repr(h / n))}   # n={n} f_s h={h}")
+    print("```\n")
+    print(f"### 7.2 Lattice Estimator: K_0 alone (m = n) and all K_l (m = L n, L = bit_width(q-1)) at sigma_e = "
+          f"sigma_min\n\n```sage")
+    print("from estimator import *   # Lattice Estimator")
+    for n, h, _ in R4_4_FS_ROWS:
+        q = paper_params(n).q
+        sig, L = two_key_sigma_floor(q, b), gadget_len(q, 2)
+        xs = f"Xs=ND.SparseTernary(n={n}, p={h // 2}, m={h - h // 2})"
+        name = f"fs_{n}_h{h}_sigmamin"
+        print(f"{name} = LWE.Parameters(n={n}, q={q}, {xs}, Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={n}, "
+              f"tag=\"ntru-amort-r4-4c-fs-n{n}-h{h}-sigmamin-K0\")")
+        print(f"LWE.estimate({name})   # K_0 alone; sigma_e = sigma_min = q/2^{b} = {sig:.2f}")
+        print(f"{name}_all = LWE.Parameters(n={n}, q={q}, {xs}, Xe=ND.DiscreteGaussian(stddev={sig:.2f}), m={L * n}, "
+              f"tag=\"ntru-amort-r4-4c-fs-n{n}-h{h}-sigmamin-all\")")
+        print(f"LWE.estimate({name}_all)   # conservative: all L={L} ring samples at sigma_min")
+    print("```\n")
+    print("### 7.3 Record template (fill every ____ from the original tools)\n")
+    rows = []
+    for n, h, lposes in R4_4_FS_ROWS:
+        q = paper_params(n).q
+        sig = two_key_sigma_floor(q, b)
+        for lp in lposes:
+            acc, _, tot = pacc(n, h, 1 << lp)
+            rows.append([f"two-key f_s n={n} h={h} l_pos={lp}", "base (sparse key)", n, 2 * n, f"{q:,}",
+                         f"{math.log2(q):.2f}", f"{h / n:.5f} (h/n; error sigma_min={sig:.2f})",
+                         "narrower side (key), halves not rescaled", "____ (7.1)", "____ (7.1)",
+                         "____ (K_0) / ____ (all K_l)", f"{delta_bits(acc, tot):.3f} (R_pos=2^{lp})", "____", "____"])
+    print_table(hdr, rows)
 
 
 # ---------------------------------------------------------------------------
