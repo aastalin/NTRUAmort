@@ -269,7 +269,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 **`schedule`：schedule 的搜尋（`search_schedules`；S5b 的 `lutpresets` 也包裝它）。**
 
 ```sh
-python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.781
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.781 [Mod]
 python3 scripts/noise_model.py schedule --n 4096 --claim -120 --two-key --ks-qbits 27    # plan 7.1：2/A4,3/A4,3/A4,2/A4 + (256,2,11)
 python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --target -64 --max-ksk-mib today --json
 python3 scripts/noise_model.py schedule --n 2048 --claim -120 --two-key --ks-qbits 26 --uniform --L 4,5   # 只看 item 1 的列
@@ -290,14 +290,14 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 整數的計數、大小和 noise 都由這個檔案的函式重算（`noise`、`cost_segments`、`macs_per_msg`、`bsk_bytes`……），引擎的 DP 只用來挑選。
 
 **`selftest` 新增的檢查（R4-3）：**
-- 今天的排法寫成 schedule（n = 2048／4096／8192 × NAND L4、2-bit L4、L5 KS(4,·,4)、L5 KS(8,·,6) × K_0 存或推出，共 24 組）：log2 p_fail 和 `noise(p, "p2", odd_ksaut=True)` 相同（schedule 這條路在有尾層時算一次 E_ksaut，和 C++ 相同；預設的 `odd_ksaut=False` 在 n=8192 差 0.10 到 2.93 bit），MAC = `macs_per_msg` + 4h（wrap 另列），transform、EncV、BSK（8 byte 和 panel）、`cost_terms`、`cost_segments` 完全相同。
-- 每層的 digit／捨去項和 n=2048 2^-100 點的數字（2^-110.0832、σ 4790.30、644／3,496（+0.1797）、36 EncV／129 列、BSK 48,611,328 B、KSK 64 MiB）。
-- 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）。
-- S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64。
-- EncV（3-bit 中間層 15），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
+- 今天的排法寫成 schedule（n = 2048／4096／8192 × NAND L4、2-bit L4、L5 KS(4,·,4)、L5 KS(8,·,6) × K_0 存或推出，共 24 組）：log2 p_fail 和 `noise(p, "p2", odd_ksaut=True)` 相同（schedule 這條路在有尾層時算一次 E_ksaut，和 C++ 相同；預設的 `odd_ksaut=False` 在 n=8192 差 0.10 到 2.93 bit [Mod]），MAC = `macs_per_msg` + 4h（wrap 另列），transform、EncV、BSK（8 byte 和 panel）、`cost_terms`、`cost_segments` 完全相同。
+- 每層的 digit／捨去項和 n=2048 2^-100 點的數字（2^-110.0832、σ 4790.30 [Mod]；644／3,496（+0.1797）、36 EncV／129 列、BSK 48,611,328 B、KSK 64 MiB [Exact]）。
+- 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064 [Mod]，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）[Exact]。
+- S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64 [Mod]。
+- EncV（3-bit 中間層 15 [Exact]），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
 - 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），全 digit 的 block 上限，K_0 推出的拒絕。
-- 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
-- 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）；均一的列也是候選（`--blocks current`、KS 在 q、KSK 上限：n=2048 的 2^-100、2^-120，n=4096 的 2^-120，n=8192 的 2^-100，每組的 winner 都不比那組今天的列貴；n=4096 2^-120 的 `kernels-vm` winner 就是今天的列，均一 E5、`ACC_WIDTHS=5,5,5,5,5`、沒有 `P2_SCHEDULE`，×1.000 [Mod]；沒有排法列兩次）。
+- 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs [Mod]），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
+- 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801 [Mod]），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759 [Mod]、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）；均一的列也是候選（`--blocks current`、KS 在 q、KSK 上限：n=2048 的 2^-100、2^-120，n=4096 的 2^-120，n=8192 的 2^-100，每組的 winner 都不比那組今天的列貴；n=4096 2^-120 的 `kernels-vm` winner 就是今天的列，均一 E5、`ACC_WIDTHS=5,5,5,5,5`、沒有 `P2_SCHEDULE`，×1.000 [Mod]；沒有排法列兩次）。
 
 ## `experiments/`
 
