@@ -4,8 +4,8 @@
 //   An ordinary TU of the library (the library's flags; no ISA-specific code):
 //   CPU detection, the request (NTRU_KERNELS or the build default), the plan
 //   with every bound verdict, and the tables of the NTT engines. The kernels
-//   themselves are in the kernel TUs (src/kernels/{scalar,avx512,ifma}.cpp),
-//   reached through their tables only.
+//   themselves are in the kernel TUs (src/kernels/{scalar,avx512,ifma,
+//   ifma_u32}.cpp), reached through their tables only.
 //---------------------------------------------------------------------------
 
 #include <algorithm>

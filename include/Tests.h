@@ -1703,8 +1703,13 @@ inline void test_threads_planner()
                             a = b;
                         }
                         if( !ok && !fails++ ) {
-                            first_fail = "n=" + std::to_string(nn) + " w=" + std::to_string(w) + " K=" + std::to_string(K)
-                                       + " A=" + std::to_string(A) + " P=" + std::to_string(P);
+                            // appended piece by piece: GCC 13's -Wstringop-overflow misreads "literal" + std::string (an insert at
+                            // position 0) when LTO inlines it here in the sanitizer builds (a false positive)
+                            for( const std::string& part : { std::string("n="), std::to_string(nn), std::string(" w="), std::to_string(w),
+                                                             std::string(" K="), std::to_string(K), std::string(" A="), std::to_string(A),
+                                                             std::string(" P="), std::to_string(P) } ) {
+                                first_fail += part;
+                            }
                         }
                     }
                 }
@@ -2674,9 +2679,10 @@ inline void test_kern_red()
 // FIRST|MIDDLE, MIDDLE, LAST; pieces 4 + 8 + 4 and 8 + 8 with seam fix-ups: MIDDLE into the tail,
 // FIRST|LAST_TAIL, LAST_TAIL; M = 4: FIRST|LAST), stored and derived K_0, D = 1..9 (1 and 9: the
 // runtime-D body; 2..8 their own) and the generic entry at D = 4, digit rows at the bound of every
-// forward mode the bounds accept (A = 1, 2, 4, 21), random and all-maximal rows, aligned and unaligned
-// rows and panels; single blocks S = 1..4 with no extra term, an addend or an extra product, out of
-// place, in place over row 0, the addend or the extra-product row, and over another source's row.
+// forward mode the bounds accept (A = 1, 2, 4, 21), random and all-maximal rows (maximal at every D and
+// A), aligned and unaligned rows and panels; single blocks S = 1..4 with no extra term, an addend or an
+// extra product, out of place, in place over row 0, the addend or the extra-product row, and over
+// another source's row (maximal rows at every S, D, A and extra term).
 // Unreduced rows (head, tail, carry) are checked congruent to the reference partial sums and below the
 // plan's bound; the bounds (Kernels.h block_verdicts) at their boundaries, in independent u128 arithmetic.
 
@@ -3206,10 +3212,12 @@ inline void test_kern_mac()
         // class cases: (kind, D, A, derived, maxed, M); the case's data and reference are shared by every set
         struct CaseSpec { bool split; size_t D; uint64_t A; bool derived, maxed; };
         std::vector<CaseSpec> specs;
+        // maximal rows (every word Q - 1, every digit word A Q - 1: the worst-case sums) at every D of the table, the generic
+        // D = 1 and 9 included (D = 1 has no digit rows: A = 1 only)
         for( bool split : { false, true } ) {
             for( size_t D=1; D<=9; D++ ) for( bool der : { false, true } ) specs.push_back({ split, D, 1, der, false });
             for( uint64_t A : { uint64_t(1), uint64_t(2), uint64_t(4), uint64_t(21) } )
-                for( size_t D : { size_t(4), size_t(5) } ) for( bool der : { false, true } ) specs.push_back({ split, D, A, der, true });
+                for( size_t D=(A==1 ? 1 : 2); D<=9; D++ ) for( bool der : { false, true } ) specs.push_back({ split, D, A, der, true });
         }
         size_t cases = 0;
         for( const CaseSpec& sp : specs ) {
@@ -3251,7 +3259,7 @@ inline void test_kern_mac()
                 }
             }
         }
-        // single blocks: S = 1..4, D = 1..9, every extra term and aliasing; A > 1 at D = 4, 5 with maximal rows; unaligned rows
+        // single blocks: S = 1..4, D = 1..9, every extra term and aliasing; maximal rows at every S, D, extra term and A; unaligned rows
         size_t singles = 0;
         for( size_t i=0; i<sets.size(); i++ ) {
             for( size_t S=1; S<=4; S++ ) for( size_t D=1; D<=9; D++ ) {
@@ -3269,11 +3277,14 @@ inline void test_kern_mac()
                     }
                 }
             }
-            for( uint64_t A : { uint64_t(2), uint64_t(4), uint64_t(21) } ) for( size_t D : { size_t(4), size_t(5) } ) {
+            for( uint64_t A : { uint64_t(1), uint64_t(2), uint64_t(4), uint64_t(21) } ) for( size_t D=(A==1 ? 1 : 2); D<=9; D++ ) {
                 if( !takes(i, kern::BlockKind::SINGLE, D, A, false).empty() ) continue;
-                for( kern::SingleExtra ex : { kern::SingleExtra::ADD, kern::SingleExtra::MUL } ) {
-                    kmt::run_single(*sets[i].set, rd, Qm, 4, D, A, ex, 2, false, true, seed + A, st[i], sets[i].label + " single max A=" + std::to_string(A));
-                    singles++;
+                for( size_t S=1; S<=4; S++ ) {
+                    for( kern::SingleExtra ex : { kern::SingleExtra::NONE, kern::SingleExtra::ADD, kern::SingleExtra::MUL } ) {
+                        kmt::run_single(*sets[i].set, rd, Qm, S, D, A, ex, 2, false, true, seed + A, st[i], sets[i].label + " single max S="
+                                        + std::to_string(S) + " D=" + std::to_string(D) + " A=" + std::to_string(A) + " " + kern::name(ex));
+                        singles++;
+                    }
                 }
             }
         }
@@ -3442,6 +3453,29 @@ inline void test_kern_layer(AmortizedScheme& scheme)
                && is(step(I, E, 203274241, mid), kern::MacArith::U32, kern::FwdMode::TWO_Q);
             seen = "ifma: IFMA52 RAW up to Q = " + std::to_string(r21) + " (21Q^2<2^52), TWO_Q up to " + std::to_string(r2) + ", CANON up to "
                  + std::to_string(r1) + ", then U32 (108986369: RAW; 203274241: TWO_Q, RAW sums 340 Q^2 >= 2^63); ";
+            // the seam bound: p2_fixup adds a head and a tail with LazyReducer (x < 2^62) whatever the blocks' reduction, so the plan
+            // checks every P2 layer type's output sum against 2^62 too. Where U32 + Split52's own bound (2^63) holds and only the seam's
+            // fails, the plan must take the next mode, or the reference body: K_0 derived at 108,986,369 (RAW 570 Q^2 -> TWO_Q), K_0
+            // stored at 400,000,000 (TWO_Q 36 Q^2 -> CANON), layer 0 at 1,200,000,000 (CANON 4 Q^2 -> the reference body); in each case
+            // the refused mode fails the seam verdict and nothing else
+            auto seam_only = [&](uint64_t Qx, kern::BlockKind kind, uint64_t A, bool derived) {
+                kern::BlockShape b;
+                b.kind = kind; b.K = 4; b.D = sh.L_acc; b.A = A; b.derived = derived; b.seams = true;
+                const std::string r = kern::block_refusal(kern::MacArith::U32, 63, Qx, b);
+                b.seams = false;
+                return r.find("seam fix-up")!=std::string::npos && kern::block_refusal(kern::MacArith::U32, 63, Qx, b).empty();
+            };
+            const kern::MacStep first_big = step(I, E, 1200000000, kern::MacLayer::P2_FIRST);
+            const bool seams_ok = is(step(I, E, 108986369, kern::MacLayer::P2_MIDDLE_DERIVED), kern::MacArith::U32, kern::FwdMode::TWO_Q)
+                && seam_only(108986369, kern::BlockKind::SCATTER, kb::kFwdRawBound, true)
+                && is(step(I, E, 400000000, mid), kern::MacArith::U32, kern::FwdMode::CANON)
+                && seam_only(400000000, kern::BlockKind::SCATTER, 2, false)
+                && first_big.path==kern::MacPath::HELPER && first_big.why.find("seam fix-up")!=std::string::npos
+                && seam_only(1200000000, kern::BlockKind::SPLIT, 1, false);
+            ok &= seams_ok;
+            seen += std::string("the seam bound head + tail < 2^62 applied") + (seams_ok ? "" : " NOT")
+                  + " (U32 + Split52: K_0 derived at 108986369 TWO_Q, RAW refused by it alone; stored at 400000000 CANON, TWO_Q refused by "
+                    "it alone; layer 0 at 1200000000 the reference body, CANON refused by it alone); ";
         }
         if( caps.avx512() ) {
             ok &= is(step(kern::Backend::AVX512, kern::NttEngine::U32, 25417729, mid), kern::MacArith::U32, kern::FwdMode::RAW)
@@ -3641,6 +3675,34 @@ inline void test_kern_layer(AmortizedScheme& scheme)
                  l_pos, coeffs, par::threads_enabled() ? " and T = 4" : "", href.size(), notes.c_str(), bad.c_str());
         check(ok, msg);
     }
+
+    // (5) ep_ntt with an addend and an extra product together (its contract allows both; no caller passes both): a single block
+    // takes one extra term, so such a step runs the reference body under every plan; out = <., key> + add + mul_a mul_b
+    {
+        scheme.prepare_ntt_keys();
+        const std::vector<Poly>& key = scheme.get_bsk_sgn()[0];
+        std::vector<uint64_t> dh(N), add(N), x(N), y(N), o_mul(N), o_both(N), first(N);
+        for( size_t k=0; k<N; k++ ) { dh[k] = gen() % Q; add[k] = gen() % Q; x[k] = gen() % Q; y[k] = gen() % Q; }
+        AmortizedScheme t;   // no keys: its plan is rebound per back end; ep_ntt takes the key and the gadget as arguments
+        bool ok = true;
+        std::string seen;
+        std::vector<kern::Backend> bs = { kern::Backend::HEXL };
+        for( kern::Backend b : klt::block_backends(caps) ) bs.push_back(b);
+        for( size_t i=0; i<bs.size(); i++ ) {
+            t.rebind_kernels_for_test(bs[i], &caps);
+            t.ep_ntt(o_mul.data(), dh.data(), key, scheme.gadget_Q, nullptr, x.data(), y.data());
+            t.ep_ntt(o_both.data(), dh.data(), key, scheme.gadget_Q, add.data(), x.data(), y.data());
+            bool sum = true;
+            for( size_t k=0; k<N; k++ ) sum &= o_both[k]==(o_mul[k] + add[k]) % Q;
+            if( i==0 ) first = o_both;
+            ok &= sum && o_both==first;
+            seen += std::string(seen.empty() ? "" : ", ") + kern::name(bs[i]) + (sum ? "" : " (addend dropped)")
+                  + (t.kernel_plan().mac.blocked(kern::MacLayer::SINGLE_MUL) ? " (sign step blocked)" : "");
+        }
+        snprintf(msg, sizeof(msg), "ep_ntt with an addend and an extra product: the extra product's output plus the addend, equal under %s",
+                 seen.c_str());
+        check(ok, msg);
+    }
 }
 
 // T5 [kern-boot]: per mode one key generation with keep_poly_keys (P0 NAND and P2 NAND on one key set, p = 4 LUT on P2,
@@ -3717,6 +3779,75 @@ inline void test_kern_boot()
         auto ct_a = s.encrypt(pt_a, delta_q), ct_b = s.encrypt(pt_b, delta_q);
         Poly ct = s.nand(ct_a, ct_b);
         compare(s, "two-key P2 NAND (bootstrapping_p2)", [&] { Poly c = ct; return s.bootstrapping_p2(c); });
+    }
+    // C1: key generation without keep_poly_keys under a back end with blocks (the hardware's widest, whatever NTRU_KERNELS says):
+    // where its plan runs both P2 layer types of the build's K_0 form blocked, gen_bs_key_p2 releases every layer's Poly keys
+    // right after packing it (otherwise it keeps them): only the panels remain, the reference body and a rebind to hexl refuse
+    // such a layer, and the blocked P2 bootstrap still decrypts to NAND, the same bits as the P0 path of the same keys
+    {
+#ifdef P2_DERIVE_K0
+        const bool der = true;
+#else
+        const bool der = false;
+#endif
+        const kern::Backend b = klt::block_backends(caps).back();
+        AmortizedScheme s;
+        s.rebind_kernels_for_test(b, &caps);   // before key generation: the plan the keys are made under
+        keygen_amortized(s);
+        s.gen_bs_key_p2((Q+2)/4);
+        const kern::MacPlan& m = s.kernel_plan().mac;
+        const bool release = m.blocked(kern::MacPlan::p2(true, der)) && m.blocked(kern::MacPlan::p2(false, der));
+        bool ok = !s.keep_poly_keys();
+        size_t layers = 0, released = 0;
+        for( const auto& coeff : s.get_p2_layers() ) {
+            for( size_t l=0; l<coeff.size(); l++ ) {
+                const AmortizedScheme::P2Layer& key = coeff[l];
+                layers++;
+                const bool empty = std::all_of(key.onehot.begin(), key.onehot.end(), [](const std::vector<Poly>& v) { return v.empty(); })
+                                && std::all_of(key.merged.begin(), key.merged.end(), [](const std::vector<Poly>& v) { return v.empty(); });
+                released += key.poly_released ? 1 : 0;
+                // panels where the plan runs the layer's type blocked (make_p2_layer packs those)
+                ok &= key.poly_released==release && empty==release && key.has_panels()==m.blocked(kern::MacPlan::p2(l==0, der))
+                   && key.k0_derived==der;
+            }
+        }
+        const AmortizedScheme::P2KeyBytes bytes = s.p2_key_bytes();
+        ok &= layers>0 && (release ? bytes.poly==0 : bytes.poly>0) && (bytes.panels>0)==(m.blocked(kern::MacPlan::p2(true, der))
+                                                                                         || m.blocked(kern::MacPlan::p2(false, der)));
+        std::string refusals;
+        if( release ) {
+            // the reference body (a ring without a MAC plan) and a rebind to hexl need the Poly keys: both refuse, naming the cause
+            std::vector<uint64_t> acc(n*N, 0);
+            BootContext ctx;
+            const bool body = throws_with([&] { s.p2_layer2(klt::reference_ring(s), ctx, acc.data(), 1, s.get_p2_layers()[0][1]); }, "released");
+            const bool rebind = throws_with([&] { s.rebind_kernels_for_test(kern::Backend::HEXL, &caps); }, "released");
+            ok &= body && rebind && s.kernel_plan().resolved==b;
+            refusals = std::string("; the reference body ") + (body ? "refuses" : "does NOT refuse") + ", a rebind to hexl "
+                     + (rebind ? "refuses" : "does NOT refuse");
+        }
+        // the blocked P2 bootstrap with the panels only: NAND, and the same bits as the P0 path (whose keys stay Poly rows)
+        const uint64_t dq = (q+2)/4;
+        Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+        auto ct_a = s.encrypt(pt_a, dq), ct_b = s.encrypt(pt_b, dq);
+        Poly ct = s.nand(ct_a, ct_b);
+        Poly c1 = ct, c2 = ct;
+        Poly bs0 = s.bootstrapping_ntt(c1), bs2 = s.bootstrapping_p2(c2);
+        Poly f = s.get_sk();
+        auto ph0 = poly_mul(bs0, f, n, q), ph2 = poly_mul(bs2, f, n, q);
+        size_t wrong = 0;
+        for( size_t i=0; i<n; i++ ) {
+            const uint64_t gt = (pt_a[i] + pt_b[i])<2 ? 1 : 0;
+            const uint64_t bit0 = ((4*ph0[i] + q/2)/q) % 2;
+            const uint64_t bit2 = ((4*ph2[i] + q/2)/q) % 2;
+            wrong += (bit2!=gt || bit0!=bit2) ? 1 : 0;
+        }
+        ok &= wrong==0;
+        snprintf(msg, sizeof(msg), "key generation under %s without keep_poly_keys: %zu of %zu P2 layers released their Poly keys after "
+                 "packing (the plan runs both P2 layer types %s: expected %s), panels %.2f MiB, Poly rows %.2f MiB%s; the P2 bootstrap "
+                 "on the panels decrypts to NAND like the P0 path (%zu of %zu slots wrong)", kern::name(b), released, layers,
+                 release ? "blocked" : "not both blocked", release ? "all" : "none", bytes.panels/1048576.0, bytes.poly/1048576.0,
+                 refusals.c_str(), wrong, static_cast<size_t>(n));
+        check(ok, msg);
     }
 }
 

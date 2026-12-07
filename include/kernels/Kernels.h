@@ -13,7 +13,11 @@
 //     avx512  the U32 NTT engine (AVX-512 F/DQ/VL), the U32 blocks (DoubleMullo)
 //     ifma    the IFMA52 NTT engine (AVX-512 IFMA), the IFMA52 blocks (Split52), and U32 blocks
 //             with Split52 where the IFMA52 products are refused (Q >= 2^26)
-//     auto    the best the CPU and the bounds allow: ifma, else avx512, else scalar
+//     auto    the widest kernel ISA the CPU offers: ifma, else avx512, else scalar. Not the
+//             fastest everywhere: on a CPU without AVX-512 it is scalar, whose blocks (baseline
+//             x86-64 uint64_t loops) are slower than helper.h's MAC compiled with -march=native
+//             (hot micro-benchmark on the development VM, docs/IMPROVEMENTS.md R4-2 part b), so
+//             hexl is the faster choice there
 //   Every back end gives outputs bit-identical to hexl, for every Q the build
 //   accepts (design_kernels 3, Lemmas U / M / S): everything stored between
 //   kernel calls is canonical, and an engine copies HEXL's twiddle tables and
@@ -262,7 +266,7 @@ struct Plan {
     Backend requested = Backend::HEXL;
     std::string source;                // where the request came from
     Backend resolved = Backend::HEXL;  // never AUTO
-    std::string why;                   // why this back end (auto: the CPU's best)
+    std::string why;                   // why this back end (auto: the widest the CPU offers)
     Caps caps;
     uint64_t Q = 0;
     size_t N = 0;

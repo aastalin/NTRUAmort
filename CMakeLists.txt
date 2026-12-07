@@ -525,12 +525,13 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
 endif()
 
 # R4-2: kernel back end of the accumulator ring (include/kernels/Kernels.h). KERNELS is the build default:
-# HEXL (default: HEXL's NTT and helper.h's MAC, the code paths of R4-5), SCALAR (portable kernels; HEXL's
-# NTT until S3b), AVX512 (the U32 NTT engine), IFMA (the IFMA52 NTT engine) or AUTO (the best the CPU and
-# the bounds allow). At run time NTRU_KERNELS=hexl|scalar|avx512|ifma|auto overrides it (read once, before
-# key generation); a back end the CPU lacks is an error (exit 1), never a silent fallback. Every back end
-# gives bit-identical outputs. The kernel TUs (src/kernels/{scalar,avx512,ifma}.cpp) get their own ISA
-# flags and no LTO (the object library ntru_kern below); the IFMA TU only when the compiler takes its flags.
+# HEXL (default: HEXL's NTT and helper.h's MAC, the code paths of R4-5), SCALAR (HEXL's NTT, design_kernels
+# 6.1, and the portable blocked MAC: uint64_t loops), AVX512 (the U32 NTT engine and U32 blocks), IFMA (the
+# IFMA52 NTT engine and IFMA52 blocks) or AUTO (the widest the CPU offers: ifma, else avx512, else scalar).
+# At run time NTRU_KERNELS=hexl|scalar|avx512|ifma|auto overrides it (read once, before key generation); a
+# back end the CPU lacks is an error (exit 1), never a silent fallback. Every back end gives bit-identical
+# outputs. The kernel TUs (src/kernels/{scalar,avx512,ifma,ifma_u32}.cpp) get their own ISA flags and no LTO
+# (the object library ntru_kern below); the two IFMA TUs only when the compiler takes their flags.
 run_option(KERNELS "HEXL")
 if(NOT KERNELS MATCHES "^(HEXL|AUTO|IFMA|AVX512|SCALAR)$")
     message(FATAL_ERROR "KERNELS must be HEXL, AUTO, IFMA, AVX512 or SCALAR (got '${KERNELS}'); NTRU_KERNELS="

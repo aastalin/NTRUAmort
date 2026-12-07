@@ -1324,10 +1324,18 @@ void AmortizedScheme::decompose_ntt(ThreadWs& w, const uint64_t* d_hat, const he
 
 namespace {
 
-// the extra term of an external product from ep_ntt's optional arguments
+// the extra term of an external product from ep_ntt's optional arguments (a single block takes one: an addend together
+// with an extra product runs the reference body, see blocked_step)
 kern::SingleExtra single_extra(const uint64_t* add, const uint64_t* mul_a)
 {
     return mul_a ? kern::SingleExtra::MUL : add ? kern::SingleExtra::ADD : kern::SingleExtra::NONE;
+}
+
+// the blocked single step of an external product for a gadget of L digits under the MAC plan m, or null (the reference
+// body): ep_ntt's contract allows an addend and an extra product together (no caller passes both), the blocks take one
+const kern::MacStep* blocked_step(const kern::MacPlan& m, const uint64_t* add, const uint64_t* mul_a, size_t L)
+{
+    return (add && mul_a) ? nullptr : m.single(single_extra(add, mul_a), L);
 }
 
 // the entry of a blocked single step for S sources of L digits (the plan made sure it exists)
@@ -1345,6 +1353,7 @@ void single_one(const kern::MacStep& st, const kern::RedData& red, const helper:
     const size_t L = g.L;
     if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
     if( key.size()<L ) throw std::runtime_error("ep_ntt: the key has fewer rows than the gadget has digits");
+    if( add && mul_a ) throw std::logic_error("ep_ntt: a single block takes an addend or an extra product, not both");
     const uint64_t* a[helper::kMaxTerms];
     const uint64_t* keys[helper::kMaxTerms];
     AmortizedScheme::mac_operands(d_hat, g, dig, a);
@@ -1377,7 +1386,7 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
 #endif
     const size_t L = g.L;
     // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode)
-    if( const kern::MacStep* st = kplan.mac.single(single_extra(add, mul_a), L) ) {
+    if( const kern::MacStep* st = blocked_step(kplan.mac, add, mul_a, L) ) {
         if( L==0 || w.dig.size()<g.fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
             throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                      + " digits (size them with prepare_ws())");
@@ -1414,7 +1423,7 @@ void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, Thre
 #endif
     const size_t L = g.L;
     if( ring.mac ) {
-        if( const kern::MacStep* st = ring.mac->single(single_extra(add, mul_a), L) ) {
+        if( const kern::MacStep* st = blocked_step(*ring.mac, add, mul_a, L) ) {
             decompose_ring(ring, g, w, d_hat, w.dig.data(), st->fwd);
             PROF_SEG(prof::SEG_MAC);
             PROF_COUNT_MAC(ring.Q, L + (mul_a ? 1 : 0));   // the extra X^a * ACC term of the sign step included
