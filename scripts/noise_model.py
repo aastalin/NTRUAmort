@@ -840,37 +840,63 @@ COST_SEGMENTS = ("transforms", "MAC", "decomposition", "move", "fixed", "externa
 # and 1.25 us of moves per source (n = 8192); per n, the part outside the layers measured at that n's default
 # external KS (l_q0 = 7 / 8 / 4 digits) with 2.0 / 2.0 / 3.5 us per digit: c_fixed below leaves those digits out
 # (design_stacka's c_fixed(n) - l_q0 c_ks(n)), so that c_fixed + l_q c_ks = its c_fixed(n) + (l_q - l_q0) c_ks.
+# These were the 'hexl-vm' preset until the R4-2b timing (the old values, kept with their source; the selftest
+# checks cost_segments() against design_stacka 4.4's formula and round 1's measured total with them).  The old
+# 'kernels-vm' was round 1 x factors of the ifma back end [Mod]: transforms CANON 0.97, TWO_Q 0.95, RAW 0.91 (in
+# situ, R4-2a [M]); MAC of the 2-bit layers IFMA52 0.235, U32 0.305, single key and monomial products IFMA52 0.45,
+# U32 0.51 (midpoints of design_kernels 9.1, hot micro-benchmark figures); moves 0.9 (design_stacka 4.4 [A]); HELPER,
+# decomposition, c_move1, c_fixed, c_ks 1.0.
 _ROUND1_VM = dict(c_tr=8.317 / 4, c_mac=0.2988, c_dec=0.822, c_move=0.309, c_mono=0.2988, c_mac1=0.40, c_move1=1.25,
                   c_fixed={2048: 88.457 - 7 * 2.0, 4096: 89.565 - 8 * 2.0, 8192: 102.014 - 4 * 3.5},
                   c_ks={2048: 2.0, 4096: 2.0, 8192: 3.5})
-# kernels-vm = round 1 x factors of the ifma back end (auto on an IFMA host):
-#   transforms CANON 0.97, TWO_Q 0.95, RAW 0.91 [M]: in situ, the IFMA52 engine in the P2 layer sequence and in the
-#     bootstrap (docs/IMPROVEMENTS.md, R4-2 part a, "VM timing"), not the design's hot micro-benchmark x0.87-0.91
-#   MAC of the 2-bit layers IFMA52 0.235, U32 0.305; single key IFMA52 0.45, U32 0.51 [Mod]: midpoints of
-#     design_kernels 9.1 (0.22-0.25 / 0.28-0.33; 0.43-0.47 / 0.50-0.52), hot micro-benchmark figures (in situ the
-#     blocks of the middle layers measured x0.275 / x0.402 of the reference MAC: R4-2 part b, "in situ MAC")
-#   monomial products 0.45 / 0.51 (the single-key factors) and moves 0.9 (design_stacka 4.4) [A]; HELPER (the
-#     reference body, where every block's bounds fail) 1.0; decomposition, c_move1, c_fixed, c_ks 1.0.
-# The R4-2b Timing phase replaces both presets with that step's ABAB profile (per count).
-_KERNELS_VM_TR = {"RAW": 0.91, "TWO_Q": 0.95, "CANON": 0.97}
-_KERNELS_VM_MAC = {"IFMA52": 0.235, "U32": 0.305, "HELPER": 1.0}
-_KERNELS_VM_SINGLE = {"IFMA52": 0.45, "U32": 0.51, "HELPER": 1.0}
+# The presets since the R4-2b timing [M] (docs/IMPROVEMENTS.md, R4-2 part b, "VM 計時 [M]"): the ENABLE_PROFILE build
+# of the n=2048 parity row (VAR8 L5 + KS(4,8,4), code b5047b3, BENCH_ITERS=5), one binary, NTRU_KERNELS=hexl and
+# auto alternated in 20 ABAB pairs (taskset -c 2 nice -n 10, dev VM, 2026-12-07); per count, each side's median:
+#   c_tr = main-loop transforms / 920; c_dec, c_move = main-loop decomposition, moves / 184 source steps (main loop:
+#     the profile's per-EP lines x 184 EPs per message); the main-loop MAC is 3680 c_mac + 184 c_mono, split by the
+#     share f0 of layer 0 in it, which the in-process A/B measured per back end (24 rounds: hexl 0.322, ifma 0.359):
+#     c_mac = (1 - f0) MAC / 2760, c_mono = (f0 MAC - 920 c_mac) / 184; c_fixed(2048) = total - main-loop segments
+#     - 8 c_ks(2048).  Measured (us/msg): hexl transforms 1601.4, MAC 1015.0, decomposition 167.0, moves 59.9,
+#     outside the layers 95.9; ifma 1528.7, 261.4, 163.9, 55.8, 93.6 (the selftest checks that the presets give them).
+#   Not measured at that row [A]: c_mac1 and c_move1 (no odd layer at n = 2048) are round 1's x this step's c_mac /
+#     c_move over round 1's (0.835 / 1.053); c_fixed(4096 / 8192) round 1's x c_fixed(2048) over round 1's (1.073 hexl,
+#     1.042 ifma); c_ks(n) round 1's [M-prev] (one l_q per run cannot separate it from c_fixed).
+#   kernels-vm (backend ifma: the IFMA52 engine; at VAR8 IFMA52 blocks and TWO_Q digit rows for every layer type):
+#     c_tr[TWO_Q], c_mac / c_mono[IFMA52], c_dec, c_move, c_fixed from the auto side; c_tr[CANON] and c_tr[RAW] =
+#     c_tr[TWO_Q] x the R4-2a in-situ ratios of one P2 layer step's transforms (CANON 0.9565, TWO_Q 0.941, RAW 0.907
+#     of HEXL) [M, R4-2a]; U32 (the ifma back end's U32 + Split52 blocks at Q >= 2^26): c_mac / c_mono from the avx512
+#     side of the same binary under HEXL_DISABLE_AVX512IFMA=1 (U32 + DoubleMullo blocks, 6 ABAB pairs; f0 0.342 from
+#     its own in-process A/B; the R4-2b gate measured U32 + Split52 x0.401 and DoubleMullo x0.402 of the reference in
+#     situ) [M]; single key: c_mac1 = hexl-vm's x the profile's hot "single + addend" bench line (IFMA52 0.475, U32 +
+#     Split52 0.483; the scatter and split blocks' in-situ ratios were within 0-6 % of their hot ones that day) [M, hot
+#     micro-benchmark]; HELPER (a layer type whose bounds fail runs the reference body) = hexl-vm's; c_move1 =
+#     hexl-vm's [A].
 UNIT_COSTS = {
     "hexl-vm": dict(name="hexl-vm", backend="hexl",
-                    label="dev VM, hexl back end: round-1 P2-VAR8 profiles, pre-alignment [M-prev] (design_stacka 4.4)",
-                    **_ROUND1_VM),
+                    label="dev VM, hexl back end: R4-2b ABAB profile of the n=2048 parity row (b5047b3, 20 pairs, "
+                          "medians per count) [M]; c_mac1, c_move1, c_fixed(4096/8192) round 1 rescaled, c_ks "
+                          "round 1 [A]",
+                    c_tr=1.741, c_mac=0.2494, c_dec=0.9075, c_move=0.3255, c_mono=0.5291,
+                    c_mac1=0.3338, c_move1=1.317, c_fixed={2048: 79.9, 4096: 78.95, 8192: 94.45},
+                    c_ks={2048: 2.0, 4096: 2.0, 8192: 3.5}),
     "kernels-vm": dict(
         name="kernels-vm", backend="ifma",
-        label="dev VM, ifma back end [Mod]: round 1 x transforms 0.91/0.95/0.97 (RAW/TWO_Q/CANON, in situ [M], R4-2a), "
-              "MAC 0.235 (IFMA52) / 0.305 (U32) and single key 0.45 / 0.51 (hot micro-benchmark, design_kernels 9.1), "
-              "monomials as single key, moves 0.9 [A]",
-        c_tr={m: _ROUND1_VM["c_tr"] * f for m, f in _KERNELS_VM_TR.items()},
-        c_mac={x: _ROUND1_VM["c_mac"] * f for x, f in _KERNELS_VM_MAC.items()},
-        c_dec=_ROUND1_VM["c_dec"], c_move=_ROUND1_VM["c_move"] * 0.9,
-        c_mono={x: _ROUND1_VM["c_mono"] * f for x, f in _KERNELS_VM_SINGLE.items()},
-        c_mac1={x: _ROUND1_VM["c_mac1"] * f for x, f in _KERNELS_VM_SINGLE.items()},
-        c_move1=_ROUND1_VM["c_move1"], c_fixed=_ROUND1_VM["c_fixed"], c_ks=_ROUND1_VM["c_ks"]),
+        label="dev VM, ifma back end: R4-2b ABAB profile of the n=2048 parity row (b5047b3, 20 pairs, auto side, "
+              "medians per count) [M]; c_tr CANON / RAW from the R4-2a in-situ ratios, U32 from the avx512 side "
+              "(HEXL_DISABLE_AVX512IFMA=1), single key from the hot bench line, HELPER = hexl-vm's [M]; c_move1, "
+              "c_fixed(4096/8192), c_ks as hexl-vm [A]",
+        c_tr={"RAW": 1.602, "TWO_Q": 1.662, "CANON": 1.689},
+        c_mac={"IFMA52": 0.06072, "U32": 0.08791, "HELPER": 0.2494},
+        c_dec=0.8905, c_move=0.3035,
+        c_mono={"IFMA52": 0.206, "U32": 0.2459, "HELPER": 0.5291},
+        c_mac1={"IFMA52": 0.1584, "U32": 0.1612, "HELPER": 0.3338},
+        c_move1=1.317, c_fixed={2048: 77.61, 4096: 76.68, 8192: 91.74},
+        c_ks={2048: 2.0, 4096: 2.0, 8192: 3.5}),
 }
+# The R4-2b timing's measured segments at the n=2048 parity row (medians of the 20 ABAB pairs, us per message; main loop
+# = sign + cmux; outside = conversion, external KS stage and untimed), which the presets reproduce (selftest)
+_R4_2B_PROFILE = {"hexl-vm": dict(transforms=1601.4, MAC=1015.0, decomposition=167.0, move=59.9, outside=95.9),
+                  "kernels-vm": dict(transforms=1528.7, MAC=261.4, decomposition=163.9, move=55.8, outside=93.6)}
 DEFAULT_COST_SETS = ("hexl-vm", "kernels-vm")
 
 
@@ -3139,6 +3165,7 @@ def selftest_kernels(expect) -> None:
                        f"CANON up to 2^26 - 1, then U32; U32 RAW operands up to Q = {Qu:,}")
     # D2: the segment cost model
     R1, lq0 = _ROUND1_VM, {2048: (88.457, 7), 4096: (89.565, 8), 8192: (102.014, 4)}
+    r1 = dict(name="round-1", backend="hexl", label="round 1 [M-prev] (the hexl-vm preset until R4-2b)", **R1)
 
     def stacka(p):   # design_stacka 4.4 written out (its prototype's layer_cost, aut_cost, msg_cost), round-1 units
         a, b = p.layers
@@ -3152,16 +3179,16 @@ def selftest_kernels(expect) -> None:
         pts += [raised_preset(n) for n in NS_DOC]
     except (OSError, ValueError):
         pass                        # Param.h unreadable: selftest_raised reports it
-    worst = max(rel(cost_segments(p, "p2", "hexl-vm")["total"], stacka(p)) for p in pts)
-    expect(worst < 1e-12, f"cost_segments(hexl-vm) == design_stacka 4.4's formula at {len(pts)} points (VAR8 L4/L5, the "
-                          f"parity points and the raised presets; max rel. diff {worst:.1e})")
-    t = cost_segments(p1_params(2048, 8.0), "p2", "hexl-vm")["total"]
-    expect(abs(t - 2761.6) < 0.5, f"hexl-vm reproduces the round-1 profile of n=2048 P2-VAR8 L4: {t:.1f} us per message "
-                                  "(measured 2761.6 [M-prev]; c_fixed was derived from it)")
+    worst = max(rel(cost_segments(p, "p2", r1)["total"], stacka(p)) for p in pts)
+    expect(worst < 1e-12, f"cost_segments(round-1 units) == design_stacka 4.4's formula at {len(pts)} points (VAR8 "
+                          f"L4/L5, the parity points and the raised presets; max rel. diff {worst:.1e})")
+    t = cost_segments(p1_params(2048, 8.0), "p2", r1)["total"]
+    expect(abs(t - 2761.6) < 0.5, f"the round-1 units reproduce the round-1 profile of n=2048 P2-VAR8 L4: {t:.1f} us "
+                                  "per message (measured 2761.6 [M-prev]; c_fixed was derived from it)")
     ok = True
     for p in (p2048, p8192, p1_params(4096, 8.0)):
         for kd in (False, True):
-            s, a, b = cost_segments(p, "p2", "hexl-vm", k0_derived=kd), *p.layers
+            s, a, b = cost_segments(p, "p2", r1, k0_derived=kd), *p.layers
             w = p.h * 2 ** (p.l_pos - 1) / p.n if b else 0.0
             ok &= (rel(s["transforms"], (transforms_per_msg(p, "p2") + w * p.L_aut) * R1["c_tr"]) < 1e-12
                    and rel(s["MAC"], (macs_per_msg(p, "p2", kd) - b * p.h * p.L_Q) * R1["c_mac"] + 4 * p.h * R1["c_mono"]
@@ -3169,13 +3196,22 @@ def selftest_kernels(expect) -> None:
                    and rel(s["total"], sum(s[x] for x in COST_SEGMENTS)) < 1e-12)
     expect(ok, "segments: transforms = (transforms_per_msg + ksk_aut steps) c_tr, MAC = (macs_per_msg's products) c_mac "
                "+ 4 h c_mono (+ single-key products c_mac1), total = their sum (K_0 stored and derived)")
+    worst = 0.0
+    for x, want in _R4_2B_PROFILE.items():
+        s = cost_segments(p2048, "p2", x)
+        got = dict(transforms=s["transforms"], MAC=s["MAC"], decomposition=s["decomposition"], move=s["move"],
+                   outside=s["fixed"] + s["external KS"])
+        worst = max([worst] + [rel(got[k], v) for k, v in want.items()])
+    expect(worst < 2e-3, f"hexl-vm and kernels-vm reproduce the R4-2b timing's profile of the n=2048 parity row "
+                         f"(transforms, MAC, decomposition, moves, outside the layers; max rel. diff {worst:.1e})")
     ratios = []
+    ftr = UNIT_COSTS["kernels-vm"]["c_tr"]["TWO_Q"] / UNIT_COSTS["hexl-vm"]["c_tr"]
     for p in (p2048, p8192):
         h, k = cost_segments(p, "p2", "hexl-vm"), cost_segments(p, "p2", "kernels-vm")
-        ratios.append((rel(k["transforms"], 0.95 * h["transforms"]) < 1e-12, k["total"] / h["total"]))
+        ratios.append((rel(k["transforms"], ftr * h["transforms"]) < 1e-12, k["total"] / h["total"]))
     expect(all(r[0] and r[1] < 1 for r in ratios),
-           f"kernels-vm at the parity points: IFMA52 TWO_Q, transforms x0.95, total x{ratios[0][1]:.3f} (n=2048) / "
-           f"x{ratios[1][1]:.3f} (n=8192) of hexl-vm [Mod]")
+           f"kernels-vm at the parity points: IFMA52 TWO_Q, transforms x{ftr:.3f}, total x{ratios[0][1]:.3f} "
+           f"(n=2048) / x{ratios[1][1]:.3f} (n=8192) of hexl-vm [M at n=2048; Mod elsewhere]")
     same = all(cost_segments(p2048, "p2", unit_cost_set(json.loads(json.dumps(UNIT_COSTS[x]))))
                == cost_segments(p2048, "p2", x) for x in UNIT_COSTS)
     kv = UNIT_COSTS["kernels-vm"]
