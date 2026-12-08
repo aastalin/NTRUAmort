@@ -893,7 +893,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     if( scheme.two_key() ) {
         const auto& g = scheme.two_key_gadget();
         printf("  two keys (P3-A): users and the external KSK under a dense ternary F; blind rotation under a sparse f_s (h=%lu)\n", hamming);
-        printf("    switch F -> f_s: base 2, l=%zu NAF digits, sigma_e=%.2f (2^%.2f, %s), V_2k = n W sigma_e^2 = %.4g (sigma %.1f, W=%.3f)\n",
+        printf("    switch F -> f_s: base 2, l=%zu NAF digits, sigma_e=%.2f (2^%.2f, %s), V_2k = n W (sigma_e^2 + 1/12) = %.4g (sigma %.1f, W=%.3f)\n",
                g.L, scheme.two_key_sigma(), std::log2(scheme.two_key_sigma()),
                two_key_sigma_source().c_str(), model.V_2k, std::sqrt(model.V_2k),
                helper::naf_weight_mean(q));
