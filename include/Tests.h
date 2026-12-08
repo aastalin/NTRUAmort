@@ -4238,6 +4238,7 @@ inline void test_kern_boot()
         s.set_keep_poly_keys(true);
         KeygenSteps steps;
         steps.p2_keys = true;
+        fit_test_noise(s);   // R4-4
         gen_amortized_keys(s, steps);
         const auto lut = s.make_lut(random_lut_table(p, false));
         Poly m = generate_random_message(n, q, p);
@@ -4251,6 +4252,7 @@ inline void test_kern_boot()
         KeygenSteps steps;
         steps.two_key = [](AmortizedScheme& t) { t.gen_two_key_ksk(40.0); };
         steps.p2_keys = true;
+        fit_test_noise(s);   // R4-4
         gen_amortized_keys(s, steps);
         Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
         auto ct_a = s.encrypt(pt_a, delta_q), ct_b = s.encrypt(pt_b, delta_q);
