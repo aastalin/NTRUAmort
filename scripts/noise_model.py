@@ -4708,18 +4708,19 @@ R4_4_DELTA = {(2048, 46, 7): 4.829192716524915, (2048, 35, 7): 9.443675790759414
 R4_4_REFS = {"parity": ("-146.63", "-124.74", "-136.13"), "nand": ("-78.35", "-109.78", "-105.41")}
 # R4-4 C++ cross-check values (spec S5a 5.4): BITID lines (%.17g) model.sigma, two_key.sigma_e,
 # two_key.log2_pfail_sigma1 (and two_key.sigma_min) of three bitid.sh full-matrix rows, BOOTSTRAP (the model does not
-# depend on the keys), with the eval flags that mirror each row's CMake line (n=2048, Param.h's presets)
+# depend on the keys), with the eval flags that mirror each row's CMake line (n=2048, Param.h's presets).  R4 final
+# (V5): the two-key values are the post-V5 C++'s (bitid.sh record of 80a9692)
 R4_4_CPP_CHECKS = {
     "2048_var64_lut3": (("-D", "ACC_PARAM_VAR64", "--p2", "--msg-bits", "3", "--two-key-sigma", "2", "--ks-qbits", "26",
                          "--Bq", "32", "--drop", "6"),
-                        dict(sigma=2405.9298979312352, sigma_e=2.0, log2_pfail_sigma1=-99.114829048885468)),
+                        dict(sigma=2405.9298979312352, sigma_e=2.0, log2_pfail_sigma1=-99.098039857870873)),
     "2048_qsigma_h35": (("-D", "ACC_PARAM_VAR8", "-D", "HAMMING_OVERRIDE=35", "-D", "LPOS_OVERRIDE=8", "--p2", "--p2-odd-ksaut",
                          "--two-key", "--qsigma-bits", "15", "--p-fail-claim", "-100", "--ks-qbits", "26"),
-                        dict(sigma=4312.0475553586148, sigma_e=45.245146390320159, log2_pfail_sigma1=-139.74917478799725,
+                        dict(sigma=4312.0475553586148, sigma_e=45.244225471856275, log2_pfail_sigma1=-139.7470513965321,
                              sigma_min=28.875030517578125)),
     "2048_kappa2": (("-D", "ACC_PARAM_VAR8", "--p2", "--msg-bits", "2", "--two-key", "--p-fail-claim", "-56", "--ks-qbits", "26",
                      "--Bq", "64", "--drop", "8", "--kappa", "2"),
-                    dict(sigma=4496.4226259434117, sigma_e=18.969378991712645, log2_pfail_sigma1=-64.67258129007628)),
+                    dict(sigma=4496.4226259434117, sigma_e=18.967182342084861, log2_pfail_sigma1=-64.670845567212197)),
 }
 
 
@@ -4850,16 +4851,17 @@ def selftest_r4_4(expect) -> None:
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
 # the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3).  R4 final
-# (V5, the switch's rounding variance n W/12): the design printed 7.15 / 16.96 at 2^-120 before V5; the model now
-# gives 7.14 / 16.95 (n = 8192's 46.25 holds)
+# (V5, the switch's rounding variance n W/12): sigma_e and log2_pfail_sigma1 are the post-V5 C++ values (bitid.sh
+# record of 80a9692); the design printed 7.15 / 16.96 at 2^-120 before V5, the model now gives 7.14 / 16.95
+# (n = 8192's 46.25 holds)
 R4_CPP_CHECKS = {
-    2048: dict(sigma=4496.4226259434117, sigma_e=4.9747778756454952, log2_pfail_sigma1=-123.86159030494031,
+    2048: dict(sigma=4496.4226259434117, sigma_e=4.9663952298099039, log2_pfail_sigma1=-123.85495618871553,
                E_ms1=0.54389563624075343, E_ms2=85.333333333333329, E_ks_gadget=213966.36472695065,
                E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.14")),
-    4096: dict(sigma=8736.2248644618194, sigma_e=15.404672061517573, log2_pfail_sigma1=-132.40301751476366,
+    4096: dict(sigma=8736.2248644618194, sigma_e=15.401967016896471, log2_pfail_sigma1=-132.39902830847493,
                E_ms1=0.54576068885614704, E_ms2=170.66666666666666, E_ks_gadget=4578172.4806241859,
                E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.95")),
-    8192: dict(sigma=25644.776607000458, sigma_e=43.81763564790478, log2_pfail_sigma1=-142.99217878445953,
+    8192: dict(sigma=25644.776607000458, sigma_e=43.816684726702022, log2_pfail_sigma1=-142.99110635474469,
                E_ms1=5.0690117781944801, E_ms2=341.33333333333331, E_ks_gadget=85043905.509312883,
                E_ks_drop=21260327.563620836, ksk_bytes=67108864, printed=("25644.8", "43.82", "46.25")),
 }
