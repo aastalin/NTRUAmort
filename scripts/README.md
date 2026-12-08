@@ -243,7 +243,7 @@ python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 
   + c_fixed(n) + ℓ_q c_ks(n)          （升高模式的 ℓ_q 是 Q′ 上的 ℓ′）
 ```
 
-- c_tr 依那種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑取值（上面的 plan，用這組單位成本的 back end）。和 `macs_per_msg` 一樣，不算第一層繞回的 source 的合併金鑰乘積（每個金鑰係數 2L 個）。每個單位的成本固定不變是假設 [A]；D 不在 2..8 時 block 跑通用的 body（較慢），模型不反映。另一個模型不反映的情況：c_tr 只依 forward 模式取值，不分是哪一個 NTT。back end 是 avx512、21Q ≥ 2^32 時（例如 VAR128 的 Q = 403,150,849），C++ 改用 HEXL 的 NTT（`kernels:` 行寫 `NTT HEXL (U32 engine refused ...)`），模型卻仍用這組單位成本的 c_tr 的 RAW、CANON，也就是在 U32 engine 上量的值：R4-2 a 部分在 VAR8 的 Q 量到沒有 IFMA 時 U32 engine 約是 HEXL 的 ×0.70 [M]，所以 transform 約被低估 1.4 倍 [Inf]；`eval` 的 plan 行（例如 `first U32 RAW`）也沒有寫出是哪一個 NTT。兩個 preset 不受影響：`hexl-vm` 只有一個 c_tr，`kernels-vm` 是 ifma（IFMA52 engine 在 21Q < 2^52 時都能用）。
+- c_tr 依那種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑取值（上面的 plan，用這組單位成本的 back end）。和 `macs_per_msg` 一樣，不算第一層繞回的 source 的合併金鑰乘積（每個金鑰係數 2L 個）。每個單位的成本固定不變是假設 [A]；D 不在 2..8 時 block 跑通用的 body（較慢），模型不反映。另一個模型不反映的情況：c_tr 只依 forward 模式取值，不分是哪一個 NTT。back end 是 avx512、21Q ≥ 2^32 時（例如 VAR128 的 Q = 403,150,849），C++ 改用 HEXL 的 NTT（`kernels:` 行寫 `NTT HEXL (U32 engine refused ...)`），模型卻仍用這組單位成本的 c_tr 的 RAW、CANON。這些值通常是在 U32 engine 能用的 Q 上量的（例如像 preset 那樣在 VAR8 的對等設定上量）：R4-2 a 部分在 VAR8 的 Q 量到沒有 IFMA 時 U32 engine 約是 HEXL 的 ×0.70 [M]，所以這時 transform 約被低估 1.4 倍 [Inf]；`eval` 的 plan 行（例如 `first U32 RAW`）也沒有寫出是哪一個 NTT。兩個 preset 不受影響：`hexl-vm` 只有一個 c_tr，`kernels-vm` 是 ifma（IFMA52 engine 在 21Q < 2^52 時都能用）。
 - 單位成本的鍵（design_stacka 4.4 的鍵；µs）：
 
 | 鍵 | 一個單位 | 可以分開給的值 | profile 報表裡的段 |
