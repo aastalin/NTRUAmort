@@ -127,7 +127,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 
 ## R4-4：依訊息寬度的 accumulator 雜訊與 two-key 的下限（`accvar`、`--acc`、`--acc-q`、`--kappa`、`--qsigma-bits`）
 
-對應 C++ 的 R4-4 第一部分（`docs/IMPROVEMENTS.md` 的 R4-4 一節；design_presets 2.7、3、4）：4b 讓 bsk／ksk_aut 的雜訊隨訊息寬度變寬，4c 給 two-key 的 σ_e 一個下限並換成較小的 h（GP25 的技術），4a 讓下一次 bootstrap 讀 κ 個 LUT 輸出的和。**這裡沒有任何安全估算**：ς² > 8 的 Q 是從 DvW 擬合外推的（實例 S5），σ_min = q/2^15 是 GP25 的水準，兩者都要等原版 estimator 跑完（`estimator-inputs` 第 6、7 節）。沒有本節的旗標時，`tables`、`eval`（含 `--json`）、`pacc`、`search`、`lut`、`twokey` 的輸出和 29ddfcf 逐字相同，`estimator-inputs` 的前 5 節也不變（61 個指令逐 byte 比對 [M]）；`selftest` 多了本節最後列的檢查。
+對應 C++ 的 R4-4 第一部分（`docs/IMPROVEMENTS.md` 的 R4-4 一節；design_presets 2.7、3、4）：4b 讓 bsk／ksk_aut 的雜訊隨訊息寬度變寬，4c 給 two-key 的 σ_e 一個下限並換成較小的 h（GP25 的技術），4a 讓下一次 bootstrap 讀 κ 個 LUT 輸出的和。**這裡沒有任何安全估算**：ς² > 8 的 Q 是從 DvW 擬合外推的（實例 S5），σ_min = q/2^15 是 GP25 的水準，兩者都要等原版 estimator 跑完（`estimator-inputs` 第 6、7 節）。沒有本節的旗標時，`tables`、`eval`（含 `--json`）、`pacc`、`search`、`lut`、`twokey` 的輸出和 0ac7bfe（R4-2 b 部分的最後一個 commit）逐字相同，`estimator-inputs` 的前 5 節也不變（61 個指令逐 byte 比對 [M]；本節是在 29ddfcf 上寫的，當時和 29ddfcf 比，結果相同，兩者之間 R4-2 b 部分換過 `--cost segments` 的單位成本）；`selftest` 多了本節最後列的檢查。
 
 - **規則（4b）。** accumulator 的金鑰是 f_Q = 1 + 2p·f′（p = 2^k，f′ 三元、變異數 1/2），所以 Var(f_Q) = 2p²：訊息 1／2／3／4 位元時是 8／32／128／512。雜訊不能比金鑰寬，ς² ≤ 2p²，DvW 的輸入 min(Var(f_Q), ς²) 就是 ς²（design_presets 3.1）。`Params.check()` 和 C++ 的 `gen_sk_key()` 一樣拒絕 ς² > 2p²，錯誤訊息寫明需要幾位元的訊息（例如 `--acc 64` 要 `--msg-bits 3`）；這條規則和 `--v` 無關（C++ 的 f′ 固定是三元）。NAND（p = 2）仍是 8，二元設定不受影響。
 - **4b 的候選**（`P4B_CANDIDATES`，和 `P1_CANDIDATES` 分開放，所以 `tables` 不變；值和 `include/Param.h` 的 `ACC_PARAM_VAR16`…`VAR128` 相同，`selftest` 會比對）：
@@ -144,7 +144,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - max_terms = ⌊(2^62 − 1 − Q)/(Q − 1)²⌋，`inner_product_lazy` 每次 reduce 前能累加的乘積數（超過就分段）：擬合質數 1,657／406／104／28，203,274,241 是 111；
   - `src_per_reduce` ≥ 4 和 ≥ 8 的最大 L（P2 的 2-bit 層、Stack A 的 3-bit 層不必原地 reduce），以及不 reduce 的推出 K_0 的最大 L（3LQ² + 3L(Q−1)² + Q < 2^62）；preset 用 L = 4，都在界限內，VAR128 的 3-bit 層（Stack A）要走分段路徑（L ≤ 3）；
   - U32 NTT（21Q < 2^32）；
-  - S3b 的 `mac_plan()` 在 ifma 和 avx512 下、L = 4 平均寬度時每種層型的 block 組和 forward 模式：VAR16 在 ifma 是 IFMA52 CANON，VAR32 是 U32 RAW，VAR64 是 U32（第一層和單步 RAW、中間層 TWO_Q，avx512 也一樣），VAR128 在 ifma 是 U32 TWO_Q、在 avx512 是 U32 RAW 加中間層 CANON（HEXL 的 NTT）。
+  - S3b 的 `mac_plan()` 在 ifma 和 avx512 下、L = 4 平均寬度時每種層型的 block 組和 forward 模式：VAR16 在 ifma 是 IFMA52 CANON（avx512 是 U32 RAW），VAR32 是 U32 RAW，VAR64 是 U32（第一層和單步 RAW、中間層 TWO_Q，avx512 也一樣），VAR128 在 ifma 是 U32 TWO_Q、在 avx512 是 U32 RAW 加中間層 CANON（HEXL 的 NTT）。
 
   最後一行提醒：每個 Q 都要用原版 DvW estimator（β ≥ 335）和 Lattice Estimator（f′ 的 LWE view，λ ≥ 128）確認；plan C1 的規則是每個 ς² 取 ≤ 2^27.6 的最大通過候選。`--s2` 也接受 0.5／2／4／8（P1 的 preset，當對照）。
 - **`eval` 的新旗標：**
@@ -206,7 +206,7 @@ python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 
 
 ## R4-2 b 部分：kernel 存的金鑰大小、MAC plan、分段成本模型（`--kernels`、`--cost segments`、`--unit-costs`）
 
-對應 C++ 的 kernel back end（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 b 部分；design_kernels 12、design_stacka 4.4）。沒有這三個旗標時，`eval`（含 `--json`）、`tables`、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 f6a6426 逐字相同；`selftest` 多了本節最後列的檢查。
+對應 C++ 的 kernel back end（`docs/IMPROVEMENTS.md` 第 3 節 R4-2 b 部分；design_kernels 12、design_stacka 4.4）。沒有這三個旗標時，`eval`（含 `--json`）、`tables`、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 f6a6426 逐字相同（R4-4 之後 `estimator-inputs` 多了第 6、7 節，f6a6426 的輸出是新輸出的前綴；R4-4 的旗標見上一節）；`selftest` 多了本節最後列的檢查。
 
 **`--kernels hexl|panel32`：BSK 實際存的大小。**
 - `hexl`（預設）：每個金鑰都是 8-byte 的 `Poly` 列，就是原本的「BSK MiB (raw words)」，也是 C++ 的 `BITID size.bsk_bytes`。後者由參數算出，每個 back end 都相同，所以 R4-2 b 部分沒有新增也沒有改動任何 `BITID` 行。
