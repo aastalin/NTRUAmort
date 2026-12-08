@@ -1405,14 +1405,22 @@ void print_failure_summary(double threshold, const noise::Budget* model, size_t 
         }
         printf("[bootstrap] per key set: r from %.4f to %.4f over %zu key set%s\n", kmin, kmax,
                stats_bootstrap_key.size(), stats_bootstrap_key.size()>1 ? "s" : "");
-        // R4-4: the raised key switch leaves per-key offsets of at most 0.03 sigma, so its key band is narrower
+        // R4-4: the raised key switch leaves per-key offsets of at most 0.03 sigma, so its key band is narrower. With
+        // the key switch at q the per-key band is informational (R4-4 review, tail run T1): a key set's offset from the
+        // key switch at q (base-B_q digits of mean -1/2, a mean that varies over the output slots) is not in the model,
+        // so one key set's r can leave any fixed band without a model error (T1: r 1.18 at a mean of -0.34 sigma; the
+        // [ext KS] probe is informational at q for the same reason). The pooled band, the model's own scope (E_out is
+        // the variance over keys and data), stays the verdict. Raised builds print the same line as before.
         const double key_lo  = model->q_ks ? BAND_KEY_LO_RAISED : BAND_KEY_LO;
         const bool pooled_in = x.r>=BAND_POOLED_LO && x.r<=BAND_POOLED_HI;
         const bool keys_in   = kmin>=key_lo && kmax<=BAND_KEY_HI;
+        const bool band_ok   = pooled_in && (keys_in || !model->q_ks);
         printf("%s[bootstrap] model sanity band (checks the model, not a p_fail claim): pooled r in [%.2f, %.2f] %s; "
-               "every key set's r in [%.2f, %.2f]%s %s%s\n", pooled_in && keys_in ? "" : RED,
+               "every key set's r in [%.2f, %.2f]%s %s%s%s\n", band_ok ? "" : RED,
                BAND_POOLED_LO, BAND_POOLED_HI, pooled_in ? "yes" : "NO", key_lo, BAND_KEY_HI,
-               model->q_ks ? " (raised key switch)" : "", keys_in ? "yes" : "NO", pooled_in && keys_in ? "" : RESET);
+               model->q_ks ? " (raised key switch)" : "", keys_in ? "yes" : "NO",
+               model->q_ks ? "" : " (informational with the key switch at q: its per-key offset is not in the model)",
+               band_ok ? "" : RESET);
 #ifdef P_FAIL_CLAIM
         print_claim_gate(*model, x);
 #endif
@@ -1509,6 +1517,16 @@ bool print_poisson_verdict(size_t count, double lambda)
 // c_k P(|X_k + Z| > t | |X_k| <= t), c_k the key set's chained trials, Z^2 = E_round + V_2k (the measured two-key
 // switch, 0 with one key). Misread outputs are kept out of every statistic (their error measures the table, not
 // the noise).
+// With the external key switch at q (model.q_ks = 0) one key set's errors are not one Gaussian (R4-4 review, tail
+// run T1): the key switch's per-key offset varies over the output slots, so a key set's errors are a mixture over
+// the slots, lighter-tailed than N(mean_k, sigma_k^2) (T1: 253 output-decryption failures against 324 from the
+// per-key Gaussians and 249 from the pooled one; pooled excess kurtosis 0.011 measured, 0.090 implied by the
+// per-key Gaussians). The decryption count, whose exposure N_k is about the same in every key set, is then judged
+// against the pooled (misread-free) Gaussian, the model's own scope (E_out is the variance over keys and data; over
+// random keys a slot's offset is a sum of many key-switch errors, close to Gaussian); the per-key sum is printed for
+// information (design_presets 2.8 asked for N p(measured rms), a pooled rule, in the first place). The
+// misread count stays per key set in both modes: its exposure c_k depends on the key set's restarts (a wide key
+// set restarts often), which the pooled moments would not see (T1: 12.4 per key, 22.1 pooled, 17 counted).
 void print_lut_tails(const noise::Budget& model)
 {
     const double t = static_cast<double>(q)/(4.0*static_cast<double>(model.p));
@@ -1529,9 +1547,28 @@ void print_lut_tails(const noise::Budget& model)
     printf("[LUT] wrong outputs %zu of %zu: %zu output-decryption failures and %zu misread inputs (|e| >= 1.5 q/(4p): the "
            "bootstrap read a chained input as another message; kept out of every statistic above); %zu of %zu trials read a "
            "chained input\n", lut_wrong, lut_outputs, dec_fail, lut_misreads, chained, trials);
-    printf("[LUT] output decryption: %zu failures; lambda_dec = sum over key sets of N_k P(|X_k| > q/(4p)), X_k ~ N(mean_k, "
-           "sigma_k^2) measured = %.3g (2^%.1f); ", dec_fail, lambda_dec, std::log2(lambda_dec));
-    const bool pass_dec = print_poisson_verdict(dec_fail, lambda_dec);
+    bool pass_dec = false;
+    if( model.q_ks ) {
+        printf("[LUT] output decryption: %zu failures; lambda_dec = sum over key sets of N_k P(|X_k| > q/(4p)), X_k ~ N(mean_k, "
+               "sigma_k^2) measured = %.3g (2^%.1f); ", dec_fail, lambda_dec, std::log2(lambda_dec));
+        pass_dec = print_poisson_verdict(dec_fail, lambda_dec);
+    } else {
+        // R4-4 review (tail run T1): the key switch at q, the pooled Gaussian
+        const double lambda_pool = static_cast<double>(stats_bootstrap.count())
+                                 * noise::lut_dec_prob(stats_bootstrap.mean(), stats_bootstrap.sigma(), t);
+        printf("[LUT] output decryption: %zu failures; lambda_dec = N P(|X| > q/(4p)), X ~ N(mean, sigma^2) of the pooled "
+               "measured errors (key switch at q) = %.3g (2^%.1f); ", dec_fail, lambda_pool, std::log2(lambda_pool));
+        pass_dec = print_poisson_verdict(dec_fail, lambda_pool);
+        if( stats_bootstrap_key.size()>1 ) {
+            char ratio[32];
+            if( lambda_dec>0 ) snprintf(ratio, sizeof(ratio), "%.3f", static_cast<double>(dec_fail)/lambda_dec);
+            else               snprintf(ratio, sizeof(ratio), "-");
+            printf("[LUT] output decryption per key set (informational with the key switch at q: a key set's errors are a "
+                   "mixture over the output slots, lighter-tailed than one Gaussian): sum over key sets of N_k P(|X_k| > "
+                   "q/(4p)), X_k ~ N(mean_k, sigma_k^2) = %.3g (2^%.1f); count / lambda = %s\n", lambda_dec,
+                   std::log2(lambda_dec), ratio);
+        }
+    }
     printf("[LUT] misread inputs: %zu; lambda_mis = n x sum over chained trials of P(|X_k + Z| > q/(4p) | |X_k| <= q/(4p)), "
            "Z^2 = E_round + V_2k(measured) = %.4g: %.3g (2^%.1f); ", lut_misreads, sz2, lambda_mis, std::log2(lambda_mis));
     const bool pass_mis = print_poisson_verdict(lut_misreads, lambda_mis);
