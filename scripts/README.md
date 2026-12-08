@@ -210,7 +210,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 
 ## R4-3 Stack A：P2 schedule 的模型、計數、成本與搜尋（`--schedule`、`--acc-drop-bits`、`--blocks`、`schedule`）
 
-對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 b5047b3（本分支的 base，S3b 的 fixer 之後；它的 `noise_model.py` 和 8ffdd3a、29ddfcf 的相同）逐字相同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項和子指令。本節用 `UNIT_COSTS` 算出的成本和比值都標 [Mod，b5047b3 的 preset，S3b 計時更新前]：S3b 的計時階段會用它自己量的 profile 換掉 `hexl-vm` 和 `kernels-vm` 兩組 preset，這些數字到時要重算（`schedule` 的 winner 可能改變）；`selftest` 的引擎檢查用凍結的設計期單位成本，不受影響。
+對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 b5047b3（本分支的 base，S3b 的 fixer 之後；它的 `noise_model.py` 和 8ffdd3a、29ddfcf 的相同）逐字相同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項和子指令。本節用 `UNIT_COSTS` 算出的成本和比值都標 [Mod，b5047b3 的 preset，S3b 計時更新前]：S3b 的計時階段已經用它量的 profile 換掉 `hexl-vm` 和 `kernels-vm` 兩組 preset（8f34872，不在本分支的 base）。把那次更新套在本分支的 `noise_model.py` 上算的 what-if：每個點的 winner（schedule、KS gadget、p_fail、σ_e、cmake 行）都不變，比值最多動 1.4 個百分點 [Mod]；合併到新的 base 之後要用新的 preset 重算這些數字。`selftest` 的引擎檢查用凍結的設計期單位成本，不受影響。
 
 **Schedule 的寫法**（和 C++ 的 `p2::Schedule::parse`、CMake 相同）：
 - `layer = k[/(A|E)L]`，逗號分隔，從第一層寫到最後一層；k ∈ {1, 2, 3}，L ∈ 2..15，不能有空白。
@@ -231,7 +231,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 
 - `noise(p, "p2")` 有 schedule 時：n_ep = 0、`E_layers` = h Σ(digit + dropped)、`E_dropped` = 其中捨去的部分、有尾層時 n_aut = 1；不看 `--p2-odd-ksaut`（C++ 一律這樣算）。paper 和 corrected 模型不看 schedule。沒有 schedule 時算法完全不變。
 - 這個模型對每層的 σ 保守 1–5 %（design_stacka §4.1 的精確動差 [Exact]）。n=2048、ς² = 8、p = 4 的三層 `2/A5,3/A4,3/A5`：digit／捨去 1.121e7／2.802e6、6.714e7／4.475e7、2.241e7／2.802e6，加上 KS(4,8,4) 是 2^-110.08、σ 4790.30 [Mod]。
-- `P2_DERIVE_K0`（`--p2-k0-derived`）只能用在精確的 2-bit 層：schedule 裡有近似或 3-bit 層時報錯（C++ 的 `set_p2_schedule` 也拒絕：推出需要 ⟨g⁻¹(c), g⟩ = c，近似 gadget 不成立；3-bit 層推出要 14 個雜訊單位而不是 8）。
+- `P2_DERIVE_K0`（`--p2-k0-derived`）只能用在精確的 2-bit 層：schedule 裡有近似的層（近似的 1-bit 尾層也算）或 3-bit 層時報錯（和 CMake 相同，C++ 的 `set_p2_schedule` 也拒絕：推出需要 ⟨g⁻¹(c), g⟩ = c，近似 gadget 不成立；3-bit 層推出要 14 個雜訊單位而不是 8）。
 
 **乘加次數的兩種算法。**
 - 沒有 schedule：`macs_per_msg(p, "p2")` 照舊，不算第一層的單項式乘積（文件的 h(16a + L_Q b)）：n=2048 對等設定 3,680 [Exact]。所有預設輸出都用這個算法。
@@ -296,7 +296,7 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064 [Mod]，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）[Exact]。
 - S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64 [Mod]。
 - EncV（3-bit 中間層 15 [Exact]），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
-- 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），尾層近似時 CMux 步驟 HELPER、ksk_aut 步驟仍用 `mac_plan()["aut"]`（成本和精確尾層只差 CMux 那一步），全 digit 的 block 上限，K_0 推出的拒絕。
+- 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），尾層近似時 CMux 步驟 HELPER、ksk_aut 步驟仍用 `mac_plan()["aut"]`（成本和精確尾層只差 CMux 那一步），全 digit 的 block 上限，K_0 推出的拒絕（近似或 3-bit 的層，近似的 1-bit 尾層也是；精確的尾層可以）。
 - 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs [Mod]），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
 - 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801 [Mod]），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759 [Mod]、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）；均一的列也是候選（`--blocks current`、KS 在 q、KSK 上限：n=2048 的 2^-100、2^-120，n=4096 的 2^-120，n=8192 的 2^-100，每組的 winner 都不比那組今天的列貴；n=4096 2^-120 的 `kernels-vm` winner 就是今天的列，均一 E5、`ACC_WIDTHS=5,5,5,5,5`、沒有 `P2_SCHEDULE`，×1.000 [Mod]；沒有排法列兩次）。
 

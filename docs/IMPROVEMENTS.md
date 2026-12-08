@@ -1163,9 +1163,9 @@ validator（測試矩陣）和 reviewer 檢查 8ffdd3a：validator 的每一項�
 
 使用者的第 3 項：「捨去最低位 digit，加上 2/3-bit 混合層：約 ×0.78–0.86」。分兩段交付。本小節是 a 部分（S4a）：近似的 accumulator gadget、P2 schedule（每層 2 或 3 bit、每層自己的 gadget）、K = 8 和近似層的參照程式、每層的雜訊模型（C++ 和 Python）、schedule 的搜尋引擎、選項、報表、`bitid.sh` 的列、測試和統計。b 部分（S4b）才做 K = 8 和近似層的 register-blocked 乘加（kernel）和 VM 計時。
 
-沒有新選項（`P2_SCHEDULE`、`ACC_DROP_BITS` 都沒給）時，BOOTSTRAP 和 FAILURE_PROBABILITY 的金鑰、密文、報表和 `BITID` 行，以及 `ENABLE_MEMORY_CHECK` 的記憶體報表，都和 b5047b3（R4-2 b 部分最後的 commit）相同。唯一的例外是 P2 build 的 FAILURE_PROBABILITY 多了 `[blind rotation]` probe 的幾行（見下）；TEST 多了兩個群組（見「測試」）。驗證見本小節最後。
+沒有新選項（`P2_SCHEDULE`、`ACC_DROP_BITS` 都沒給）時，BOOTSTRAP 和 FAILURE_PROBABILITY 的金鑰、密文、報表和 `BITID` 行，以及 `ENABLE_MEMORY_CHECK` 的記憶體報表，都和 b5047b3（R4-2 b 部分審查修正後的 commit）相同。唯一的例外是 P2 build 的 FAILURE_PROBABILITY 多了 `[blind rotation]` probe 的幾行（見下）；TEST 多了兩個群組（見「測試」）。驗證見本小節最後。
 
-（草稿：第 2 階段寫的。統計的結果、完整矩陣、sanitizer 和審查的結果由之後的階段補上，標成「待補」。）
+本分支的 base 是 b5047b3。R4-2 b 部分之後還有兩個 commit（8f34872 換掉 `noise_model.py` 的單位成本 preset、0ac7bfe 的 VM 計時文件），沒有改 C++，不在這個分支裡：本小節用單位成本算的數字都標「b5047b3 的 preset，S3b 計時更新前」，合併時要用新的 preset 重算（見「預期的效益」）。
 
 **近似的 accumulator gadget（`APPROX_ACC`，design_stacka §2）。**
 - B = bit_width(Q − 1)（VAR8 的 Q = 25,417,729 是 25）。捨去最低的 W 位，留下 D 個 digit，寬度 w_1..w_D（由低到高），W + Σw_j ≥ B。位移 s_j = W + Σ_{i<j} w_i，gadget 值 g_j = 2^{s_j}，offset O = 2^{W−1} + Σ_j 2^{w_j−1}·2^{s_j}。
@@ -1245,18 +1245,18 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 和 R4-1 的升
 
 **大小和計數**（每個 message；[Exact]，BSK 是 8-byte 的列，S4a 的近似和 K = 8 層沒有 panel）：
 
-| 設定 | schedule | EncV／列 | BSK | transform／乘加 |
+| 設定 | schedule | EncV／列 | BSK | transform／乘加（主迴圈） |
 | --- | --- | --- | --- | --- |
-| n=2048 對等設定（今天，L5） | 2,2,2,2 | 27／135 | 48.52 MiB | 920／3,864 |
+| n=2048 對等設定（今天，L5） | 2,2,2,2 | 27／135 | 48.52 MiB | 920／3,864（+0.22） |
 | n=2048 2^-100 點 | 2/A5,3/A4,3/A5 | 36／129 | 46.36 MiB | 644／3,496（+0.18） |
-| n=2048 preset（S1，今天的排法 E4） | 2,2,2,2 | 27／108 | 38.81 MiB | 736／3,128 |
+| n=2048 preset（S1，今天的排法 E4） | 2,2,2,2 | 27／108 | 38.81 MiB | 736／3,128（+0.18） |
 | n=2048 preset（Stack A） | 2/A4,3/A4,3/A4 | 36／108 | 38.81 MiB | 552／2,944（+0.13） |
-| n=4096 preset（S1） | 2,2,2,2,2 | 34／136 | 34.00 MiB | 640／2,688 |
+| n=4096 preset（S1） | 2,2,2,2,2 | 34／136 | 34.00 MiB | 640／2,688（+0.06） |
 | n=4096 preset（Stack A） | 2/A4,3/A4,3/A4,2/A4 | 43／129 | 32.25 MiB | 512／2,432（+0.05） |
-| n=8192 preset（S1） | 2,2,2,2,2,1 | 35／140 | 28.44 MiB（+ ksk_aut） | 624／2,288 |
+| n=8192 preset（S1） | 2,2,2,2,2,1 | 35／140 | 28.44 MiB（+ ksk_aut） | 624／2,288（+0.03）；尾層的 ksk_aut 另外 6.50／6.50 |
 | n=8192 preset（Stack A） | 2/A4,3/A4,3/A4,3/A4 | 51／153 | 31.08 MiB | 416／2,288（+0.02） |
 
-乘加是 C++ profile 的算法（括號是第 0 層繞回的 source 的合併金鑰乘積 h·2R_0/n）。n=8192 的 Stack A preset 沒有尾層：沒有 `ksk_aut`，也不需要第二個 n×N 的 accumulator 陣列（峰值少 64 MiB）。
+transform 和乘加是主迴圈（sign step 加 CMux 層）的，乘加用 C++ profile 的算法（第一層的單項式乘積算進去），括號是第 0 層繞回的 source 的合併金鑰乘積 h·2R_0/n。尾層的 ksk_aut 步驟不在主迴圈裡：n=8192 的 S1 preset 每個 message 另外有 6.50 次 transform（4.88 次 forward、1.62 次 inverse）和 6.50 次乘加，所以 profile 的「length-N pointwise mult-acc (all)」是 2,294.53；Stack A 的 preset 沒有尾層，是 2,288.02（兩者的 accumulator 環 transform 總數 631.50／417.00 都多算了最後一次 INTT）。profile build（`ENABLE_PROFILE`）在 `hexl` 和 `auto` 下量到的就是表裡的數字 [M，第 3 階段的矩陣驗證；n=4096 的 S1 preset 是算的：32 × 84 + 32 × 2 × 4/4096]。n=8192 的 Stack A preset 沒有尾層：沒有 `ksk_aut`，也不需要第二個 n×N 的 accumulator 陣列（峰值少 64 MiB）。
 
 **預期的效益**（[Mod，b5047b3 的 preset，S3b 計時更新前]；比值 = 新 ÷ 同一個目標、同一個 KS gadget 的今天的列，同一個 back end）：
 
@@ -1266,11 +1266,13 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 和 R4-1 的升
 | n=4096 2^-100：`2/A4,3/A4,3/A4,2/A4` + KS(4,8,5) 對 L4 | ×0.842 | ×1.152 | ×0.823 |
 | n=8192 2^-100：`2/A5,3/A4,3/A4,3/A4` + KS(16,4,7) 對 L4 + 尾層 | ×0.801 | ×1.056 | ×0.732 |
 | preset（items 1 + 3，2^-120）對 S1 的 preset（只有 item 1） | ×0.822／×0.842／×0.764 | ×1.131／×1.153／×1.008 | ×0.783／×0.822／×0.697 |
+| 同上的 preset 對今天的對等設定（n = 2048／4096／8192） | ×0.673／×0.689／×0.759 | ×0.930／×0.950／×0.999 | ×0.644／×0.677／×0.692 |
 
 - 這些比值來自 `schedule` 引擎的分段成本模型（`hexl-vm`、`kernels-vm` 兩組 preset，kernels-vm 的 IFMA52 乘加是 round 1 × 0.235 [Mod/A]）；S3b 量到的 in situ 乘加是 IFMA52 ×0.2747、U32 ×0.4022 [M，R4-2 b 部分]。S3b 計時階段之後的 preset（8f34872，不在這個分支的 base）讓這些比值最多動 1.4 個百分點，每個點的 winner 都不變 [Mod，把 8f34872 的 preset 套在這個分支的 `noise_model.py` 上算的 what-if]；合併時要用新的 preset 重算（R25）。
 - 校正：這個成本模型唯一一次 in situ 的檢查（S1 的 preset 對它的對等設定，hexl）量到 ×0.842／×0.836，模型是 ×0.818／×0.819 [M 對 Mod]：模型樂觀 1.7–2.4 個百分點。所以每個比值都當成 [Mod] ± 3 個百分點。
-- a 部分之後，Stack A 只在 `hexl` 上變快；`NTRU_KERNELS=auto` 下 K = 8 和近似層走參照的乘加，Stack A 的設定比 R4-2 b 部分 block 化的 K = 4 列慢（×1.01–1.15 [Mod，同上]）。b 部分之後兩個 back end 都快，「×0.78–0.86」在 block 化之後全部保留 [Mod]：transform 約佔 S3b auto 時間的 75–76 % [Mod]，Stack A 把 transform 從每個 message 920 降到 644 [Exact]。
-- 計時：a 部分沒有（S4b 的計時階段量）。
+- **只有 a 部分（S4a）時**：Stack A 只在 `hexl`（預設的 back end）上變快：2^-100 的三個點 ×0.781／×0.842／×0.801，三個 preset 是今天對等設定的 ×0.673／×0.689／×0.759、S1 preset 的 ×0.822／×0.842／×0.764。`NTRU_KERNELS=auto` 下 K = 8 和近似層走參照的乘加（S3b 的 block 只跑精確 K = 4 的層），所以 Stack A 的設定比同一個目標、R4-2 b 部分 block 化的 K = 4 列慢或一樣（×1.01–1.15 [Mod，同上]；2^-100 的點 ×1.06–1.15）：在 b 部分之前，用 `auto` 時舊的列一樣快或更快。文件裡 Stack A 的指令因此在 b 部分之前是 `hexl` 的指令（b 部分之後再加 `-DKERNELS=AUTO`）。
+- **b 部分（S4b）之後**兩個 back end 都快，「×0.78–0.86」在 block 化之後全部保留 [Mod]：transform 約佔 S3b auto 時間的 75–76 % [Mod]，Stack A 把 transform 從每個 message 920 降到 644 [Exact]，省下的乘加在 block 化之後本來就便宜。最右一欄的 K = 8 層暫用 K = 4 的乘加係數（0.235）；spec §0.2 用 K = 8 的 0.26–0.35 [E] 算是 ×0.748–0.777（2^-100 的 n=2048 點），b 部分的 in-situ gate 和計時會給 K = 8 自己的係數。
+- 計時：a 部分沒有計時，上面的比值都是模型 [Mod，± 3 個百分點]；S4b 的計時階段（`hexl` 和 `auto`，同一個 binary 裡交錯和兩個 process 的 ABAB）才會量。
 
 **為什麼預設 build 逐位元相同**（spec §3.P）：
 1. gadget：drop = 0 時 `init_gadget_widths` 跑原本的程式；`gadget_decompose_raw` 在迴圈之前依種類分支，精確 gadget 的迴圈沒動。
@@ -1280,39 +1282,74 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 和 R4-1 的升
 5. 報表：預設 build 沒有新的行（BOOTSTRAP 的 `BITID` 不多一行）；P2 build 的 FAILURE_PROBABILITY 只多 `[blind rotation]` probe（只讀 accumulator、不抽亂數）。
 6. 檢查：T6（今天的 schedule 經過新的程式，和 `_ref` 逐位元比對，加上 bootstrap 的雜湊和模型）、`bitid.sh check`（見最後）。
 
-**測試**（`include/Tests.h`；新群組 `approx`、`p2k` 排在 `seed` 之後，所以原有群組在 FIXED_SEED 的 TEST build 抽到的金鑰和印出的行都不變；`NTRU_TESTS=approx,p2k` 只跑它們）：
+**測試**（`include/Tests.h`；新群組 `approx`、`p2k` 排在 `seed` 之後，所以不改變原有群組抽的金鑰；例外是 `[kern-boot]` 兩個設了 `steps.p2_keys` 的情況，spec §3.I 的 ksk_aut 規則讓之後的亂數錯開，見第 4 節最後；`NTRU_TESTS=approx,p2k` 只跑它們）：
 - `[approx]` T1（分解：A3–A6 在這個 build 的 Q、108,986,369、203,274,241 和 `ACC_DROP_BITS` 形式的預設 gadget，4M 個隨機值加邊界值，精確表示、|ε| ≤ 2^{W−1}、digit 範圍、平手捨入到偶數，|ε 的平均| < 4σ/√count，E[ε²]/γ²(W) ∈ [0.99, 1.01]；建構和分解的每一種拒絕）、T2（近似 gadget 的 `ep_ntt`：參照路徑和每個 back end，對係數域的參照逐位元相同）。
-- `[p2k]`：T6（今天的排法經過新的程式和 `layer_ring`／`p2_layer`，和 `_ref` 逐位元比對；bootstrap 的雜湊；模型 == 今天的 E_p2，逐層重算差 1e-12 以內）、T9（parser、順序、`P2_DERIVE_K0`、`make_p2_layer` 推出 K_0、`fold_key`、錯的 K 的拒絕，訊息都檢查）。
-- 待補（第 2 階段的測試，spec §4.1）：T3（單層：第一層、K ∈ {4, 8} 的中間層、尾層，E 和 A；σ ÷ 模型 ∈ [0.85, 1.05]；K = 8 的原位取模在 403,150,849 和 872,132,609）、T4（M = K 的小類別）、T5（無雜訊金鑰：輸出的誤差逐係數等於 −f_Q·ε_sel）、T7（端到端：`test_schedules(ℓ_pos)` 的 schedule 跑 NAND、p = 4 的 LUT、two-key）、T7b（hexl 對每個 block 的 back end，每層 memcmp）、T8（C++ `budget()` 對 Python 的常數，1e-9）、T11（piece 和真的 team）。
+- 測試用的 schedule 不寫死在 n 上：`test_schedules(ℓ_pos)` 依位元數 ℓ_pos + 1（7–11）給 (a) 一個 Stack A 的 schedule、(b) 有 K = 8 層的（精確；n=2048 其中一層近似）、(c) 精確、有今天的排法用不到的位移的 K = 4 層和／或尾層的、(d) 第一層 L ≠ L_acc 的精確 2-bit schedule；n=2048 是 `2/A5,3/A4,3/A5`、`2,3,3/A4`、`2,3,2,1`（第 2 層在 w = 16、M = 128）、`2/E5,2,2,2`。其他位元數印一行略過。
+- `[p2k]`：
+  - T3（單層）：第一層（E、A）、K ∈ {4, 8} 的中間層（E、A，位移 b = 1 和最高的合法位移）、尾層（E、A），每個 digit 值，繞回的輸出；每層雜訊 σ ÷ 模型 ∈ [0.85, 1.05]（捨去的部分用這把金鑰實際的 ‖f_Q‖²）。K = 8 的原位取模（critique F12(c)；§4.3 的 build 都用不到）：E、A 的 K = 8 層在 403,150,849 和 872,132,609 的 ring 上，金鑰在 [Q − Q/16, Q)，整個類別、模擬的 piece（stale 的列）和真的 team，和 `lm::layer_k` 逐位元相同。
+  - T4（M = K 的小類別：K = 8 在 w = n/8、K = 4 在 w = n/4，每個 digit，E 和 A）。
+  - T5（捨去的項單獨檢查；無雜訊的金鑰只在 TEST build 存在）：近似 gadget 的第一層和 K ∈ {4, 8} 的中間層，輸出的誤差逐係數**正好**等於 −f_Q·ε_sel（繞回的用 aut，第一層用單項式；ε_sel 由被選中的 source 在係數域重算）；變異數 ÷ ‖f_Q‖²γ²(W) ∈ [0.97, 1.03]，|平均| < 4σ/√count。
+  - T6（今天的排法經過新的程式和 `layer_ring`／`p2_layer`，每一層、每個 digit 和 `_ref` 逐位元比對；bootstrap 的雜湊；模型 == 今天的 E_p2，逐層重算差 1e-12 以內）、T9（parser、順序、`P2_DERIVE_K0`、`make_p2_layer` 推出 K_0、`fold_key`、錯的 K 的拒絕，訊息都檢查）。
+  - T7（端到端）：(a)、(b)、(c) 跑 NAND，解密等於 NAND、也等於同一組金鑰的 P0 路徑；(a) 跑 p = 4 的非對稱查表（含繞回的起點）和一次串接的 bootstrap，以及 two-key 的 P2；`P2_DERIVE_K0` build 改跑 (d) 和今天的排法（(a)–(c) 印略過的行）。「0 錯」只在模型的 n·p_fail < 2^-10 時檢查。**band 和 spec §4.1 不同**：[0.8, 1.15] 檢查的是 blind rotation 之後的 accumulator（rms ÷ √blind_p2，和 `[blind rotation]` probe 同一個量）；輸出的 rms ÷ 模型只印出、不檢查。原因：Q 大時沒有改的 external KS 主導輸出的雜訊（U32 邊界 203,274,241：E_p2 的 95 % [Mod]），在那裡有一組金鑰的輸出分散到 1.170、rms 1.193 [M]，測到的是 KS，不是 schedule。輸出的 band 由下面的統計跑涵蓋。
+  - T7b（back end 逐位元）：T7 的每個 schedule 一組 `set_keep_poly_keys(true)` 的金鑰，金鑰係數 0 和 h − 1 的每一層，在 `hexl` 的 ring（沒有 MAC plan）和每個 block back end（`rebind_kernels_for_test`，每層各自決定）上跑同一個 accumulator，每層之後 memcmp 全部 n×N 個字。
+  - T8（模型）：C++ `budget()` 用明確的輸入，對 Python 產生的 30 組常數（n = 2048／4096／8192，每個 n 三種 schedule：Stack A、有尾層的精確混合、今天的排法；KS 在 q 和 Q′），相對差 1e-9 以內（實際 0）；EncV、列數、BSK 完全相同。
+  - T11（piece 和 team）：每種 Stack A 的層形狀（第一層 A；中間層 K = 8 的 E／A；中間層 K = 4 的 A），模擬 P ∈ {1, 3, 7, 64, n/A} 個 owner、正反順序、新的和 stale 的列，THREADS build 再加真的 team T = 2、3、4，和單一 owner 的同一個 body 以及 `lm::layer_k` 逐位元相同；加上一個精確 K = 4 的中間層在新的位移（n=2048 是 w = 16）經過每個 block back end 的 ring 對 `hexl` 的 ring。
+  - 輔助：`lm::layer_k`（任何層形狀的 128-bit 逐項模型，T3／T11 和 S4b 的 `[kern-layer]` 的獨立參照）、`random_p2_layer(shape, ...)`、從 gadget 建的 `pbt::TestRing`。
+- `[kern-boot]` C1（R4-2 b 部分的測試，改成每層）：在硬體最寬的 back end 下、沒有 `keep_poly_keys` 產生今天排法的金鑰，每一層的 panel 和 `Poly` 金鑰的釋放對照 S3b 依層型的預期（今天的排法每層都是 `gadget_Q` 的精確 K = 4 層，所以那一型走 block 才有 panel、才釋放），`p2_blocked_rule` 必須在每一層和它相同，而且每層各自釋放的結果和 S3b「兩型都走 block 才全部釋放」的規則相同（spec §3.P 第 3 點：矩陣和 §4.3 的每個 plan 兩型都走或都不走 block）。（審查後修正：第 2 階段的版本拿 `p2_blocked_rule` 本身當預期，讓「第一層永遠不走 block」的突變通過全部 295 項；現在 C1 會失敗，見最後的驗證。）
 - 第 1 階段 [M]：`NTRU_TESTS=approx,p2k`（T1、T2、T6、T9）在 n=2048 VAR8 P2（序列和 `THREADS=4`）、n=2048／4096 對等設定、n=8192 VAR8 P2 都是 54 項全部通過，`P2_DERIVE_K0` 55 項，`hexl` 和 `auto` 都一樣；另外 F3（Q = 108,986,369）46 項（只跑 `auto`）、P0 54 項（只跑 `hexl`）也全部通過；整個 TEST 在 n=2048 VAR8 P2 是 253 項全部通過（`hexl` 和 `auto`）。
+- 第 2 階段之後的 TEST 矩陣（spec §4.3，`hexl` 和 `auto` 都跑，全部 0 失敗 [M]）：n=2048 VAR8 P2 序列 295 項、`THREADS=4`（`OMP_NUM_THREADS=4`）300 項；n=2048 對等設定 295 項；`P2_DERIVE_K0` 296 項；P0 295 項；n=4096 對等設定 `THREADS=4` 的 `p2k,threads,p2` 89 項；n=8192 VAR8 P2 `THREADS=4` 的 `p2k` 53 項；F3 和 U32 邊界的 `approx,p2k,p2,p4b-bounds` 各 114 項；ASan + UBSan 的 `approx,threads` 67 項、`p2k` 51 項，sanitizer 沒有報任何錯。真的 team：45 個（n=2048）和 36 個（n=4096）check 行寫出「largest actual team 4」。觀察到的比值（第 2、3 階段的紀錄，兩個 back end）都在 band 內：T3 的 σ ÷ 模型 0.942–1.019（band [0.85, 1.05]）、T5 的變異數 ÷ ‖f_Q‖²γ²(W) 0.9977–1.0023（[0.97, 1.03]）、T7 的 blind rotation rms ÷ √blind_p2 0.933–1.016（[0.8, 1.15]；只印出的輸出分散 0.920–1.103、rms 0.921–1.128，第 3 階段的紀錄）。
+- 突變 [M]（repository 外的副本，每次改壞一處，§4.1 的清單）：平手捨入規則拿掉 → T1、T5 失敗；捨去的項每個候選都算 → T3、T8；中間層的位移差一 → T3、T4；中間層的合併金鑰只從 v ≥ 2 開始 → T3（之後在 T6 的 oracle 當掉）；在層的程式裡丟掉繞回的那一項 → T3；K = 8 的 seam 只留 3 列 → T11；近似的金鑰當成折疊過 → T2、T3，真的把它們折疊 → T3；K = 8 的原位取模用 scheme 的 `red_Q` → T3 的四個原位取模的情況；餵給 S3b block 錯的 `wd` → T7b 當掉（SIGSEGV，執行失敗）。審查加的「第一層永遠不走 block」（`p2_blocked_rule`）→ 修正後的 `[kern-boot]` C1 失敗。
 
-**統計（FAILURE_PROBABILITY，`FAIL_KEYS=16`，n = 2048／4096／8192 是 160／96／48 次試驗）**（待補：第 3 階段的統計驗證）：
+**統計（FAILURE_PROBABILITY，每組 16 組新的金鑰，n = 2048／4096／8192 共 160／96／48 次試驗）**（spec §5；第 3 階段的統計驗證，程式是 e2257c7 [M]）：
 
 | # | 設定 | 模型 [Mod] | 捨去的部分佔 E_out [Mod] | 宣稱 |
 | --- | --- | --- | --- | --- |
 | 1 | n=4096 `MSG_BITS=2 P2_SCHEDULE=2/A4,3/A4,3/A4,2/A4`，預設 KS (4,8,5) | 2^-107.15 | 0.33 | 無（KS 在 q，critique F2） |
-| 2 | n=8192 `MSG_BITS=2 P2_SCHEDULE=2,3,3,3 ACC_DROP_BITS=7 KS_BQ=8 KS_DROP=5` | 2^-135.62 | 0.35 | 無 |
+| 2 | n=8192 `MSG_BITS=2 P2_SCHEDULE=2,3,3,3 ACC_DROP_BITS=7 KS_BQ=8 KS_DROP=5` | 2^-135.62 | 0.34 | 無 |
 | 3 | n=2048 NAND `P2_SCHEDULE=2/A4,3/A4,3/A4`（KS (4,7,6)） | 2^-98.50 | 0.08 | 無 |
 | 4 | n=2048 `MSG_BITS=2 ACC_WIDTHS=5,5,5,5,5 KS_BQ=4 KS_DROP=4 P2_SCHEDULE=2/A5,3/A4,3/A5` | 2^-110.08 | 0.14 | 無 |
 | 5 | n=4096 `MSG_BITS=2 ACC_DROP_BITS=7`（今天的排法，每層 A4） | 2^-105.08 | 0.41 | 無 |
 | 6–8 | 三個 preset（`bitid.sh` 的 `<n>_stacka`） | σ_e = 1 時 2^-128.08／-135.74／-142.42 | 0.44／0.43／0.36 | −120（claim gate） |
 
-- band：合併的 rms ÷ 模型 ∈ [0.85, 1.05]（預期 0.96–0.99）；每組金鑰在 q（1–5）[0.80, 1.15]、升高（6–8）[0.85, 1.15]；`[blind rotation]` 合併和每組金鑰 ∈ [0.85, 1.05]；LUT 的錯誤輸出 0。6–8 的 claim gate：r + 2·SE ≤ r_max（r_max 1.0094／1.0098／1.0103 [Mod]）。
-- 靈敏度 [Mod]：捨去的項如果被低估一倍，1、2、5–8 的合併比值變成 1.14–1.18、probe 1.18–1.24，都在 band 外；高估一倍時 probe 0.79–0.82（band 外）。3、4 的份量小，抓不太到；所以捨去的項真正的關卡是 T5 的精確檢查（和 T3 的 band）。這些試驗驗證的是變異數和 2^-10–2^-14 的尾巴，不是 2^-120。
-- 冒煙測試 [M]（不是統計：`bitid.sh --quick` 的 FAILURE_PROBABILITY，每組 2 把金鑰、4 次試驗、8192 個樣本，FIXED_SEED=7）：`2048_stacka`（n=2048 preset）的 `[blind rotation]` rms ÷ √bracket = 0.968（兩把金鑰 0.963／0.973）、合併 r = 0.9686（SE 0.0076），claim gate 通過（r + 2·SE = 0.9837 ≤ r_max 1.0093 [Mod，C++ 的 `ratio_at_claim`；上面的 1.0094 是 spec §5 引的審查值，第四位小數不同，留給統計驗證核對]）、LUT 0／8192 錯；今天排法的 P2 列（`2048_var8_p2`、`_lut2`、`_twokey`、`2048_raised`）的 `[blind rotation]` 是 0.967／0.989／0.975／0.976，都在 [0.85, 1.05] 內；第 1 階段的 `2/A5,3/A4,3/A5` 合併 r = 0.9554。
+- band：合併的 r = rms ÷ 模型 σ ∈ [0.85, 1.05]（預期 0.96–0.99：數字的模型保守 1–5 %）；每組金鑰在 q（1–5）[0.80, 1.15]、升高（6–8）[0.85, 1.15]；`[blind rotation]` 合併和每組金鑰 ∈ [0.85, 1.05]；升高的 `[ext KS] pipeline` 和 `[two-key switch]` ∈ [0.95, 1.05]；錯誤輸出 0。6–8 的 claim gate：r + 2·SE ≤ r_max（r_max = 1.0093／1.0098／1.0103 [Mod，C++ 的 `ratio_at_claim`：1.009348／1.009809／1.010253，統計驗證另外用二分法算出相同的值；spec §5 寫的 1.0094 是 1.00935 再捨入一次]）。
+- 怎麼跑的：沒有 `FIXED_SEED`，金鑰和訊息都是新的亂數。VM 的兩個長工作槽一直被別的 workflow 占著，所以每組設定改用 16 個 `FAIL_KEYS=1` 的 process（每個 process 一組金鑰、1/16 的試驗次數），再照 C++ 合併樣本的方式合併（樣本數加總、rms² 依樣本數加權、SE = r/√(2S)；用 6–8 驗證過，和 C++ 自己合併的 r 相差不到 10⁻¹⁴）。6–8 另外用 `THREADS=4 FAIL_KEYS=16` 的單一 process 各再跑一次（R4-5：輸出和執行緒數無關），C++ 印出它自己的 16 組金鑰的 claim gate。128 個 process 的 `FAILURE_HASH` 都不同。
+
+結果 [M]（每組 16 組金鑰；S = 327,680／393,216 個輸出）：
+
+| # | 合併 r（SE） | 每組金鑰的 r | `[blind rotation]` 合併；每組金鑰 | `[ext KS] pipeline` 合併；每組金鑰 | `[two-key switch]` 合併；每組金鑰 | claim gate：r + 2·SE ≤ r_max | 錯誤輸出 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0.9866（0.0011） | 0.9641–1.0287 | 0.9755；0.9512–0.9896 | 1.0169；0.9376–1.1049（在 q：只供參考） | — | — | 0／393,216 |
+| 2 | 0.9878（0.0011） | 0.9608–1.0547 | 0.9771；0.9478–0.9971 | 1.0226；0.9497–1.2674（同上） | — | — | 0／393,216 |
+| 3 | 0.9873（0.0012） | 0.9383–1.1210 | 0.9657；0.9527–0.9797 | 1.0107；0.9267–1.2534（同上） | — | — | NAND 0／327,680 |
+| 4 | 0.9753（0.0012） | 0.9438–1.0284 | 0.9763；0.9666–0.9903 | 0.9757；0.9197–1.0826（同上） | — | — | 0／327,680 |
+| 5 | 0.9885（0.0011） | 0.9573–1.0197 | 0.9796；0.9597–1.0059 | 1.0104；0.9437–1.0812（同上） | — | — | 0／393,216 |
+| 6 | 0.9731（0.0012） | 0.9575–0.9863 | 0.9729；0.9580–0.9868 | 0.9984；0.9925–1.0058 | 1.0012；0.9873–1.0163 | 0.9755 ≤ 1.0093 通過 | 0／327,680 |
+| 7 | 0.9811（0.0011） | 0.9695–0.9937 | 0.9785；0.9651–0.9937 | 0.9984；0.9866–1.0082 | 1.0001；0.9910–1.0083 | 0.9833 ≤ 1.0098 通過 | 0／393,216 |
+| 8 | 0.9755（0.0011） | 0.9545–0.9915 | 0.9719；0.9526–0.9880 | 0.9976；0.9868–1.0111 | 0.9999；0.9923–1.0074 | 0.9777 ≤ 1.0103 通過 | 0／393,216 |
+| 6–8（16 組金鑰的單一 process） | 0.9789／0.9792／0.9800（0.0011–0.0012） | 0.9655–0.9968 | 0.9786／0.9764／0.9758 | 1.0002／1.0013／0.9982 | 1.0017／0.9995／1.0008 | 0.9813 ≤ 1.0093、0.9814 ≤ 1.0098、0.9823 ≤ 1.0103，C++ 印「PASS」 | 0 |
+
+- 每一個 band、probe、claim gate 都通過；沒有任何一組金鑰被標出（r_k − 2·SE_k > r_max）。合併的 r 是 0.973–0.989、`[blind rotation]` 0.966–0.980，都在預期的 0.96–0.99（模型保守 1–5 %）。
+- 模型：每組設定 C++ 報表的 41–56 個數字（σ、p_fail、σ_e、E_layers、E_dropped、bracket、E_out、每層的雜訊和捨去的部分、EncV、列數、BSK……）和 `noise_model.py eval` 相同（最大相對差 4.2·10⁻¹⁶），統計驗證從 `BITID` 的 gadget 字串自己重算每層的項，相對差 0；也都等於 spec §5 的模型欄。
+- KS 在 q 的列（1–5）：每組金鑰輸出的分散主要來自 q 上的 external KS，不是 Stack A。最大的幾個（3 的第 1 組 1.121、2 的第 9 組 1.055）的 `[ext KS] pipeline` 是 1.253、1.267（3 的第 1 組的 KS 平均偏了 −0.27 個 σ），而它們的 `[blind rotation]` 只有 0.958、0.991。所以 KS 在 q 的 Stack A 列可能只因為 external KS 就碰到每組金鑰 [0.80, 1.15] 的邊界（3 的第 1 組到 1.121，邊界是 1.15）；這些列本來就是沒有宣稱的模型點（critique F2）。
+- 靈敏度 [Mod，用量到的比值算]：如果程式的捨去項是模型的兩倍，`[blind rotation]` 會變成 1.173–1.237（1、2、5–8）、1.134（4），模型的是程式的兩倍時 0.781–0.816、0.846：兩個方向都在 [0.85, 1.05] 外（4 剛好在外）。3 的份量小（E_out 的 0.08），只會到 1.048／0.894，抓不到；所以捨去的項真正的關卡是 T5 的精確檢查（和 T3 的 band）。這些試驗驗證的是變異數和 2^-10–2^-14 的尾巴，不是 2^-120。
+- 之前就有、不是 S4a 改的（這次沒有改，記下來）：(a) C++ 判斷每組金鑰的那一行對每個 build 都用 [0.80, 1.15]（`BAND_KEY_LO`，KS 在 q 的範圍），spec §5 對升高的 build 用 [0.85, 1.15]；6–8 的每組金鑰是 0.9545–0.9968，用 [0.85, 1.15] 判斷。改這個常數會改變預設的升高列（`<n>_raised`）的 FAILURE_PROBABILITY 報表，留給之後的步驟。(b) claim gate 的 SE = r/√(2S) 把所有輸出當成獨立的，但每組金鑰之間的 r 分散約是它自己抽樣誤差的兩倍：6–8 用金鑰之間算的 SE（sd(r_k)/√16 = 0.0019–0.0025）是印出的 0.0011–0.0012 的 1.7–2.2 倍；用它算每個 gate 仍然通過（最大 0.9852 ≤ 1.0098）。之後可以考慮 gate 用 max(r/√(2S), sd(r_k)/√K)。
+- 冒煙測試 [M]（不是統計：`bitid.sh --quick` 的 FAILURE_PROBABILITY，每組 2 把金鑰、4 次試驗、8192 個樣本，FIXED_SEED=7）：`2048_stacka`（n=2048 preset）的 `[blind rotation]` rms ÷ √bracket = 0.968（兩把金鑰 0.963／0.973）、合併 r = 0.9686（SE 0.0076），claim gate 通過（r + 2·SE = 0.9837 ≤ r_max 1.0093）、LUT 0／8192 錯；今天排法的 P2 列（`2048_var8_p2`、`_lut2`、`_twokey`、`2048_raised`）的 `[blind rotation]` 是 0.967／0.989／0.975／0.976，都在 [0.85, 1.05] 內；第 1 階段的 `2/A5,3/A4,3/A5` 合併 r = 0.9554。
 
 **安全性**（spec §3.O；報表的安全度輸入多一行樣本數）：
 - 不變的：f′ 的分佈（所以 f_Q = 1 + 2p·f′）、F 和 f_s（h、gap 的規則）、每一個錯誤分佈（EncV、合併金鑰、`ksk_aut` 的 ς²，external KSK 的 σ²）、N、Q、n、q。accumulator 的實例（N, Q, ς²）不變，所以 accumulator 的 estimator 輸入不變。
-- 改變的：gadget 值 g_j（仍是 2 的冪；近似 gadget 最小的是 2^W），每個金鑰係數的 EncV 數和每個 EncV 的列數，也就是同一個 f_Q 下的 NTRU 樣本 e/f_Q + g·m 的個數：對今天的列 −5 % 到 +9 %，對 S1 的 preset 0／−5／+9 %（表）。這個個數重不重要還沒有定論（沒有估算）。n=8192 的 preset 沒有尾層，所以沒有 `ksk_aut`。two-key build 自動選的 σ_e 跟著 schedule 的模型：2^-122 時 σ_e 的上限是 8.72／17.47／43.31（Stack A preset），S1 的是 4.97／15.40／43.82 [Mod]，都 ≥ 1；f_s 的關卡 G-f_s 要在 σ_e = 1 跑，涵蓋每個 preset [Inf，plan §5 C4]。
+- 改變的：gadget 值 g_j（仍是 2 的冪；近似 gadget 最小的是 2^W），每個金鑰係數的 EncV 數和每個 EncV 的列數，也就是同一個 f_Q 下的 NTRU 樣本 e/f_Q + g·m 的個數（h × 每個金鑰係數的列數，`ksk_aut` 另加它的列）：對今天同一個點的列 −5 % 到 +13 %，三個 preset 對 S1 的 preset 是 0／−5／+9 %（表，每一格寫出 schedule；design_stacka §7 的表只有 −4／+7、−5、+9 % 那幾格）。這個個數重不重要還沒有定論（沒有估算）。n=8192 的 preset 沒有尾層，所以沒有 `ksk_aut`。two-key build 自動選的 σ_e 跟著 schedule 的模型：2^-122 時 σ_e 的上限是 8.72／17.47／43.31（Stack A preset），S1 的是 4.97／15.40／43.82 [Mod]，都 ≥ 1；f_s 的關卡 G-f_s 要在 σ_e = 1 跑，涵蓋每個 preset [Inf，plan §5 C4]。
 - 沒有新種類的實例：每個 EncV 仍是 e/f_Q + g·m 的形式，合併金鑰帶 f_Q(X⁻¹)，和 `ksk_aut` 一樣。
 - 無雜訊的金鑰（`noise = false`）只在 TEST build 存在，其他 build 傳這個參數會丟例外（無雜訊的列就是明文的 g_j·m）。
 - S4 沒有做任何安全度估算。
 
-| n | 今天的列 | Stack A | 變化 [Exact] |
+| n | 比較的列 | Stack A | 變化 [Exact] |
 | --- | --- | --- | --- |
-| 2048 | L5：46 × 135 = 6,210 | 5,934（2^-100）／6,624（2^-120） | −4 %／+7 % |
-| 4096 | L4：32 × 136 = 4,352 | 4,128 | −5 % |
-| 8192 | L4：26 × 140 + 4（`ksk_aut`）= 3,644 | 3,978（2^-120） | +9 % |
+| 2048 | 今天的對等設定 L5：46 × 135 = 6,210 | 2^-100 點 `2/A5,3/A4,3/A5`：46 × 129 = 5,934 | −4.4 % |
+| 2048 | 同上 | design_stacka §4.6 的 2^-120 點（KS 在 q，模型點，不是文件的指令）`2/A5,3/A5,3/A5`：46 × 144 = 6,624 | +6.7 % |
+| 2048 | S1 的 preset（今天的排法，E4）：46 × 108 = 4,968 | preset `2/A4,3/A4,3/A4`：46 × 108 = 4,968 | 0 %（對 L5 的列 −20 %） |
+| 4096 | 今天的 L4 列 = S1 的 preset：32 × 136 = 4,352 | 2^-100 點和 preset `2/A4,3/A4,3/A4,2/A4`：32 × 129 = 4,128 | −5.1 % |
+| 8192 | 今天的 L4 列 = S1 的 preset：26 × 140 + 4（`ksk_aut`）= 3,644 | preset `2/A4,3/A4,3/A4,3/A4`（也是 `2,3,3,3` + `ACC_DROP_BITS=7`，design_stacka §4.6 的 2^-120 點）：26 × 153 = 3,978 | +9.2 % |
+| 8192 | 同上 | 2^-100 點 `2/A5,3/A4,3/A4,3/A4`（模型點）：26 × 159 = 4,134 | +13.4 % |
 
 **新穎性：低。** BatchBoot 已經分析過 δ = 3/4（Table 2、Remark 1），也用了近似 gadget [A：引自 design_stacka §8 第 5 點；R4 的規則不讀 BatchBoot 的材料，這裡沒有重新查證]。可以說是 NTRU 特有的部分：捨去的項跟著 ‖f_Q‖² = 1 + N·4p²v 走，也就是跟著 p²（fv = 8／32／128／512 對應 p = 2／4／8／16，design_stacka §2.2），所以在 ς² = 8 時，捨去最低位對 p ≤ 4 划算、對 p ≥ 8 不划算；RLWE／RGSW 裡對應的 ‖(1, s)‖² 不隨 p 變大 [Inf]。再加上每層的 gadget schedule 和它的搜尋。
 
@@ -1336,7 +1373,8 @@ cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2
 
 **`scripts/bitid.sh`**：完整矩陣多 6 組（`<n>_stacka`：三個 preset，也就是 `<n>_raised` 加上 schedule；`2048_stacka_q`：2^-100 點，對等設定的旗標加 schedule；`8192_stacka_drop`：`2,3,3,3` 加 `ACC_DROP_BITS=7`；`2048_stacka_exact`：NAND `2,3,3`，精確的 K = 8 層，模型 2^-68.64 [Mod]），`--quick` 多 `2048_stacka`。完整矩陣因此是 33 組設定、63 對（LEGACY 只跑 BOOTSTRAP）。拿比 R4-3 舊的 golden 檔比時，這幾組是 `NO-GOLDEN`（不算失敗）。
 
-**驗證（a 部分，開發機）[M]**（草稿，待補完整矩陣、TEST 矩陣、sanitizer、統計和審查）：
+**驗證（a 部分，開發機）[M]**（每個 build、測試、`bitid.sh` 和模型的執行都經過 `heavy`；沒有計時）：
+- S3b 的重新檢查（第 0 階段，spec §8 的 R1–R38）：base 是 b5047b3（R4-2 b 部分審查修正後），38 項裡 37 項成立、1 項不同、沒有擋住的。不同的是 R19：S3b 的修正把 `ep_ntt`／`ep_ring` 的 single block 路徑集中到 `blocked_step`，所以 S4a「只有精確 gadget 才走 single block」的條件放進這個函式。另外確認了 S3b 最後的 plan 行：矩陣和 §4.3 的每個 plan 都是兩種 P2 層型都走 block 或都不走，每層各自釋放 `Poly` 金鑰就和 S3b 的規則相同（sizes 行不變）。G_base = `S3b_b5047b3.txt`（S3b 的 golden，27 組設定、51 對）。S3b 之後的 0ac7bfe（= b5047b3 + 8f34872 的單位成本 preset + 計時的文件）沒有改 C++、沒有 Tune 回合，所以 G_base 仍然有效；8f34872 的 preset 不在本分支（見「預期的效益」）。早期階段（spec §7.0）的 10 個 commit rebase 到 b5047b3 沒有衝突，第 1 階段重跑了它們的驗收。
 - 第 1 階段（C++）：13 個 build 加上每個 n 的 schedule build 都 0 個編譯警告；`bitid.sh check S3b_b5047b3.txt --quick` 在 `hexl` 和 `auto` 下都 PASS，0 改變、0 缺少、0 新增；spec §5 八組統計設定和 `test_schedules` 的 (b)、(c)（n = 2048、4096）共 12 組 FIXED_SEED=7 的 BOOTSTRAP 在 `hexl` 和 `auto` 下都驗證通過、`CIPHERTEXT_HASH` 相同；CMake 的接受／拒絕表 67／67。
 - 第 1 階段（Python）：`selftest` 114 項 0 失敗；預設輸出和 b5047b3 的 `noise_model.py` 逐字相同；引擎重現 design_stacka §4.6 和 plan 7.1 的 12 個點。
 - 報表（第 2 階段）：
@@ -1346,6 +1384,17 @@ cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2
   - probe 的其他形式 [M，冒煙，每組 2 把金鑰、4 次試驗]：`P2_DERIVE_K0`（今天的排法，`bitid.sh` 的 `2048_var8_p2_k0` 旗標）和 golden 檔比 0 改變，只多 14 行 probe，`[blind rotation]` r = 0.969；`2,3,2,1`（尾層，NAND）r = 0.985，`hexl` 和 `auto` 每一行相同；`2048_stacka` 的 `THREADS=4` build（`OMP_NUM_THREADS=4`，`hexl` 和 `auto`）每一行 `BITID`（probe 和 `FAILURE_HASH` 在內）都和序列 build 的相同。P0（VAR8）的 FAILURE_PROBABILITY 和 golden 檔的 `2048_var8_p0` 每一行相同（沒有 probe）。
   - `ENABLE_MEMORY_CHECK`（n=2048 VAR8 P2，FIXED_SEED=7）：記憶體報表和 b5047b3 的逐字相同；只有第 1 階段（陣列加寬、還沒改 `measure_amortized`）的 b56ad6e 多 35,328 byte（46 × 4 層 × 192 byte）。
   - 0 個編譯警告：最後的樹 12 個、只有報表的 commit 10 個 `bitid.sh` 的 build，以及這一節另外的 build（上面的 schedule build、probe 的 FAILURE_PROBABILITY build（`THREADS=4` 在內）、P0、LEGACY 的 BOOTSTRAP 和 FAILURE_PROBABILITY、native 的 n=2048、TEST、`ENABLE_MEMORY_CHECK`）。LEGACY 的 BOOTSTRAP 用 `bitid.sh` 的 `2048_paper_legacy` 旗標，45 行和 golden 檔的相同；TEST build（第 1 階段的 `Tests.h`）的 `approx,p2k` 54 項全部通過。
+- 測試（第 2 階段）：見「測試」（§4.3 的 TEST 矩陣、真的 team、觀察到的比值、突變）。
+- 審查（第 3 階段，`git diff b5047b3..e2257c7` 對 spec §3.A–3.P、§4 和重新檢查的調整）：C++ 的每一項都成立：gadget 的平手規則和 digit 範圍、每層的位移和 digit、繞回的集合（第一層 v ≥ 2、中間層 v ≥ 1 的合併金鑰）、K − 1 = 7 的 seam、唯一的判斷 `p2_blocked_rule`（分派、打包、釋放、`rebind_kernels_for_test`、context 的大小）、原位取模用 body 自己的 K、亂數的順序、`sched_ref_` 只在序列的地方寫、模型的加總和單位、報表和 `BITID` 的規則、probe、CMake 的檢查和「只有給了才加定義」。另外跑過 [M]：`noise = false` 在不是 TEST 的 build 丟 `std::logic_error`（BOOTSTRAP build 裡的探針，11／11）；L = 3 < D = 4 的精確 K = 4 層（其中一層在新的位移 w = 16）在 `hexl`、ifma、avx512、scalar 下走 S3b 的 block，`CIPHERTEXT_HASH` 都相同，K_0 存的和推出的都是；n=8192 只給 `ACC_DROP_BITS=7`（每層 A4，含近似的 1-bit 尾層）端到端，每個 back end 的雜湊相同，`[blind rotation]` 0.948；把今天的排法寫成 schedule（n=2048 `2,2,2,2`、n=8192 `2,2,2,2,2,1`）和預設 build 的雜湊、每個模型數字完全相同，只多 schedule 的 `BITID` 行。找到的問題和修正見下面。
+- 矩陣驗證（第 3 階段，e2257c7 的匯出）：`bitid.sh check S3b_b5047b3.txt --full` 在預設 build（`hexl`）、`THREADS=4`（`OMP_NUM_THREADS=4`）和 `NTRU_KERNELS=auto`（ifma）下都 PASS：63 對裡 G_base 的 51 對都 PASS（3,684 行相同，0 改變、0 缺少），12 對 NO-GOLDEN 正好是 6 組 Stack A 的列；新增的行只有 18 個 P2 的 FAILURE_PROBABILITY 對各 14 行 `probe.blind_rotation.*`，BOOTSTRAP 對沒有新增。三份紀錄（各 5,439 行）用 `bitid.sh compare` 比，每一行都相同，Stack A 的列也是；6 組 Stack A 的列在 `NTRU_KERNELS=avx512`、`scalar` 下每一行也都和 `hexl` 的相同；`2048_stacka`、`2048_stacka_exact` 在 `THREADS=4` 加 `auto`（dynamic；後者另跑 static）下也相同。預設列的整份報表（遮掉計時）和 G_base 自己的執行紀錄比，33 份相同、18 份只差 probe 的 18 行；`auto` 對 S3b 的 `auto` 紀錄也一樣，所以 ifma 下的 `kernels:`、`sizes`、context 行都和 S3b 的相同（每層各自釋放 `Poly` 金鑰在每個矩陣的 plan 上都和 S3b 的規則一致）。147 個 build 都 0 個編譯警告（CMake 只有原有的提示）。profile 的計數見「大小和計數」。Python：預設輸出和 b5047b3 的逐字相同（只有 `selftest` 多的行、說明文字和 argparse 的用法行不同），R4-3 的 45 個指令、引擎的 12 個點和 T8 的常數也重現；CMake 的接受／拒絕表 67／67，兩個選項不會留在 cache 裡。FIXED_SEED 的 TEST build：原有群組除了 `[kern-boot]` two-key P2 NAND 的輸出雜湊（前一個 p = 4 的情況依 ksk_aut 的規則不再產生 `ksk_aut`，之後抽的亂數錯開；每個 back end 的雜湊仍然相同）和規定要改的 `[gadget]`、C1 的文字以外，每一行都和 b5047b3 的相同。
+- 統計（第 3 階段）：見「統計」。
+- 修正（第 4 階段）：審查找到 5 項（1 中、1 低、3 小）、矩陣驗證 1 項（小）、統計驗證 5 項（2 小，3 低但都是之前就有、不是 S4a 的程式）：
+  - `[kern-boot]` C1 拿 `p2_blocked_rule` 本身當預期，「第一層永遠不走 block」的突變（在 `p2_blocked_rule` 裡加 `if( s.first ) return nullptr;`）通過全部 295 項。重現 [M]：e2257c7 的 `Tests.h` 加這個突變，`NTRU_KERNELS=auto` 下 `kern-boot` 5 項 0 失敗，C1 印「138 of 184 ... DIFFERENT」。改成對照 S3b 依層型的預期（見「測試」）。
+  - `noise_model.py` 的 `check_schedule_k0` 只看 k ≥ 2 的層，所以 `eval ... --schedule 2,2,2,1/A4 --p2-k0-derived` 給出完整的模型，CMake 和 C++ 卻拒絕這個設定：改成拒絕任何近似層（含 1-bit 尾層）和 3-bit 層，和 C++ 的 `set_p2_schedule` 相同，`selftest` 加這個拒絕。
+  - 文件和註解：CMakeLists.txt 過時的「還沒有東西讀它們」；本小節計數表的乘加（每一列都寫第 0 層繞回的乘積，n=8192 的 S1 preset 另列尾層的 ksk_aut）、樣本數的表（每一格寫出 schedule）、T7 的 band 和 spec §4.1 不同（寫在「測試」）、r_max 1.0093、2 的捨去份量 0.34、KS 在 q 的每組金鑰的分散。
+  - 沒有改（之前就有）：C++ 每組金鑰的 band 對升高的 build 也用 [0.80, 1.15]；claim gate 的 SE 沒有算金鑰之間的分散（見「統計」）。
+  - 修正後重跑 [M]（修正後的工作樹的匯出，每一步都經過 `heavy`）：8 個 TEST build（n=2048 VAR8 P2 序列和 `THREADS=4`、對等設定、`P2_DERIVE_K0`、P0、ASan + UBSan，以及兩個突變的副本）都 0 個編譯警告，ASan + UBSan 也是（C1 新的訊息用 `snprintf`）。突變：e2257c7 的 `Tests.h` 加「第一層永遠不走 block」，`kern-boot` 5 項 0 失敗（C1 通過：重現了問題）；修正後的 `Tests.h` 加同一個突變，C1 失敗（「p2_blocked_rule DISAGREES ... DIFFERENT」）。沒有突變時：n=2048 VAR8 P2 的整個 TEST 在 `hexl` 和 `auto` 下都是 295 項 0 失敗（每個群組的項數和 e2257c7 的相同）；`kern-boot` 在 `THREADS=4`（`OMP_NUM_THREADS=4`）、對等設定、`P2_DERIVE_K0`、P0 的 build（`hexl` 和 `auto`）和 ASan + UBSan（`auto`）下都是 5 項 0 失敗，sanitizer 沒有報任何錯；每次 C1 都印「184 of 184 ... the plan blocks P2 layer 0: yes, layers m>=1: yes ... p2_blocked_rule agrees on every layer; S3b's whole-build rule would release all: the same」。Python：`selftest` 114 項 0 失敗，預設輸出和 b5047b3 的逐字相同，R4-3 的指令、引擎的 12 個點和 T8 的常數都和 e2257c7 的相同（只有那個拒絕訊息變長）；`eval --schedule 2,2,2,1/A4 --p2-k0-derived` 現在和 CMake、C++ 一樣拒絕，精確的尾層照樣接受。CMake 的接受／拒絕表 67／67。修正沒有動到 BOOTSTRAP 和 FAILURE_PROBABILITY 會編譯的程式（`Tests.h` 只在 TEST build 編譯，CMakeLists.txt 只改註解），所以上面的統計和 `bitid` 的結果也適用於最後的 commit。
+  - golden：之後的步驟（S4b）用這一步最後的 commit 在乾淨的 worktree 上記錄的 `/home/user/builds/golden/S4a_<commit>.txt`（`bitid.sh record --full`，預設 build，33 組設定、63 對）作比較的基準。
 
 
 ## 4. 測試（`-DSELECTED_FUNC=TEST`）
@@ -1374,15 +1423,15 @@ cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2
 | `[kern-red]` | R4-2：Split52、DoubleMullo 和 scalar 的取模，在每個 preset 的 Q、108,986,369、203,274,241 和這個 build 的 Q：邊界值（0、Q−1、Q、2^51 ± 1、2^52 ± 1、2^62 − 1）、kQ ± 2（k 從 1 到 ⌊(2^62−1)/Q⌋ 的頭尾各 4,096 個、2 的冪次和相鄰的值、10 萬個隨機的 k）和 4M 個 < 2^62 的隨機值都等於 x mod Q（Split52 另外到 2^63），也測 in place 和不是 8 的倍數的長度；以及三種取模對 Q 的限制在邊界上的判斷 |
 | `[kern-mac]` | R4-2 b 部分，每個 TEST build，測硬體能跑的每一組乘加 block（scalar、avx512 的 U32、ifma 的 IFMA52 和 U32；和 `NTRU_KERNELS` 無關；第 3 節 R4-2 b 部分）：在 Q = 925,697、5,308,417、11,778,049、25,417,729、108,986,369、203,274,241 和這個 build 的 Q，scatter 和 split 的整個類別（M = 16：FIRST + MIDDLE、MIDDLE、LAST；M = 4：FIRST + LAST）和切成 piece 的類別（MIDDLE 把 carry 寫進 tail、FIRST + LAST_TAIL、LAST_TAIL，加上 seam 的 fix-up），K_0 存的和推出的，D = 1..9，每個 D 在 A = 1、2、4、21 中每個被接受的上限另跑一次全部最大值的列（審查後；以前只有 D = 4、5），對齊和不對齊的列與 panel；single 的 S = 1..4、三種額外項、四種輸出的重疊方式，每個 S、D、A 和額外項也用最大值的列（審查後；以前只有 S = 4）：每個輸出等於逐項計算的參照，head、tail、carry ≡ 參照的部分和 mod Q 且在上限以下；函式表的每個表項、`KeyPanel::pack`、每個上限在邊界上和外一步 |
 | `[kern-layer]` | R4-2 b 部分的整合（T4），每個 TEST build，測硬體能跑的每個 back end（scalar、avx512、ifma；和 `NTRU_KERNELS`、`HEXL_DISABLE_*` 無關；第 3 節 R4-2 b 部分）：每個 back end 一個 ring（它的 MAC plan 和 NTT engine），同樣的 accumulator 和金鑰，和參照的 body 比 memcmp：`plan_mac` 在每個 Q 範圍和邊界的選擇，以及 seam 的上限（只有它不成立的三個情況，審查後）；scheme 的金鑰的每個 2-bit 層、每個 digit，加上 source 最少的類別（M = 4 或 8）；隨機金鑰（K_0 存的和推出的）切成 piece（P = 1、3、7、64、n/A，正反順序，新的和 stale 的工作區，OpenMP 再加 T = 2、3、4）；奇數的 1-bit 層（列範圍）；P0 路徑兩個金鑰係數的 sign step 和每個 CMux 層（每層之後的 hash）；`ep_ntt` 同時給加數和額外乘積時在每個 back end 都是兩項都加（審查後） |
-| `[kern-boot]` | R4-2 b 部分的整合（T5）：P0 NAND 和 P2 NAND（同一組金鑰）、p = 4 的 LUT（P2）、two-key 的 P2 NAND，各產生一次金鑰（`set_keep_poly_keys(true)`），同樣的密文在 `hexl` 和每個有 block 的 back end 下（`rebind_kernels_for_test`）bootstrap，輸出密文的 hash 相同；審查後再產生一次金鑰（硬體最寬的 back end，沒有 `keep_poly_keys`）：每一層打包之後釋放 `Poly` 金鑰、只剩 panel，參照的 body 和換回 `hexl` 都拒絕，P2 的 bootstrap 仍解密為 NAND，和同一組金鑰的 P0 路徑相同 |
+| `[kern-boot]` | R4-2 b 部分的整合（T5）：P0 NAND 和 P2 NAND（同一組金鑰）、p = 4 的 LUT（P2）、two-key 的 P2 NAND，各產生一次金鑰（`set_keep_poly_keys(true)`），同樣的密文在 `hexl` 和每個有 block 的 back end 下（`rebind_kernels_for_test`）bootstrap，輸出密文的 hash 相同；審查後再產生一次金鑰（硬體最寬的 back end，沒有 `keep_poly_keys`）：每一層打包之後釋放 `Poly` 金鑰、只剩 panel，參照的 body 和換回 `hexl` 都拒絕，P2 的 bootstrap 仍解密為 NAND，和同一組金鑰的 P0 路徑相同。R4-3 起釋放是每層各自決定（`p2_blocked_rule`）：這一項對照 S3b 依層型的預期（今天的排法：那一型走 block 才有 panel、才釋放），`p2_blocked_rule` 必須每層都同意，而且結果要和 S3b「兩型都走 block 才全部釋放」的規則相同 |
 | `[p4b-bounds]` | R4-2 第二部分，每個 TEST build：參照路徑（`helper.h` 的內積、P2 的層）在 Q = 106,524,673、203,274,241、403,150,849、872,132,609 的上限。每個上限在邊界上和邊界外一步用 128-bit 整數另外算，和 `Bounds.h`、plan、拒絕訊息相同（另有第一層 2^30、sign step 1,518,500,250、F12(d) 的 Q = 140,086,388）；`inner_product_lazy` 在一次取模和分段的兩側（到 4T + 8 個乘積）等於逐項 `mul_mod_u64`，`out` 和 `a[0]`、`a[L−1]`、`a[L/2]`、`add` 重疊時也是；scheme 的 P0 sign step 在 872,132,609、1,416,849,409 和 (Q−1)(2Q−1) < 2^62 的最大質數的 ring 上（一次取模和分段）和逐項計算的模型逐位元相同，再大一個質數時被拒絕；scheme 的 layer 程式在每個 Q 的 ring 上（L 在原位取模、取模後的推導、拒絕的邊界兩側，存的和推出的 K_0，owner 1、7 反向、n/A，新的和填了舊值的 context，HEXL 和每個能跑的 engine）和逐項計算的模型逐位元相同，留下的每一列 < 2^62，該拒絕的 L 被拒絕；到 2^30.4 的 `LazyReducer`、`mul_u32`、modulus switch 和 HEXL 的 NTT（第 3 節 R4-2 第二部分） |
 | `[seed]` | R4-0：只在 `FIXED_SEED` build 執行（其他 build 列為略過）：同一個 process 裡兩次產生的金鑰（f、f_Q、BSK、KSK）不同 |
 | `[approx]` | R4-3（第 3 節 R4-3），每個 TEST build，排在 `[seed]` 之後：T1 近似 gadget 的分解（A3–A6 在這個 build 的 Q、108,986,369、203,274,241 和 `ACC_DROP_BITS` 形式的預設 gadget；4M 個隨機值、邊界值和每一個平手的值：digit 範圍、精確表示、|ε| ≤ 2^(W−1)、平手捨入到偶數、ε 的平均和二階動差；建構和分解的每一種拒絕）；T2 近似 gadget 的 `ep_ntt` 在 `hexl` 和每個有 block 的 back end 下等於係數域的參照 |
-| `[p2k]` | R4-3：P2 schedule。T6 今天的排法經過新的程式（`layer_ring`、`p2_layer`），每一層、每個 digit 和 `_ref` 逐位元相同，bootstrap 的雜湊相同，模型和今天的 E_p2 相同（逐層重算 1e-12 以內）；T9 parser、呼叫順序、`P2_DERIVE_K0`、`make_p2_layer`、`fold_key` 和錯的 K 的拒絕（訊息都檢查）。第 2 階段加 T3–T5、T7、T7b、T8、T11（待補） |
+| `[p2k]` | R4-3：P2 schedule（schedule 由 `test_schedules(ℓ_pos)` 依這個 build 的位元數給）。T3 單層（第一層、K ∈ {4, 8} 的中間層、尾層，E 和 A，每個 digit：雜訊 σ ÷ 模型 ∈ [0.85, 1.05]；K = 8 的原位取模在 403,150,849 和 872,132,609 的 ring 上和 `lm::layer_k` 逐位元相同）；T4 M = K 的小類別；T5 無雜訊的金鑰：輸出的誤差逐係數正好是 −f_Q·ε_sel，變異數 ÷ ‖f_Q‖²γ²(W) ∈ [0.97, 1.03]；T6 今天的排法經過新的程式（`layer_ring`、`p2_layer`），每一層、每個 digit 和 `_ref` 逐位元相同，bootstrap 的雜湊相同，模型和今天的 E_p2 相同（逐層重算 1e-12 以內）；T7 端到端（NAND、p = 4 的 LUT 加串接、two-key；0 錯，blind rotation 的 rms ÷ √blind_p2 ∈ [0.8, 1.15]，輸出的 rms 只印出）；T7b 每層在 `hexl` 和每個 block back end 下 memcmp；T8 C++ `budget()` 對 Python 的 30 組常數（1e-9）；T9 parser、呼叫順序、`P2_DERIVE_K0`、`make_p2_layer`、`fold_key` 和錯的 K 的拒絕（訊息都檢查）；T11 piece（P = 1、3、7、64、n/A，正反順序，stale 的列）和真的 team，以及新位移的精確 K = 4 層走 S3b 的 block（第 3 節 R4-3） |
 
 `NTRU_TESTS=<tag>[,<tag>...]`（環境變數，不分大小寫）只跑列出的群組，最後印出略過的群組；名稱寫錯時列出可用的群組並 exit 2。選到的群組在這個 build 全部會被略過時（例如沒有 `FIXED_SEED` 的 build 只選 `seed`），印出原因並 exit 2；一個檢查都沒有執行時也是 exit 2，不當成通過。
 
-R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。R4-2 的 `[kern-ntt]` 在每個 build 加 18 項（這個 build 的 Q 不在列出的 Q 裡時多一項；CPU 沒有 IFMA 或沒有 AVX-512 時，那個 engine 的項目略過）、`[kern-red]` 加 7 項（同樣，這個 build 的 Q 不在列出的 Q 裡時多一項）：n=2048 VAR8 P2 序列 build 共 132 個，`THREADS=4` 的 build 137 個。兩個群組排在 `[threads]` 之後，不抽亂數（只用測試自己的產生器），所以其他群組的金鑰不變；TEST 開頭多一行 `kernels:`。R4-2 第二部分的 `[p4b-bounds]` 在每個 build 加 15 項（它的 Q 是固定的四個，和 build 無關），排在 `[kern-red]` 之後，同樣不抽亂數：n=2048 VAR8 P2 序列 build 共 147 個，`THREADS=4` 的 build 152 個。審查後的修正在 `[p4b-bounds]` 再加 P0 sign step 的 3 項（共 18 項）：n=2048 VAR8 P2 序列 build 共 150 個，`THREADS=4` 的 build 155 個。R4-2 b 部分的 `[kern-mac]` 在每個 build 加 27 項（3 項加上 6 個 Q × 4 組 block；這個 build 的 Q 不在列出的 Q 裡時每組多一項；CPU 沒有 IFMA 時少 ifma 的兩組，沒有 AVX-512 時只有 scalar），排在 `[kern-red]` 之後，不抽亂數：n=2048 VAR8 P2 序列 build 共 177 個，`THREADS=4` 的 build 182 個。b 部分的整合加 `[kern-layer]`（每個 build 14 項：plan 的檢查 1 項、scheme 金鑰的層 1 項、每一層（build 的 2-bit 層加上 source 最少的那一層）的隨機金鑰 K_0 存的和推出的各 1 項、奇數的 1-bit 層 1 項、P0 路徑 1 項；n=2048 的 build 是 5 層，14 項；n=4096 對等設定是 6 層（第 0..4 層加上 M = 8 的第 5 層），16 項）和 `[kern-boot]`（4 項），排在 `[kern-mac]` 之後；它們產生金鑰，會抽亂數，但之後的 `[p4b-bounds]`、`[seed]` 不受影響（前者只用自己的產生器，後者比較兩次產生的金鑰）：n=2048 VAR8 P2 序列 build 共 195 個，`THREADS=4` 的 build 200 個。R4-3 的 `[approx]`、`[p2k]` 排在 `[seed]` 之後（不改變原有群組抽的金鑰）：第 1 階段的 T1、T2、T6、T9 在 n=2048 VAR8 P2 是 54 項（`P2_DERIVE_K0` build 55 項），整個 TEST 253 項 [M]；其中 `[kern-boot]` 兩個設了 `steps.p2_keys` 的情況，在沒有尾層的 n = 2048、4096 不再產生 `ksk_aut`（spec 3.I 的規則），FIXED_SEED 的 TEST build 在它們之後抽的 accumulator 雜訊因此錯開，測試照樣通過（BOOTSTRAP 和 FAILURE_PROBABILITY 不受影響）。第 2 階段的測試再加的項數待補。
+R4-0 新增的檢查會改變 TEST 最後一行的數目（n=2048 VAR8 P2 從 62 個變成 73 個），也多一行略過的群組（沒有 `FIXED_SEED` 時是 `[seed]`）；原有的每一行檢查都不變。R4-1 的 `[ksraise]` 再加 12 項（`KS_QBITS` build 是 13 項），n=2048 VAR8 P2 變成 85 個。R4-5 的 `[threads]` 再加 9 + 2·（T2／T3 比對的層數）項：n=1024／2048／4096／8192 在預設 ℓ_pos 下是 17／19／21／21 項，n=2048 VAR8 P2 變成 104 個。第二部分在每個 build 再加 T8、T9 各一項（序列 build：`[threads]` 是 19／21／23／23 項，n=2048 VAR8 P2 共 106 個）；OpenMP build（`THREADS` ≥ 2，不含 profile build）另外加 T6 四項和 T8 的巢狀區域一項（`[threads]` 是 24／26／28／28 項，n=2048 VAR8 P2 共 111 個），序列 build 印一行 T6 略過。審查後的修正在每個 build 的 T8 再加一項（工作區配合任何 gadget）：序列 build 的 `[threads]` 是 20／22／24／24 項、OpenMP build 是 25／27／29／29 項，n=2048 VAR8 P2 共 107／112 個。`KS_QBITS` build 裡，原有測試的金鑰仍在 q 做 key switch，用的是該參數組在 q 的論文 gadget（`include/Param.h` 的 `paper_ks_bq`／`paper_ks_dropq`），因為這種 build 的 `amortized_bq`／`amortized_dropq` 是 Q′ 上的 gadget。R4-2 的 `[kern-ntt]` 在每個 build 加 18 項（這個 build 的 Q 不在列出的 Q 裡時多一項；CPU 沒有 IFMA 或沒有 AVX-512 時，那個 engine 的項目略過）、`[kern-red]` 加 7 項（同樣，這個 build 的 Q 不在列出的 Q 裡時多一項）：n=2048 VAR8 P2 序列 build 共 132 個，`THREADS=4` 的 build 137 個。兩個群組排在 `[threads]` 之後，不抽亂數（只用測試自己的產生器），所以其他群組的金鑰不變；TEST 開頭多一行 `kernels:`。R4-2 第二部分的 `[p4b-bounds]` 在每個 build 加 15 項（它的 Q 是固定的四個，和 build 無關），排在 `[kern-red]` 之後，同樣不抽亂數：n=2048 VAR8 P2 序列 build 共 147 個，`THREADS=4` 的 build 152 個。審查後的修正在 `[p4b-bounds]` 再加 P0 sign step 的 3 項（共 18 項）：n=2048 VAR8 P2 序列 build 共 150 個，`THREADS=4` 的 build 155 個。R4-2 b 部分的 `[kern-mac]` 在每個 build 加 27 項（3 項加上 6 個 Q × 4 組 block；這個 build 的 Q 不在列出的 Q 裡時每組多一項；CPU 沒有 IFMA 時少 ifma 的兩組，沒有 AVX-512 時只有 scalar），排在 `[kern-red]` 之後，不抽亂數：n=2048 VAR8 P2 序列 build 共 177 個，`THREADS=4` 的 build 182 個。b 部分的整合加 `[kern-layer]`（每個 build 14 項：plan 的檢查 1 項、scheme 金鑰的層 1 項、每一層（build 的 2-bit 層加上 source 最少的那一層）的隨機金鑰 K_0 存的和推出的各 1 項、奇數的 1-bit 層 1 項、P0 路徑 1 項；n=2048 的 build 是 5 層，14 項；n=4096 對等設定是 6 層（第 0..4 層加上 M = 8 的第 5 層），16 項）和 `[kern-boot]`（4 項），排在 `[kern-mac]` 之後；它們產生金鑰，會抽亂數，但之後的 `[p4b-bounds]`、`[seed]` 不受影響（前者只用自己的產生器，後者比較兩次產生的金鑰）：n=2048 VAR8 P2 序列 build 共 195 個，`THREADS=4` 的 build 200 個。R4-3 的 `[approx]`、`[p2k]` 排在 `[seed]` 之後（不改變原有群組抽的金鑰）：第 1 階段的 T1、T2、T6、T9 在 n=2048 VAR8 P2 是 54 項（`P2_DERIVE_K0` build 55 項），整個 TEST 253 項 [M]；其中 `[kern-boot]` 兩個設了 `steps.p2_keys` 的情況，在沒有尾層的 n = 2048、4096 不再產生 `ksk_aut`（spec 3.I 的規則），FIXED_SEED 的 TEST build 在它們之後抽的 accumulator 雜訊因此錯開，測試照樣通過（BOOTSTRAP 和 FAILURE_PROBABILITY 不受影響）。R4-2 b 部分審查修正後（b5047b3），n=2048 VAR8 P2 序列 build 是 197 個、`THREADS=4` 的 build 202 個 [M]（上面的 195／200 是修正之前的數）；R4-3 再加 `[gadget]` 2 項、`[approx]` 45 項、`[p2k]` 51 項（`P2_DERIVE_K0` build 52 項）：n=2048 VAR8 P2 序列 build 共 295 個、`THREADS=4` 的 build 300 個，對等設定和 P0 也是 295 個，`P2_DERIVE_K0` 296 個 [M]。
 
 第二輪最後在 16 組設定上跑過全部測試：
 - n=1024／2048／4096／8192 的論文參數；
@@ -1614,6 +1663,7 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
   - 16 vCPU 以上的機器：T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）；n=8192 在多執行緒時可能受記憶體頻寬限制（design_threads 8.2 [Inf]）。
   - 論文的主要比較仍是單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式，並報 core-time per message。
 
+- **R4-3 Stack A（a 部分）**：沒有計時，第 3 節 R4-3 的效益都是模型 [Mod，± 3 個百分點]；在 b 部分（K = 8 和近似層的 block、S4b 的計時）之前，Stack A 的設定只在 `hexl` 上變快，`NTRU_KERNELS=auto` 下不比 R4-2 b 部分的列快。安全度：accumulator 的實例 (N, Q, ς²) 不變，但同一個 f_Q 下的 NTRU 樣本數變了（對今天同一個點的列 −5 % 到 +13 %）；這個個數重不重要還沒有定論，要不要放進 estimator 的紀錄由你決定。two-key 的 preset 自動選的 σ_e 跟著 schedule 的模型（8.72／17.47／43.31 [Mod]），f_s 的關卡 G-f_s 照舊在 σ_e = 1 跑（涵蓋每個 preset，plan §5 C4）。
 - **R4-2 kernel 的關卡 G-K0（c8a.xlarge，plan 8.2）**：在 repository 的根目錄跑 `sh scripts/experiments/kernels/build_and_run.sh > results_c8a.txt 2>&1`（開發 VM 上約 40 秒，含編譯；HEXL 不在 `/usr/local` 時加 `--hexl DIR`），把整個 `results_c8a.txt` 送回來（`scripts/README.md` 的 `experiments/` 一節）。門檻是 `layer_proto 2048 15 5` 的 C 列 median/A ≤ 0.85。乘加的 block 已接進 bootstrap（第 3 節 R4-2 b 部分），所以同一次也請跑整合之後的量測（design_kernels 11.3）：三個對等設定的 BOOTSTRAP（`-DBENCH_ITERS=100`），同一個 binary 交錯 `NTRU_KERNELS=hexl`、`auto`、`avx512` 和 `HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`，送回每次的 `kernels:` 行、平均 ± 標準差、`perf stat -e cycles,instructions` 和 peak RSS（`/usr/bin/time -v`）；再加 n=2048 對等設定的 `-DENABLE_PROFILE=ON` build 在 `hexl` 和 `auto` 下各段的時間（計數必須相同）。這些決定 `KERNELS` 的預設要不要改成 `AUTO`（plan 8.3 第 1 點，你決定）。
 
 ## 8. Commit 清單
