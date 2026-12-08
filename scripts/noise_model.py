@@ -39,6 +39,10 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
   bootstrap reads sums of kappa outputs) in the automatic sigma_e and the claim (eval/twokey --kappa);
   `estimator-inputs` sections 6 (S5: the 4b Q and the LWE view of f') and 7 (f_s at sigma_min) list the inputs the
   original estimators must confirm
+* R4-4 part two (item 4 with Stack A): `lutpresets`, the 3/4-bit LUT presets per item subset (today, 1 = Phase A,
+  1+3, 1+4b, 1+3+4b = Phase B, and the 4c rows) under one cost set, a thin wrapper of search_schedules, with their
+  CMake lines (VAR16..VAR128, LUT_KAPPA, TWO_KEY_QSIGMA_BITS) and --acc-q for the re-derivation once the
+  estimators answer
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -52,6 +56,7 @@ Subcommands (run `noise_model.py <cmd> -h` for the options):
     lut               P3-C: noise and p_fail of 2^k-message lookup tables, and the KS gadget they need
     twokey            P3-A: largest switching-key noise sigma_e per set, q/sigma_e, smaller h
     schedule          R4-3: Stack A schedule search (P2 layers and gadgets x external-KS gadgets)
+    lutpresets        R4-4 part two: the 3/4-bit LUT presets per item subset (Phase A, Phase B, 4c), one cost set
     accvar            R4-4 4b: the DvW fit, candidate Q per noise variance s2 > 8 and their kernel limits
     selftest          internal consistency checks of this script
 """
@@ -4577,6 +4582,385 @@ def cmd_schedule(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# lutpresets (R4-4 part two): the 3/4-bit LUT presets of design_presets 2.3 / 2.5, a thin wrapper of search_schedules
+# ---------------------------------------------------------------------------
+
+LUT_CELLS = ((3, -100), (4, -94), (4, -100))   # design_presets 2.5 / plan 7.2-7.3: the 4a cells (message bits, claim)
+LUT_ITEMS = ("1", "3", "4b", "4c")              # plan items: 1 (key switch at Q'), 3 (Stack A), 4b (accumulator noise),
+                                                # 4c (two keys with a smaller h)
+LUT_S2 = (8.0, 16.0, 32.0, 64.0)                # the 4b noise of the search: design_presets 2.3's {8, ..., 2p^2} without
+                                                # the experimental 128 (S5a decision 1); 8 = VAR8 itself
+LUT_LS = (3, 4, 5, 6, 7, 8)                     # design_presets 2.3: E<L> / A<L> with L = 3..8
+LUT_TIE = 0.005                                 # design_presets 2.3: within 0.5 % of the cheapest, the smallest s2
+LUT_QSIGMA_BITS = 15                            # 4c: GP25's q/sigma_e = 2^15 (design_presets 4.3)
+_LUT_SUBSETS = (("1",), ("1", "3"), ("1", "4b"), ("1", "3", "4b"))
+_LUT_PHASE = {("1",): "A", ("1", "3"): "fallback", ("1", "3", "4b"): "B"}
+
+
+def parse_cells(spec: str | None) -> tuple[tuple[int, int], ...]:
+    """lutpresets --cells 'K:C,...': per cell the message bits K (1..9, p = 2^K <= N/2, CMake MSG_BITS) and the claim C
+    (-999..-1, CMake P_FAIL_CLAIM); default LUT_CELLS = 3:-100, 4:-94, 4:-100."""
+    if spec is None:
+        return LUT_CELLS
+    out: list[tuple[int, int]] = []
+    for tok in spec.split(","):
+        m = re.fullmatch(r"\s*([0-9]+)\s*:\s*(-?[0-9]+)\s*", tok)
+        if not m:
+            raise InputError(f"invalid --cells {spec!r}: {tok.strip()!r} is not K:C (message bits : claim, e.g. 3:-100)")
+        k, c = int(m.group(1)), int(m.group(2))
+        if not 1 <= k <= 9:
+            raise InputError(f"invalid --cells {spec!r}: message bits {k} outside 1..9 (CMake MSG_BITS; p = 2^k <= N/2)")
+        if not -999 <= c <= -1:
+            raise InputError(f"invalid --cells {spec!r}: claim {c} outside -999..-1 (CMake P_FAIL_CLAIM)")
+        if (k, c) in out:
+            raise InputError(f"invalid --cells {spec!r}: {k}:{c} is given twice")
+        out.append((k, c))
+    return tuple(out)
+
+
+def parse_lut_items(spec: str | None) -> frozenset[str]:
+    """lutpresets --items '1,3,4b[,4c]' (default 1,3,4b): the plan items the rows may combine."""
+    if spec is None:
+        return frozenset(("1", "3", "4b"))
+    toks = [t.strip() for t in spec.split(",")]
+    bad = [t for t in toks if t not in LUT_ITEMS]
+    if bad or not toks:
+        raise InputError(f"invalid --items {spec!r}: items are {', '.join(LUT_ITEMS)} (1: the key switch at Q', 3: Stack A, "
+                         "4b: the accumulator noise, 4c: two keys with a smaller h)")
+    return frozenset(toks)
+
+
+def lut_subsets(items: frozenset[str]) -> list[tuple[str, ...]]:
+    """The item subsets of a cell's rows, in this order: ("today",) (one key, the key switch at q), every subset of
+    items that contains 1 (design_presets 2.3: 1 = Phase A, 1+3 = plan 7.2's fallback, 1+4b, 1+3+4b = Phase B), and
+    with 4c in items the same subsets with 4c (design_presets 4.3)."""
+    if "1" not in items:
+        raise InputError("--items must contain 1: every row of design_presets 2.3 builds on item 1 (the key switch at Q'); "
+                         "today's row (the key switch at q) is always printed")
+    base = [s for s in _LUT_SUBSETS if set(s) <= items]
+    return [("today",)] + base + ([s + ("4c",) for s in base] if "4c" in items else [])
+
+
+def lut_base(n: int, s2: float, Q: int | None, msg_bits: int, h=None, lpos=None) -> Params:
+    """The base configuration of lutpresets' rows: the paper set of n with the accumulator candidate of noise variance
+    s2 (VAR8, or a 4b candidate of P4B_CANDIDATES): its Q, noise and gadget for both the accumulator and the
+    automorphism key (CMake's ACC_PARAM sets both; the aut gadget stays the preset's, critique F4), at msg_bits; h and
+    l_pos for the 4c rows.  Q (--acc-q): the candidate's widths stay when they cover bit_width(Q - 1), else balanced
+    with the same number of digits (eval --acc-q's rule)."""
+    c = acc_candidate(s2)
+    p = replace(paper_params(n), name=f"lutpresets n={n} s2={s2:g}", Q=c.Q, s2=c.s2, acc_widths=c.widths,
+                aut_widths=c.widths, msg_bits=msg_bits)
+    if Q is not None and Q != c.Q:
+        w = c.widths if sum(c.widths) >= (Q - 1).bit_length() else balanced_widths(Q, len(c.widths))
+        p = replace(p, Q=Q, acc_widths=w, aut_widths=w)
+    if h is not None:
+        p = replace(p, h=h)
+    if lpos is not None:
+        p = replace(p, l_pos=lpos)
+    return p
+
+
+def lut_references(n: int, cost_set) -> tuple[float, float]:
+    """(2-bit parity row, NAND row) in us per message under cost_set: the ratio references of lutpresets
+    (design_presets 2.3's "vs parity" and "vs NAND": parity_point(n); p1_params(n, 8): P2 VAR8 L4, the preset KS)."""
+    C = unit_cost_set(cost_set)
+    return cost_segments(parity_point(n), "p2", C)["total"], cost_segments(p1_params(n, 8.0), "p2", C)["total"]
+
+
+def _lut_label(sub) -> str:
+    return "+".join(sub)
+
+
+def lut_rows(n: int, msg_bits: int, claim: int, *, items=frozenset(("1", "3", "4b")), cost_set="hexl-vm",
+             blocks: str = "current", margin: float = 2.0, kappa: float = 1.0, s2_list=LUT_S2, acc_q=None, qbits=None,
+             Ls=LUT_LS, max_k: int = 3, top: int = 1, h=None, lpos=None,
+             qsigma_bits: int = LUT_QSIGMA_BITS) -> list[dict]:
+    """The rows of one lutpresets cell (n, msg_bits, claim) under one cost set (design_presets 2.3, spec S5b 5.1.2):
+    per subset of lut_subsets(items) its `top` cheapest rows of search_schedules, target claim - margin:
+      today      VAR8, one key, the key switch at q, uniform exact layouts, no KSK cap
+      1          VAR8, uniform, two keys feasible at sigma_e = 1, the key switch at Q' = KS_QBITS qbits (Phase A)
+      1+3        VAR8, schedules (uniform rows compete) (plan 7.2's fallback)
+      1+4b       per s2 of s2_list with s2 <= 2p^2, the 1 search at that s2's Q (acc_q, else the candidate's); the
+      1+3+4b     cheapest row, of the s2 within 0.5 % of it the smallest, then the fewest KS digits (design_presets 2.3);
+                 a pick of s2 = 8 is the row without 4b (same_as); 1+3+4b is Phase B
+      +4c        the same with h (default TWO_KEY_H[n]), l_pos (default the set's) and the floor sigma_min = max(1,
+                 q/2^qsigma_bits) as the feasibility point (design_presets 4.3)
+    Each row: the engine row plus items, phase (A / B / fallback / None), rank, s2, Q, h, l_pos, vs_parity, vs_nand,
+    ksk_aut_bytes (a 1-bit tail), keys_bytes = BSK + KSK + ksk_aut (8-byte BSK; keys_panel_bytes with the panels;
+    the F -> f_s switching key not counted); 4b subsets s2_candidates; 4c rows sigma_min, qsigma_bits, delta_bits,
+    log2_q_over_sigma_e and vs_paper_h (cost over the same subset's row at the paper h).  A subset without a row gives
+    one row with schedule None and a note.  The cmake lines carry claim, kappa and (4c) TWO_KEY_QSIGMA_BITS."""
+    C = unit_cost_set(cost_set)
+    name, acc_q = C["name"], dict(acc_q or {})
+    target = claim - margin
+    b = S4_PRESETS[n] if qbits is None else qbits
+    h4 = TWO_KEY_H[n] if h is None else h
+    lp4 = PAPER_BASE[n]["l_pos"] if lpos is None else lpos
+    par, nand = lut_references(n, C)
+    cache: dict = {}
+
+    def search(s2: float, kind: str, fourc: bool):
+        key = (s2, kind, fourc)
+        if key not in cache:
+            base = lut_base(n, s2, acc_q.get(s2), msg_bits, *((h4, lp4) if fourc else (None, None)))
+            if kind == "today":
+                rows = search_schedules(base, target, cost_sets=(C,), blocks=blocks, kappa=kappa, max_k=max_k, Ls=Ls,
+                                        uniform=True, top=top, claim=claim)
+            else:
+                floor = two_key_sigma_floor(base.q, qsigma_bits) if fourc else 1.0
+                rows = search_schedules(base, target, cost_sets=(C,), blocks=blocks, ks_qbits=b, two_key=True,
+                                        sigma_floor=floor, kappa=kappa, max_k=max_k, Ls=Ls, uniform=kind == "uniform",
+                                        top=top, claim=claim, qsigma_bits=qsigma_bits if fourc else 0)
+            cache[key] = (base, rows)
+        return cache[key]
+
+    out, first = [], {}
+    for sub in lut_subsets(items):
+        fourc = "4c" in sub
+        kind = "today" if sub == ("today",) else "schedule" if "3" in sub else "uniform"
+        extra: dict = {}
+        if "4b" in sub:
+            cands = []
+            for s2 in s2_list:
+                if msg_bits_for_noise(s2) > msg_bits:     # the noise rule s2 <= 2p^2 (design_presets 3.1)
+                    continue
+                base, rows = search(s2, kind, fourc)
+                cands.append((rows[0]["cost_us"][name] if rows else math.inf, s2, rows[0]["ks"]["l"] if rows else 0,
+                              base, rows))
+            ok = [c for c in cands if c[0] < math.inf]
+            if ok:
+                m = min(c[0] for c in ok)
+                pick = min((c for c in ok if c[0] <= m * (1 + LUT_TIE)), key=lambda c: (c[1], c[2], c[0]))
+                base, rows = pick[3], pick[4]
+            else:
+                base, rows = lut_base(n, 8.0, acc_q.get(8.0), msg_bits, *((h4, lp4) if fourc else (None, None))), []
+            extra["s2_candidates"] = [dict(s2=s2, Q=bb.Q, cost_us=None if c == math.inf else c,
+                                           ratio=None if not ok or c == math.inf else c / m,
+                                           schedule=rr[0]["schedule"] if rr else None,
+                                           ks_l=rr[0]["ks"]["l"] if rr else None) for c, s2, _, bb, rr in cands]
+            if ok and pick[1] == 8.0:                     # a 4b pick of VAR8 is the row without 4b
+                extra["same_as"] = _lut_label(tuple(x for x in sub if x != "4b"))
+        else:
+            base, rows = search(8.0, kind, fourc)
+        common = dict(items=list(sub), phase=_LUT_PHASE.get(sub) if msg_bits >= 3 else None, h=base.h, l_pos=base.l_pos)
+        if fourc:
+            acc, _, tot = pacc(n, base.h, base.R)
+            floor = two_key_sigma_floor(base.q, qsigma_bits)
+            common.update(sigma_min=floor, qsigma_bits=qsigma_bits, delta_bits=delta_bits(acc, tot))
+        if not rows:
+            note = (f"unreachable: no uniform layout meets 2^{target:g} with one key and the key switch at q"
+                    if kind == "today" else
+                    f"none meets 2^{target:g} at sigma_e >= sigma_min = {common['sigma_min']:.2f} (two keys, KS_QBITS={b})"
+                    if fourc else f"none meets 2^{target:g} at sigma_e = 1 (two keys, KS_QBITS={b})")
+            out.append(dict(common, rank=1, schedule=None, s2=base.s2, Q=base.Q, note=note, **extra))
+            continue
+        for i, r in enumerate(rows, 1):
+            cost = r["cost_us"][name]
+            tail = r["layers"][-1]["k"] == 1
+            kab = ksk_aut_bytes(base) if tail else 0
+            row = dict(common, rank=i, s2=base.s2, Q=base.Q, **r)
+            row.update(vs_parity=cost / par, vs_nand=cost / nand, ksk_aut_bytes=kab,
+                       keys_bytes=r["bsk_bytes"] + r["ksk_bytes"] + kab,
+                       keys_panel_bytes=r["bsk_panel_bytes"] + r["ksk_bytes"] + kab, **extra)
+            if fourc:
+                se = r["sigma_e_max"]
+                row["log2_q_over_sigma_e"] = math.log2(base.q / se) if se else None
+            out.append(row)
+            if i == 1:
+                first[sub] = cost
+    for row in out:                                   # 4c: the gain against the same items at the paper h
+        sub = tuple(row["items"])
+        if "4c" in sub and row["schedule"] is not None:
+            ref = first.get(sub[:-1])
+            row["vs_paper_h"] = row["cost_us"][name] / ref if ref else None
+    return out
+
+
+def _lut_ns(spec: str | None) -> list[int]:
+    if spec is None:
+        return list(NS_DOC)
+    ns = parse_int_list(spec)
+    bad = [n for n in ns if n not in NS_DOC]
+    if not ns or bad:
+        raise InputError(f"invalid --n {spec!r}: each n must be one of {', '.join(map(str, NS_DOC))}")
+    return list(dict.fromkeys(ns))
+
+
+def _lut_s2(spec: str | None) -> tuple[float, ...]:
+    if spec is None:
+        return LUT_S2
+    try:
+        vals = [float(t) for t in spec.split(",") if t.strip()]
+    except ValueError:
+        raise InputError(f"invalid --s2 {spec!r} (expected a comma list such as 8,16,32,64)") from None
+    known = {8.0} | {c.s2 for c in P4B_CANDIDATES}
+    bad = [v for v in vals if v not in known]
+    if not vals or bad:
+        raise InputError(f"invalid --s2 {spec!r}: every s2 must be 8 (VAR8) or a 4b candidate's ("
+                         + ", ".join(f"{c.s2:g}" for c in P4B_CANDIDATES) + ")")
+    return tuple(sorted(set(vals)))
+
+
+def _lut_qbits(spec: str | None) -> dict[int, int]:
+    """--qbits b,b,b: KS_QBITS for n = 2048, 4096, 8192 (default S4_PRESETS), each in 22..30 with Q' as CMake and
+    AmortizedScheme::set_ks_modulus accept it (q < Q' <= 2^30, = 1 mod 2n)."""
+    if spec is None:
+        return dict(S4_PRESETS)
+    vals = parse_int_list(spec)
+    if len(vals) != len(NS_DOC):
+        raise InputError(f"invalid --qbits {spec!r}: give three KS_QBITS, for n = {', '.join(map(str, NS_DOC))}")
+    out = dict(zip(NS_DOC, vals))
+    for n, b in out.items():
+        if not 22 <= b <= 30:
+            raise InputError(f"invalid --qbits {spec!r}: n={n}: KS_QBITS={b} outside 22..30 (CMake KS_QBITS)")
+        replace(paper_params(n), ks_qbits=b).check_raised()
+    return out
+
+
+def cmd_lutpresets(a) -> int:
+    """lutpresets (R4-4 part two; design_presets 2.3, 2.5, 2.7; plan 3.10, 7.2-7.3): per n and cell (message bits,
+    claim) the rows of lut_rows() under one cost set, the documented Phase A / Phase B command lines, --json, --cmake."""
+    ns = _lut_ns(a.n)
+    cells = parse_cells(a.cells)
+    items = parse_lut_items(a.items)
+    subsets = lut_subsets(items)
+    fourc = "4c" in items
+    if not fourc and (a.h is not None or a.lpos is not None or a.qsigma_bits is not None):
+        raise InputError("--h, --lpos and --qsigma-bits need 4c in --items: only the 4c rows take a smaller h, its l_pos "
+                         "and the floor (design_presets 4.2-4.3)")
+    for n in ns:
+        if a.h is not None and not 1 <= a.h <= n:
+            raise InputError(f"--h {a.h} must lie in [1, n] (n = {n}), like CMake's HAMMING")
+        if a.lpos is not None and not (1 <= a.lpos <= 13 and 1 << a.lpos <= n):
+            raise InputError(f"--lpos {a.lpos} must be an integer in 1..13 with R_pos = 2^l_pos <= n (n = {n}), like "
+                             "CMake's L_POS")
+    qsb = LUT_QSIGMA_BITS if a.qsigma_bits is None else check_qsigma_bits(a.qsigma_bits)
+    kappa = check_kappa(a.kappa, max(k for k, _ in cells))
+    s2_list = _lut_s2(a.s2)
+    acc_q = parse_acc_q(a.acc_q or [])
+    for s2, Q in acc_q.items():
+        if s2 not in s2_list:
+            raise InputError(f"--acc-q gives Q for s2 = {s2:g}, which --s2 does not list ("
+                             + ",".join(f"{x:g}" for x in s2_list) + ")")
+        if not ntt_friendly(Q, N_ACC):
+            raise InputError(f"--acc-q {s2:g}={Q}: Q is not a prime = 1 mod 2N = {2 * N_ACC}")
+    qbits = _lut_qbits(a.qbits)
+    if a.unit_costs and len(a.unit_costs) > 1:
+        raise InputError(f"lutpresets ranks with exactly one cost set (spec S4 3.K; got {len(a.unit_costs)} --unit-costs): "
+                         "run it once per set")
+    C = unit_cost_set(a.unit_costs[0] if a.unit_costs else "hexl-vm")
+    blocks = a.blocks or "current"
+    Ls = tuple(parse_int_list(a.L))
+    margin = a.margin
+    if not margin >= 0:
+        raise InputError(f"--margin must be >= 0 bits between the claim and the target (got {margin:g})")
+    res = []
+    for n in ns:
+        par, nand = lut_references(n, C)
+        for k, claim in cells:
+            rows = lut_rows(n, k, claim, items=items, cost_set=C, blocks=blocks, margin=margin, kappa=kappa,
+                            s2_list=s2_list, acc_q=acc_q, qbits=qbits[n], Ls=Ls, max_k=a.max_k, top=a.top, h=a.h,
+                            lpos=a.lpos, qsigma_bits=qsb)
+            res.append(dict(n=n, msg_bits=k, claim=claim, target=claim - margin,
+                            references=dict(parity_us=par, nand_us=nand), rows=rows))
+    q_of = {s2: acc_q.get(s2, acc_candidate(s2).Q) for s2 in s2_list}
+    if a.json:
+        json.dump(dict(cost_set=dict(name=C["name"], backend=C["backend"], label=C["label"]),
+                       blocks=resolve_blocks(blocks), margin=margin, kappa=kappa, qbits={n: qbits[n] for n in ns},
+                       s2=list(s2_list), acc_q={f"{s:g}": Q for s, Q in acc_q.items()},
+                       items=[x for x in LUT_ITEMS if x in items], L=list(Ls), max_k=a.max_k, top=a.top,
+                       fourc=dict(h={n: TWO_KEY_H[n] if a.h is None else a.h for n in ns}, l_pos=a.lpos,
+                                  qsigma_bits=qsb) if fourc else None,
+                       cells=res), sys.stdout, indent=1)
+        print()
+        return 0
+    cand = [f"VAR{s:g}" for s in s2_list if s > 8 and s not in acc_q]
+    given = [f"VAR{s:g}" for s in s2_list if s > 8 and s in acc_q]
+    desc = ((["VAR8: the P1 preset"] if 8.0 in s2_list and 8.0 not in acc_q else [])
+            + (["VAR8: the Q of --acc-q [not estimated]"] if 8.0 in acc_q else [])
+            + ([" / ".join(cand) + ": 4b candidates [S5: extrapolated, not estimated]"] if cand else [])
+            + ([" / ".join(given) + ": the Q of --acc-q [S5: not estimated]"] if given else []))
+    print(f"== lutpresets [Mod]: R4-4 4a presets (design_presets 2.3, 2.5; plan 7.2-7.3). Cost set {C['name']} "
+          f"({C['label']}), blocks {resolve_blocks(blocks)}.")
+    print(f"   target = claim - {margin:g} (P_FAIL_CLAIM); two-key rows feasible at sigma_e = 1, sigma_e = the largest "
+          f"within the target; E<L> / A<L> with L in {','.join(map(str, Ls))}, layers k <= {a.max_k}"
+          + (f"; lookup tables read in sums of kappa = {kappa:g} outputs (LUT_KAPPA)" if kappa != 1 else "") + ".")
+    print("   NOT a security estimate: Q' (KS_QBITS, instance S4) and the 4b Q (instance S5) are placeholders until the "
+          "estimators run (docs/estimator_inputs.md sections 5-6).")
+    print(f"   4b noise s2 = {' / '.join(f'{s:g}' for s in s2_list)} at Q = "
+          + " / ".join(f"{q_of[s]:,}" for s in s2_list) + " (" + "; ".join(desc) + "); --acc-q: "
+          + (", ".join(f"{s:g}={Q}" for s, Q in acc_q.items()) or "none")
+          + ". A 4b row takes, of the s2 <= 2p^2 within 0.5 % of the cheapest, the smallest"
+          + (" (s2 = 8: the row without 4b)." if 8.0 in s2_list else "."))
+    print("   keys = BSK (8-byte rows) + external KSK + ksk_aut of a 1-bit tail; the F -> f_s switching key is not counted.")
+    if fourc:
+        print(f"   4c rows: h = {a.h if a.h is not None else ' / '.join(str(TWO_KEY_H[n]) for n in ns)}, l_pos = "
+              + (f"{a.lpos}" if a.lpos is not None else "the set's") + f", two keys feasible at the floor sigma_min = "
+              f"max(1, q/2^{qsb}) (TWO_KEY_QSIGMA_BITS={qsb}); candidates, waiting for the f_s estimate at sigma_min "
+              "(docs/estimator_inputs.md section 7); vs paper h = cost over the same items at the paper h.")
+    for n in ns:
+        pp, p1 = parity_point(n), p1_params(n, 8.0)
+        cells_n = [c for c in res if c["n"] == n]
+        ref = cells_n[0]["references"]
+        print(f"\n== n={n} (h={PAPER_BASE[n]['h']}, l_pos={PAPER_BASE[n]['l_pos']}: {PAPER_BASE[n]['l_pos'] + 1} bits), "
+              f"KS_QBITS={qbits[n]} (Q'={ks_table().mod[qbits[n]]:,}); references ({C['name']}): 2-bit parity row "
+              f"(L{pp.L_Q} + KS({pp.Bq},{pp.l_q},{pp.drop_q}) at q) {ref['parity_us']:,.1f} us/msg; NAND (VAR8 "
+              f"L{p1.L_Q}, KS({p1.Bq},{p1.l_q},{p1.drop_q}) at q) {ref['nand_us']:,.1f} us/msg")
+        for cell in cells_n:
+            k, claim, rows = cell["msg_bits"], cell["claim"], cell["rows"]
+            print(f"-- {'NAND (1-bit)' if k == 1 else f'{k}-bit (p={1 << k})'}, claim 2^{claim} (target "
+                  f"2^{cell['target']:g})")
+            head = ["items", "schedule", "s2 (Q)", "KS (B,l,drop)",
+                    "log2 p_fail @floor" if fourc else "log2 p_fail @sigma_e=1", "sigma_e max", f"{C['name']} us/msg",
+                    "vs parity", "vs NAND", "BSK MiB (panels)", "KSK MiB", "keys MiB"] + (["vs paper h"] if fourc else [])
+            tab, notes = [], []
+            for r in rows:
+                sub = tuple(r["items"])
+                lab = _lut_label(sub) + (f" (Phase {r['phase']})" if r["phase"] in ("A", "B") else
+                                         " (fallback)" if r["phase"] == "fallback" else "")
+                if r["rank"] > 1:
+                    lab = f"  #{r['rank']}"
+                if r["schedule"] is None:
+                    tab.append([lab, r["note"]] + [""] * (len(head) - 2))
+                elif r.get("same_as") and r["rank"] == 1:
+                    tab.append([lab, f"= {r['same_as']}: 4b gives no gain (s2 = 8)"] + [""] * (len(head) - 2))
+                elif r.get("same_as"):
+                    continue
+                else:
+                    ks = r["ks"]
+                    se = r["sigma_e_max"]
+                    tab.append([lab, r["schedule"] + (" (uniform)" if r["uniform"] else ""), f"{r['s2']:g} ({r['Q']:,})",
+                                f"({ks['B']},{ks['l']},{ks['drop']}) at {ks['at']}", f"{r['log2_pfail']:.2f}",
+                                "-" if se is None else f"{se:.2f}" + (f" (>= {r['sigma_min']:.2f})" if "4c" in sub else ""),
+                                f"{r['cost_us'][C['name']]:,.1f}", f"x{r['vs_parity']:.3f}", f"x{r['vs_nand']:.3f}",
+                                f"{r['bsk_bytes'] / MIB:.2f} ({r['bsk_panel_bytes'] / MIB:.2f})",
+                                f"{r['ksk_bytes'] / MIB:.0f}", f"{r['keys_bytes'] / MIB:.1f}"]
+                               + ([f"x{r['vs_paper_h']:.3f}" if r.get("vs_paper_h") else ""] if fourc else []))
+                if r["rank"] == 1 and r.get("s2_candidates"):
+                    notes.append(f"{_lut_label(sub)}: s2 " + ", ".join(
+                        f"{c['s2']:g} " + ("none" if c["cost_us"] is None else f"x{c['ratio']:.3f}")
+                        for c in r["s2_candidates"]) + " of the cheapest")
+                if r["rank"] == 1 and "4c" in sub and r["schedule"] is not None:
+                    notes.append(f"{_lut_label(sub)}: h={r['h']}, l_pos={r['l_pos']}: delta = {r['delta_bits']:.3f} bits "
+                                 f"(lambda0 - delta >= 128), sigma_min = {r['sigma_min']:.2f}, q/sigma_e = "
+                                 f"2^{r['log2_q_over_sigma_e']:.2f}")
+            print_table(head, tab)
+            for note in notes:
+                print("   " + note)
+            for r in rows:                            # Phase A, Phase B and the 4c rows; --cmake: every row
+                if r["schedule"] is None:
+                    continue
+                main = r["rank"] == 1 and (r["phase"] in ("A", "B") or ("4c" in r["items"] and not r.get("same_as")))
+                if not main and (not a.cmake or r.get("same_as")):
+                    continue
+                what = (f"Phase {r['phase']}" if r["phase"] in ("A", "B") else
+                        "fallback" if r["phase"] == "fallback" else _lut_label(r["items"]))
+                print(f"{what} (items {_lut_label(r['items'])}" + (f" = {r['same_as']}" if r.get("same_as") else "")
+                      + (f", #{r['rank']}" if r["rank"] > 1 else "") + "): cmake " + " ".join(r["cmake"]) + " .")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     fails = []
 
@@ -4824,10 +5208,57 @@ def selftest_r4_4(expect) -> None:
                              + f" (max rel. diff {worst:.1e}, < 1e-9)" + detail)
 
 
+# R4-4 part two selftest constants (spec S5b 5.5, Appendix A) [Mod], with the frozen design-era costs: per cell (n, message
+# bits, claim) the row's schedule, KS gadget (B, l, drop) at Q', log2 p_fail at sigma_e = 1, sigma_e max and the ratio
+# to the 2-bit parity row. Phase B (1+3+4b) at VAR64 = 203,274,241 = plan 7.2-7.3 (plan W6 acceptance 4)
+R4_4B_PHASE_B = {
+    (2048, 3, -100): ("2/A5,3/A4,3/A4", (64, 3, 8), "-107.40", "5.00", "0.717"),
+    (2048, 4, -94): ("2/E5,3/A6,3/A6", (32, 4, 6), "-99.18", "2.25", "0.979"),
+    (2048, 4, -100): ("2/A6,3/A6,3/A6", (32, 4, 6), "-111.60", "3.35", "1.007"),
+    (4096, 3, -100): ("2/A4,3/A4,3/A4,2/A4", (64, 3, 9), "-112.87", "9.40", "0.690"),
+    (4096, 4, -94): ("2/A6,3/A5,3/A5,2/A6", (32, 4, 7), "-97.23", "2.02", "0.932"),
+    (4096, 4, -100): ("2/A5,3/A5,3/A6,2/A6", (32, 4, 7), "-103.20", "1.91", "0.945"),
+    (8192, 3, -100): ("2/A4,3/A4,3/A4,3/A4", (64, 3, 9), "-119.51", "24.06", "0.761"),
+    (8192, 4, -94): ("2/A6,3/A5,3/A5,3/A5", (32, 4, 7), "-96.57", "2.68", "0.986"),
+    (8192, 4, -100): ("2/E5,3/A5,3/A5,3/A6", (32, 4, 7), "-104.45", "4.92", "1.013")}
+# the same at DP's fit prime (lutpresets --acc-q 64=209651713) = design_presets 2.3 / 2.5's cells (C20 demonstrated)
+R4_4B_PHASE_B_FIT = {
+    (2048, 3, -100): ("2/A5,3/A4,3/A4", (64, 3, 8), "-112.68", "6.79", "0.717"),
+    (2048, 4, -94): ("2/A5,3/A6,3/A6", (32, 4, 6), "-96.86", "1.46", "0.962"),
+    (2048, 4, -100): ("2/A6,3/A6,3/A6", (32, 4, 6), "-113.98", "3.67", "1.007"),
+    (4096, 3, -100): ("2/A4,3/A4,3/A4,2/A4", (64, 3, 9), "-118.80", "11.36", "0.690"),
+    (4096, 4, -94): ("2/E5,3/A5,3/A6,2/A5", (32, 4, 7), "-99.12", "2.94", "0.922"),
+    (4096, 4, -100): ("2/E5,3/A5,3/A6,2/E5", (32, 4, 7), "-102.63", "1.54", "0.935"),
+    (8192, 3, -100): ("2/A4,3/A4,3/A4,3/A4", (64, 3, 9), "-125.74", "27.29", "0.761"),
+    (8192, 4, -94): ("2/A6,3/A5,3/A5,3/A5", (32, 4, 7), "-100.44", "6.90", "0.986"),
+    (8192, 4, -100): ("2/A5,3/A5,3/A5,3/A6", (32, 4, 7), "-105.25", "5.61", "0.999")}
+# Phase A (item 1, VAR8, uniform) = plan 7.2-7.3; n=8192 sigma_e 41.83 / 16.90 = the C++ model of S5a's R1c / R2c
+# reports [M-prev] and 14.95, all with E_ksaut once (R11)
+R4_4B_PHASE_A = {
+    (2048, 3, -100): ("2/E5,2/E5,2/E5,2/E5", (64, 3, 8), "-136.57", "11.00", "0.997"),
+    (2048, 4, -94): ("2/E8,2/E8,2/E8,2/E8", (32, 4, 6), "-113.39", "4.52", "1.535"),
+    (2048, 4, -100): ("2/E8,2/E8,2/E8,2/E8", (32, 4, 6), "-113.39", "3.60", "1.535"),
+    (4096, 3, -100): ("2/E5,2/E5,2/E5,2/E5,2/E5", (64, 3, 9), "-164.59", "18.52", "0.999"),
+    (4096, 4, -94): ("2/E7,2/E7,2/E7,2/E7,2/E7", (32, 4, 7), "-117.17", "6.68", "1.358"),
+    (4096, 4, -100): ("2/E7,2/E7,2/E7,2/E7,2/E7", (32, 4, 7), "-117.17", "5.51", "1.358"),
+    (8192, 3, -100): ("2/E5,2/E5,2/E5,2/E5,2/E5,1/E5", (64, 3, 9), "-184.56", "41.83", "1.207"),
+    (8192, 4, -94): ("2/E7,2/E7,2/E7,2/E7,2/E7,1/E7", (32, 4, 7), "-131.81", "16.90", "1.631"),
+    (8192, 4, -100): ("2/E7,2/E7,2/E7,2/E7,2/E7,1/E7", (32, 4, 7), "-131.81", "14.95", "1.631")}
+# 4c with Stack A (--items 1,3,4c, rows 1+3+4c; design_presets 4.3's "1+3" rows with k_0 = 2): (n, message bits) ->
+# schedule, KS, log2 p_fail at sigma_min, sigma_e max, ratio to NAND (2-bit: to the parity row), gain against the paper
+# h (1+3), delta bits
+R4_4B_4C = {
+    (2048, 1): ("2/A4,3/A4,3/A4", (256, 2, 10), "-171.42", "62.36", "0.630", "0.769", "9.444"),
+    (2048, 2): ("2/A5,3/A4,3/A4", (64, 3, 8), "-109.06", "30.94", "0.552", "0.821", "9.444"),
+    (4096, 1): ("2/A4,3/A4,3/A4,2/A4", (256, 2, 11), "-159.57", "92.36", "0.686", "0.820", "1.453"),
+    (8192, 1): ("2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "-107.65", "185.20", "0.678", "0.891", "2.071")}
+
+
 def selftest_r4_4b(expect) -> None:
-    """R4-4 part two checks of selftest (spec S5b 5.5), with the frozen design-era costs (SELFTEST_DESIGN_COSTS): the
-    rows' CMake lines (4b presets, noise names, LUT_KAPPA, TWO_KEY_QSIGMA_BITS) and the engine's sigma_e max of uniform
-    rows with a 1-bit tail (R11)."""
+    """R4-4 part two checks of selftest (spec S5b 5.5), with the frozen design-era costs (SELFTEST_DESIGN_COSTS):
+    lutpresets against plan 7.2-7.3 (Phase B and A), design_presets 2.3 / 2.5 at DP's fit prime (C20), the other
+    subsets, the 4c rows and the 4b choice; the rows' CMake lines (4b presets, noise names, LUT_KAPPA,
+    TWO_KEY_QSIGMA_BITS); the engine's sigma_e max of uniform rows with a 1-bit tail (R11); lutpresets' input errors."""
     def refused(fn, *words):
         try:
             fn()
@@ -4835,6 +5266,84 @@ def selftest_r4_4b(expect) -> None:
             return all(w in str(e) for w in words)
         return False
     D = (SELFTEST_DESIGN_COSTS,)
+    cells = [(n, k, c) for n in NS_DOC for k, c in LUT_CELLS]
+
+    def cell_row(rows, sub):
+        return next(r for r in rows if tuple(r["items"]) == sub and r["rank"] == 1)
+
+    def key(r, ref):
+        ks, se = r["ks"], r["sigma_e_max"]
+        return (r["schedule"], (ks["B"], ks["l"], ks["drop"]), f"{r['log2_pfail']:.2f}", None if se is None else f"{se:.2f}",
+                f"{r['cost_us'][SELFTEST_DESIGN_COSTS['name']] / ref:.3f}")
+    full = {c: lut_rows(*c, cost_set=SELFTEST_DESIGN_COSTS) for c in cells}
+    par = {n: lut_references(n, SELFTEST_DESIGN_COSTS)[0] for n in NS_DOC}
+    # 1. Phase B = plan 7.2-7.3 (VAR64 at 203,274,241, design costs)
+    got = {c: key(cell_row(rows, ("1", "3", "4b")), par[c[0]]) for c, rows in full.items()}
+    bad = [f"{c}: {g}" for c, g in got.items() if g != R4_4B_PHASE_B[c]]
+    expect(not bad and all(cell_row(rows, ("1", "3", "4b"))["phase"] == "B" and cell_row(rows, ("1", "3", "4b"))["s2"] == 64
+                           for rows in full.values()),
+           "lutpresets Phase B (1+3+4b, VAR64 = 203,274,241, design-era hexl-vm) = plan 7.2-7.3 in all 9 cells: "
+           "schedule, KS at Q', log2 p_fail at sigma_e = 1, sigma_e max, x parity (n=2048 3-bit 2/A5,3/A4,3/A4 (64,3,8) "
+           "2^-107.40, 5.00, x0.717)" + (f" (differ: {bad})" if bad else ""))
+    # 2. at DP's fit prime 209,651,713: design_presets 2.3 / 2.5's cells (C20: Phase B is an output of --acc-q)
+    fit = {c: key(cell_row(lut_rows(*c, cost_set=SELFTEST_DESIGN_COSTS, acc_q={64.0: 209_651_713},
+                                    items=frozenset(("1", "3", "4b"))), ("1", "3", "4b")), par[c[0]]) for c in cells}
+    bad = [f"{c}: {g}" for c, g in fit.items() if g != R4_4B_PHASE_B_FIT[c]]
+    moved = sum(R4_4B_PHASE_B[c][0] != R4_4B_PHASE_B_FIT[c][0] for c in cells)
+    expect(not bad and moved == 4,
+           "lutpresets --acc-q 64=209651713 (DP's fit prime): design_presets 2.3 / 2.5's nine Phase-B cells (middle layers "
+           "in the engine's order); 4 of the 9 lines differ from those at 203,274,241 (plan C20)"
+           + (f" (differ: {bad})" if bad else ""))
+    # 3. Phase A = plan 7.2-7.3 (n=8192 sigma_e with E_ksaut once, R11)
+    got = {c: key(cell_row(rows, ("1",)), par[c[0]]) for c, rows in full.items()}
+    bad = [f"{c}: {g}" for c, g in got.items() if g != R4_4B_PHASE_A[c]]
+    expect(not bad and all(cell_row(rows, ("1",))["phase"] == "A" and cell_row(rows, ("1",))["uniform"]
+                           for rows in full.values()),
+           "lutpresets Phase A (item 1, VAR8, uniform) = plan 7.2-7.3 in all 9 cells; n=8192 sigma_e max 41.83 / 16.90 "
+           "(the C++ model of S5a's R1c / R2c reports) / 14.95" + (f" (differ: {bad})" if bad else ""))
+    # 4. today / 1+3 / 1+4b (design_presets 2.3's rows; today n=8192 -131.01: the C++ rule aut = the preset's widths)
+    t4, t8 = cell_row(full[(4096, 3, -100)], ("today",)), cell_row(full[(8192, 3, -100)], ("today",))
+    f3 = cell_row(full[(2048, 3, -100)], ("1", "3"))
+    b2, b4 = cell_row(full[(2048, 3, -100)], ("1", "4b")), cell_row(full[(4096, 3, -100)], ("1", "4b"))
+    v16 = next(c for c in b2["s2_candidates"] if c["s2"] == 16.0)
+    ok = (key(t4, par[4096])[:3] == ("2/E7,2/E7,2/E7,2/E7,2/E7", (2, 18, 3), "-104.97") and t4["ks"]["at"] == "q"
+          and f"{t4['cost_us'][SELFTEST_DESIGN_COSTS['name']] / par[4096]:.3f}" == "1.367" and t4["ksk_bytes"] == 288 * MIB
+          and t4["sigma_e_max"] is None
+          and key(t8, par[8192])[:3] == ("2/E5,2/E5,2/E5,2/E5,2/E5,1/E5", (4, 9, 5), "-131.01")
+          and f"{t8['cost_us'][SELFTEST_DESIGN_COSTS['name']] / par[8192]:.3f}" == "1.216"
+          and key(f3, par[2048]) == ("2/E5,3/A5,3/A5", (64, 3, 8), "-102.92", "2.30", "0.856") and f3["phase"] == "fallback"
+          and b2.get("same_as") == "1" and b2["s2"] == 8.0 and key(b2, par[2048]) == R4_4B_PHASE_A[(2048, 3, -100)]
+          and v16["schedule"] == "2/E5,2/E5,2/E5,2/E5" and v16["ratio"] <= 1 + LUT_TIE
+          and key(b4, par[4096]) == ("2/E4,2/E4,2/E4,2/E4,2/E4", (64, 3, 9), "-112.87", "9.40", "0.819")
+          and b4["s2"] == 64.0 and "same_as" not in b4
+          and cell_row(full[(2048, 3, -100)], ("today",))["schedule"] is None)
+    expect(ok, "lutpresets today / 1+3 / 1+4b: today n=4096 3-bit E7 x5 + KS(2,18,3) at q 2^-104.97 x1.367 KSK 288 MiB, "
+               "n=8192 E5 x5 + 1/E5 (4,9,5) 2^-131.01 x1.216, n=2048 unreachable; 1+3 n=2048 2/E5,3/A5,3/A5 2^-102.92 "
+               "2.30 x0.856; 1+4b n=2048 3-bit = the 1 row (VAR8: VAR16's E5 x4 ties within 0.5 %), n=4096 VAR64 E4 x5 "
+               "2^-112.87 9.40 x0.819")
+    # 5. the 4c rows with Stack A (1+3+4c, design_presets 4.3's "1+3" rows, k_0 = 2)
+    bad = []
+    for (n, k), want in R4_4B_4C.items():
+        rows = lut_rows(n, k, -100, cost_set=SELFTEST_DESIGN_COSTS, items=frozenset(("1", "3", "4c")))
+        r = cell_row(rows, ("1", "3", "4c"))
+        got = key(r, 1.0)[:4] + (f"{r['vs_parity'] if k == 2 else r['vs_nand']:.3f}", f"{r['vs_paper_h']:.3f}",
+                                 f"{r['delta_bits']:.3f}")
+        if got != want or r["sigma_min"] != two_key_sigma_floor(PAPER_BASE[n]["q"], 15) or r["h"] != TWO_KEY_H[n]:
+            bad.append(f"n={n} k={k}: {got}")
+    expect(not bad, "lutpresets --items 1,3,4c (h = 35 / 26 / 23, the floor q/2^15): design_presets 4.3's 1+3 rows with "
+                    "k_0 = 2: n=2048 NAND 2/A4,3/A4,3/A4 (256,2,10) 2^-171.42 at sigma_min, sigma_e max 62.36, x0.630 NAND, "
+                    "x0.769 against the paper h, delta 9.444; 2-bit 2/A5,3/A4,3/A4 30.94 x0.552 parity; n=4096 92.36; "
+                    "n=8192 185.20 x0.891" + (f" (differ: {bad})" if bad else ""))
+    # 6. the 4b choice: VAR64 in all 9 Phase-B cells by default; VAR128 (experimental, only if listed) would be cheaper
+    # in 7 of 9 (ties at n = 4096 / 8192 3-bit, where the 0.5 % rule keeps VAR64)
+    wide = {c: cell_row(lut_rows(*c, cost_set=SELFTEST_DESIGN_COSTS, s2_list=LUT_S2 + (128.0,)), ("1", "3", "4b"))
+            for c in cells}
+    n128 = sum(r["s2"] == 128.0 for r in wide.values())
+    ties = [c for c, r in wide.items() if r["s2"] == 64.0
+            and next(x for x in r["s2_candidates"] if x["s2"] == 128.0)["ratio"] <= 1 + LUT_TIE]
+    expect(LUT_S2 == (8.0, 16.0, 32.0, 64.0) and n128 == 7 and sorted(ties) == [(4096, 3, -100), (8192, 3, -100)],
+           f"lutpresets 4b choice: VAR64 in all 9 Phase-B cells with the default s2 = 8,16,32,64; with 128 listed VAR128 "
+           f"is cheaper in {n128} of 9 (the default leaves the experimental VAR128 out), ties at n=4096 / 8192 3-bit")
     # 7. cmake_args: the 4b presets by s2 (ACC_PARAM=VAR<s2>, ACC_Q when the row's Q is not the candidate's), the CMake
     # noise names (TERNARY, then CBD<eta>, then UNIFORM<B>: every earlier line unchanged), LUT_KAPPA and the floor
     p64 = replace(p1_params(2048, 64.0), msg_bits=3)
@@ -4893,6 +5402,50 @@ def selftest_r4_4b(expect) -> None:
            f"R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail: n=8192 Phase A 4-bit 2^-94 "
            f"(E7 x5 + 1/E7, (32,4,7) at 2^27, 2^{r['log2_pfail']:.2f} at sigma_e = 1): {r['sigma_e_max']:.3f} (C++ "
            f"model 16.896, S5a's R2c report; 17.3687 without it); a schedule's sigma_e max is unchanged")
+    # 10. lutpresets: the command line end to end (text and --json) and its input errors (main: exit 2)
+    import contextlib
+    import io
+
+    def run(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_lutpresets(build_parser().parse_args(["lutpresets", *args]))
+        return rc, buf.getvalue()
+    rc, txt = run("--n", "2048", "--cells", "3:-100")
+    rcj, js = run("--n", "2048", "--cells", "3:-100", "--json")
+    doc = json.loads(js)
+    line = ("Phase B (items 1+3+4b): cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 "
+            "-DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DP2_SCHEDULE=2/A5,3/A4,3/A4 "
+            "-DSELECTED_FUNC=BOOTSTRAP .")
+    expect(rc == 0 == rcj and line in txt.splitlines() and "NOT a security estimate" in txt
+           and "[S5: extrapolated, not estimated]" in txt and "Phase A (items 1): cmake " in txt
+           and sorted(doc) == sorted(("cost_set", "blocks", "margin", "kappa", "qbits", "s2", "acc_q", "items", "L", "max_k",
+                                      "top", "fourc", "cells"))
+           and [tuple(r["items"]) for r in doc["cells"][0]["rows"]] == lut_subsets(frozenset(("1", "3", "4b")))
+           and set(doc["cells"][0]["references"]) == {"parity_us", "nand_us"},
+           "lutpresets --n 2048 --cells 3:-100: exit 0, the documented Phase B line (spec S5b 5.3.2), the S4 / S5 "
+           "placeholder warning and the S5 tag; --json: the keys of spec S5b 5.1.3, one row per item subset in order")
+
+    def lp(*args):
+        return lambda: run(*args)
+    errs = ((("--cells", "3-100"), ("--cells", "is not K:C")), (("--cells", "10:-100"), ("message bits 10",)),
+            (("--cells", "3:-1000"), ("claim -1000",)), (("--cells", "3:0"), ("claim 0",)),
+            (("--cells", "3:-100,3:-100"), ("given twice",)), (("--s2", "8,24"), ("--s2", "4b candidate")),
+            (("--acc-q", "64=209651712"), ("not a prime",)), (("--acc-q", "128=403150849"), ("does not list",)),
+            (("--acc-q", "3=5"), ("S2 must be",)), (("--qbits", "26,27"), ("three KS_QBITS",)),
+            (("--qbits", "26,27,31"), ("outside 22..30",)), (("--qbits", "26,27,22"), ("Q'", "(q, 2^30]")),
+            (("--unit-costs", "hexl-vm", "--unit-costs", "kernels-vm"), ("exactly one cost set",)),
+            (("--h", "35"), ("need 4c",)), (("--qsigma-bits", "15"), ("need 4c",)), (("--items", "3,4b"), ("contain 1",)),
+            (("--items", "1,5"), ("invalid --items",)), (("--items", "1,4c", "--qsigma-bits", "7"), ("8..22",)),
+            (("--items", "1,4c", "--n", "2048", "--h", "3000"), ("--h 3000",)), (("--kappa", "0.5"), ("--kappa",)),
+            (("--cells", "1:-100", "--kappa", "2"), ("--msg-bits >= 2",)), (("--n", "1024"), ("invalid --n",)),
+            (("--margin", "-1"), ("--margin",)))
+    bad = [" ".join(args) for args, words in errs if not refused(lp(*args), *words)]
+    expect(not bad, f"lutpresets refuses {len(errs)} invalid inputs (InputError, exit 2): --cells syntax, message bits, "
+                    "claim, duplicates; --s2 not a candidate; --acc-q not prime / not listed / not a candidate's s2; "
+                    "--qbits count, range, Q' <= q; two cost sets; --h / --qsigma-bits without 4c; --items without 1; "
+                    "--qsigma-bits range; --h > n; --kappa < 1 or with NAND only; --n; --margin < 0"
+           + (f" (not refused as expected: {bad})" if bad else ""))
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
@@ -5706,6 +6259,39 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--json", action="store_true")
     sc.add_argument("--cmake", action="store_true", help="print the cmake line of every row (default: the winners')")
     sc.set_defaults(func=cmd_schedule)
+
+    lp = sub.add_parser("lutpresets", help="R4-4 part two: the 3/4-bit LUT presets per item subset (today, 1 = Phase A, "
+                                           "1+3, 1+4b, 1+3+4b = Phase B, +4c), a wrapper of the schedule search")
+    lp.add_argument("--n", help="comma list of n (default 2048,4096,8192)")
+    lp.add_argument("--cells", metavar="K:C,...", help="cells, message bits K : claim C (CMake MSG_BITS : P_FAIL_CLAIM; "
+                                                       "default 3:-100,4:-94,4:-100)")
+    lp.add_argument("--items", help="plan items the rows combine: 1, 3, 4b, 4c (default 1,3,4b; 1 is required; 4c: two keys "
+                                    "with a smaller h at the floor sigma_min)")
+    lp.add_argument("--margin", type=float, default=2.0, help="bits between claim and target (default 2, the C++ rule)")
+    lp.add_argument("--kappa", type=float, help="lookup tables read in sums of kappa outputs (CMake LUT_KAPPA; default 1)")
+    lp.add_argument("--s2", help="4b noise variances of the search: 8 (VAR8) and the 4b candidates 16, 32, 64, 128 "
+                                 "(default 8,16,32,64; 128 is experimental), each only where s2 <= 2p^2")
+    lp.add_argument("--acc-q", action="append", metavar="S2=Q",
+                    help="Q for noise variance S2 (repeatable, e.g. 64=209651713, an estimator's answer): the rows at that "
+                         "s2 use it (the re-derivation of the Phase-B lines, plan C20)")
+    lp.add_argument("--qbits", metavar="B,B,B", help="KS_QBITS for n = 2048, 4096, 8192 (default 26,27,27, the R4-1 presets)")
+    lp.add_argument("--unit-costs", action="append", metavar="NAME|FILE",
+                    help="the one unit-cost set of the ranking: a preset (" + ", ".join(UNIT_COSTS)
+                         + ") or a JSON file (default hexl-vm, the default back end)")
+    lp.add_argument("--blocks", choices=BLOCK_MODES, help="current (S4a: exact K = 4 layers with L <= L_Q on blocks; "
+                                                          "default) or all (S4b)")
+    lp.add_argument("--L", default=",".join(map(str, LUT_LS)), help="digit counts L of the E<L> / A<L> gadgets (default "
+                                                                    "3,4,5,6,7,8)")
+    lp.add_argument("--max-k", type=int, default=3, help="largest middle-layer k: 3 (default) or 2")
+    lp.add_argument("--h", type=int, help="4c rows: Hamming weight (default 35 / 26 / 23 for n = 2048 / 4096 / 8192)")
+    lp.add_argument("--lpos", type=int, help="4c rows: position bits l_pos (default the set's)")
+    lp.add_argument("--qsigma-bits", type=int, help="4c rows: the floor sigma_min = max(1, q/2^b) (CMake "
+                                                    "TWO_KEY_QSIGMA_BITS, 8..22; default 15)")
+    lp.add_argument("--top", type=int, default=1, help="rows per item subset (default 1)")
+    lp.add_argument("--json", action="store_true")
+    lp.add_argument("--cmake", action="store_true", help="print the cmake line of every row (default: Phase A, Phase B "
+                                                         "and the 4c rows)")
+    lp.set_defaults(func=cmd_lutpresets)
 
     av = sub.add_parser("accvar", help="R4-4 4b: DvW fit, candidate Q per noise variance s2 > 8 and their kernel "
                                        "limits (not a security estimate)")
