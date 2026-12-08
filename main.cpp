@@ -248,11 +248,26 @@ std::string reference_reason(const AccRing& ring, kern::MacLayer l, size_t L)
                              kern::name(l), " step" });
 }
 
+// R4-3b: why a one-hot layer runs the reference body under the ring's plan (p2_blocked_rule, the S4b rule): an exact K = 4
+// layer within its type's D takes its type's step (reference_reason); every other layer its shape's step, whose reason the
+// plan gives (a bound that fails for every block set and mode, a block the table does not hold, ...)
+std::string p2_reference_reason(const AccRing& ring, const p2::LayerShape& sh, const helper::Gadget& g, bool derived)
+{
+    if( !ring.mac ) return "no MAC plan";
+    const kern::MacLayer l = kern::MacPlan::p2(sh.first, derived);
+    if( is_exact_gadget(g) && sh.K==4 && g.L>=1 && g.L<=ring.mac->at(l).D ) return reference_reason(ring, l, g.L);
+    const kern::P2Shape p = p2_mac_shape(sh, g, derived);
+    const kern::MacStep* st = ring.mac->shape_step(p);
+    if( !st ) return helper::str_cat({ "the plan has no step for ", kern::name(p) });
+    return st->why;
+}
+
 // The "P2 layers:" line (spec S4 3.I, recheck A6): per layer of a schedule build, what it runs under the build's kernel
 // plan, as the dispatch decides it (AccRing::p2_blocked = p2_blocked_rule for a one-hot layer, the single steps of
-// cmux_layer_ntt for the tail). S4a runs S3b's blocks for exact K = 4 layers whose L fits the plan's step; K = 8 and
-// approximate layers run the reference bodies under every back end until S4b. Empty for today's layout and for hexl
-// (every layer runs the reference body there). A report line, not a BITID line.
+// cmux_layer_ntt for the tail). R4-3b: exact K = 4 layers whose L fits their type's step run S3b's blocks, every other
+// one-hot layer (K = 8, approximate gadgets) the blocks of its own shape's step, each where the plan's bounds allow (else
+// the plan's reason); an approximate tail runs the reference body (the single blocks take exact gadgets). Empty for today's
+// layout and for hexl (every layer runs the reference body there). A report line, not a BITID line.
 std::string p2_layers_line(const AmortizedScheme& scheme)
 {
 #if defined(BLIND_ROTATION_P2)
@@ -275,7 +290,7 @@ std::string p2_layers_line(const AmortizedScheme& scheme)
             s += " CMux tail ";
             if( sa )         s += mac_step_text("single blocks", *sa);
             else if( exact ) s += helper::str_cat({ "reference body (", reference_reason(ring, kern::MacLayer::SINGLE_ADD, g.L), ")" });
-            else             s += "reference body (approximate gadget: S4b)";
+            else             s += "reference body (approximate gadget: the single blocks take exact gadgets)";
             s += ", its ksk_aut steps ";
             s += sn ? mac_step_text("single blocks", *sn) : std::string("reference body");
             continue;
@@ -284,11 +299,8 @@ std::string p2_layers_line(const AmortizedScheme& scheme)
         s += " ";
         if( const kern::MacStep* st = ring.p2_blocked(sh, g, derived) ) {
             s += mac_step_text("blocks", *st);
-        } else if( sh.K!=4 || !exact ) {
-            const std::string K = sh.K!=4 ? helper::str_cat({ "K = ", std::to_string(sh.K) }) : std::string();
-            s += helper::str_cat({ "reference body (", K, sh.K!=4 && !exact ? ", " : "", exact ? "" : "approximate gadget", ": S4b)" });
         } else {
-            s += helper::str_cat({ "reference body (", reference_reason(ring, kern::MacPlan::p2(sh.first, derived), g.L), ")" });
+            s += helper::str_cat({ "reference body (", p2_reference_reason(ring, sh, g, derived), ")" });
         }
     }
     return s;

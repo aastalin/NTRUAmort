@@ -100,6 +100,26 @@ struct BlkRows {
     static uint64_t* dig(ThreadWs& w, size_t s) { return w.blk.data() + kFixed*kStride + s*(w.blk_fwd*kN + kPad); }
 };
 
+// R4-3b (Stack A, spec S4 3.N): the rows of a K = 8 layer's blocks (S = 8 sources, K - 1 = 7 carry / head / row-0 rows) in the
+// same ThreadWs::blk allocation, laid out as BlkRows (the 64-byte stagger mod 4096, the stored rows first, then source s's F
+// digit rows contiguous, each source's set 64 bytes further). BlkRows (S3b's K = 4 layout) is unchanged, so the K = 4 layers
+// and the single steps keep their offsets; a K = 8 layer is a middle layer (no monomial rows) and never runs at the same time
+// as another layer on one workspace. prepare_blk(ctx, F, 8) sizes blk for both layouts.
+struct BlkRows8 {
+    static constexpr size_t kS = kern::kBlockS8;         // sources per block (K = 8 layers)
+    static constexpr size_t kR = 7;                      // carry / head / row-0 rows: K - 1
+    static constexpr size_t kN = BlkRows::kN;
+    static constexpr size_t kPad = BlkRows::kPad;
+    static constexpr size_t kStride = BlkRows::kStride;
+    static constexpr size_t kFixed = 3*kR;               // fixed rows (21)
+    static constexpr size_t carry(size_t u) { return u; }
+    static constexpr size_t head(size_t u)  { return kR + u; }
+    static constexpr size_t row0(size_t u)  { return 2*kR + u; }
+    static constexpr size_t words(size_t F) { return kFixed*kStride + kS*(F*kN + kPad); }   // the spec's words8(F)
+    static uint64_t* row(ThreadWs& w, size_t i) { return w.blk.data() + i*kStride; }
+    static uint64_t* dig(ThreadWs& w, size_t s) { return w.blk.data() + kFixed*kStride + s*(w.blk_fwd*kN + kPad); }
+};
+
 struct BootContext {
     int threads = 1;                                  // threads of one bootstrap (set_threads(): 1 without OpenMP)
     par::Sched sched = par::Sched::Dynamic;           // how owners are dealt to threads (OpenMP builds)
@@ -233,20 +253,40 @@ inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& r
 }  // namespace par
 
 
+// R4-3b: the shape of a one-hot P2 layer of shape s with the gadget g and the K_0 form `derived`, as the MAC plan checks it
+// (kern::P2Shape: D = the gadget's operand rows, exact = an exact gadget without dropped bits)
+inline kern::P2Shape p2_mac_shape(const p2::LayerShape& s, const helper::Gadget& g, bool derived)
+{
+    kern::P2Shape p;
+    p.first = s.first;
+    p.K = s.K;
+    p.D = g.rows();
+    p.exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+    p.derived = derived;
+    return p;
+}
+
 // R4-3 (Stack A, spec S4 3.D): the one rule that decides whether a one-hot P2 layer of shape s with the gadget g (K_0
-// derived or stored) runs S3b's blocked MAC under the MAC plan `mac` (null: the reference bodies), or the reference
-// body (null result). The dispatch (AccRing::p2_blocked), the packing of a layer's keys (make_p2_layer), the release of
-// their Poly keys (gen_bs_key_p2) and rebind_kernels_for_test all ask it, so the four never disagree. S4a's rule: an
-// exact gadget, K = 4 one-hot keys, and at most the D operand rows the plan's step of the layer's type (first or
-// middle, K_0 form) checked its bounds for (they grow with D), i.e. S3b's blocked(type, L). K = 8 layers, approximate
-// gadgets and the 1-bit tail (a CMux layer) take no P2 block in S4a: they run the reference bodies under every back end.
+// derived or stored) runs a blocked MAC under the MAC plan `mac` (null: the reference bodies), or the reference body
+// (null result). The dispatch (AccRing::p2_blocked), the packing of a layer's keys (make_p2_layer), the release of
+// their Poly keys (gen_bs_key_p2), rebind_kernels_for_test, the context sizing and the reports all ask it, so they never
+// disagree. R4-3b (spec S4 3.N, the S4b rule): an exact K = 4 layer with at most the D operand rows the plan's step of its
+// type (first or middle, K_0 form) checked its bounds for (they grow with D) runs that step, S3b's blocked(type, L), or the
+// reference body where that step is the reference body (today's layout and every default build: S3b's rule); every other
+// one-hot layer (K = 8, an approximate gadget, an exact K = 4 layer with more digits) runs the step the plan made for its
+// shape (kern::MacPlan::p2_step: the schedule's shapes, kern::Shape::p2_shapes), or the reference body where the plan has
+// none or refused it. The 1-bit tail is a CMux layer (single blocks, cmux_layer_ntt): never a P2 block.
 inline const kern::MacStep* p2_blocked_rule(const kern::MacPlan* mac, const p2::LayerShape& s, const helper::Gadget& g, bool derived)
 {
-    if( !mac || s.tail || s.K!=4 || g.kind!=helper::Gadget::EXACT || g.drop!=0 ) return nullptr;
-    const kern::MacLayer l = kern::MacPlan::p2(s.first, derived);
-    if( !mac->blocked(l) ) return nullptr;
-    const kern::MacStep& st = mac->at(l);
-    return g.L>=1 && g.L<=st.D ? &st : nullptr;
+    if( !mac || s.tail ) return nullptr;
+    const bool exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+    if( !exact && g.kind!=helper::Gadget::APPROX_ACC ) return nullptr;   // an accumulator gadget is exact or APPROX_ACC
+    if( exact && s.K==4 ) {
+        const kern::MacLayer l = kern::MacPlan::p2(s.first, derived);
+        const kern::MacStep& st = mac->at(l);
+        if( g.L>=1 && g.L<=st.D ) return mac->blocked(l) ? &st : nullptr;
+    }
+    return mac->p2_step(p2_mac_shape(s, g, derived));
 }
 
 
@@ -267,7 +307,8 @@ inline const kern::MacStep* p2_blocked_rule(const kern::MacPlan* mac, const p2::
 // moduli) runs the reference body of every layer type. The CMux layers at a ring also take g_aut, the gadget of
 // their ksk_aut step (null: g).
 // R4-3 (Stack A): a P2 schedule's layers each run at a ring with their own gadget (AmortizedScheme::layer_ring);
-// whether a layer runs blocked is decided per layer by p2_blocked_rule.
+// whether a layer runs blocked is decided per layer by p2_blocked_rule (R4-3b: on the plan's step of the layer's type or
+// of its shape).
 struct AccRing {
     uint64_t Q = 0;
     helper::LazyReducer red;
@@ -463,8 +504,10 @@ public:
         // R4-2b: K_0 derived (not stored: onehot[0] empty); explicit, because released Poly keys are empty too
         bool k0_derived = false;
         // R4-2b: the same keys as 32-bit panels (kern::KeyPanel, design_kernels 5.3), what the blocks read: the
-        // one-hot keys v = v0..3 (v0 = 1 with K_0 derived) and the merged keys v = 1..3 (layer 0: 2..3), L rows each.
-        // Packed by pack_p2_layer() where the plan runs the layer's type blocked (and by tests).
+        // one-hot keys v = v0..K-1 (v0 = 1 with K_0 derived) and the merged keys v = 1..K-1 (the first layer: 2..K-1), L
+        // rows each (R4-3b: K = 4 or 8, L the layer gadget's rows). Packed by pack_p2_layer() where the plan runs the layer
+        // blocked (p2_blocked_rule; and by tests): an exact gadget's keys after folding, an approximate one's right after
+        // encryption (they are not folded).
         kern::KeyPanel onehot_p, merged_p;
         // R4-2b: the Poly keys were released after packing (gen_bs_key_p2, when the plan runs every P2 layer type
         // blocked and keep_poly_keys is off): only the panels remain; the reference bodies refuse such a layer
@@ -549,8 +592,9 @@ private:
     void prepare_arrays(BootContext& ctx, bool need_buf) const;                  // acc (and buf), n x N
     // P2 layer rows of every thread (g: the ring's gadget): the reference bodies' rows, or (blocked, R4-2b) the blocks' rows
     void prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g, bool blocked = false) const;
-    // R4-2b: every thread's rows of the blocked MAC (BlkRows) for F digit rows per source (sizes only grow)
-    void prepare_blk(BootContext& ctx, size_t F) const;
+    // R4-2b: every thread's rows of the blocked MAC (BlkRows) for F digit rows per source (sizes only grow); R4-3b: K = 8
+    // (a K = 8 layer's blocks) sizes them for BlkRows8 too, in the same allocation
+    void prepare_blk(BootContext& ctx, size_t F, size_t K = 4) const;
     void prepare_seams(BootContext& ctx, size_t rows) const;                     // `rows` seam rows of N words
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
     // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
@@ -589,10 +633,14 @@ private:
         kern::SplitFn split[kern::kBlockModes] = {};
         kern::SingleFn single[kern::kMaxBlockS] = {};   // S = 1..4
     };
-    static LayerBlocks p2_blocks(const kern::MacStep& st, bool first, bool derived, size_t L);
+    // the scatter (middle) or split (first) entries of a P2 layer of K one-hot keys and L operand rows per source, its K_0
+    // form and its gadget's exactness (R4-3b: passed explicitly, critique F6 of the S4b review: an approximate layer looked
+    // up as exact would copy row 0 into null rows); the plan checked that every entry exists (F1)
+    static LayerBlocks p2_blocks(const kern::MacStep& st, bool first, size_t K, bool derived, bool exact, size_t L);
     static LayerBlocks single_blocks(const kern::MacStep& st, kern::SingleExtra e, size_t L);
     // P2 pieces as blocks of S = 4 sources (plan 3.6: FIRST ... MIDDLE ... LAST, LAST_TAIL or a MIDDLE whose carry-out is the tail);
-    // R4-3: a middle layer at its shift wd (source i of class r is row r + i wd)
+    // R4-3: a middle layer at its shift wd (source i of class r is row r + i wd); R4-3b: K = 8 middle layers in blocks of S = 8
+    // (BlkRows8), approximate gadgets with every operand row a digit row (mac_operands; no row-0 copy)
     template <size_t K>
     void p2_first_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
                          const par::Piece& pc, const LayerBlocks& lb);
@@ -682,15 +730,18 @@ public:
     // layer's Poly keys right after packing it, where the plan runs every P2 layer type of the build blocked.
     void set_keep_poly_keys(bool on);
     bool keep_poly_keys() const { return keep_poly_keys_; }
-    // the keys of a P2 layer (layer 0: merged keys v = 2..3, else 1..3) as u32 panels, from its Poly keys (L rows each, every
-    // word < mod: checked); replaces its panels
+    // R4-3b: the keys of a one-hot P2 layer of shape s as u32 panels, from its Poly keys: one-hot v0..K-1 (v0 = 1 with K_0
+    // derived), merged 2..K-1 (the first layer) or 1..K-1, L rows each (every key's row count checked, every word < mod);
+    // replaces its panels. K = s.K must be the keys' K
+    static void pack_p2_layer(P2Layer& key, const p2::LayerShape& s, uint64_t mod);
+    // today's layout (S3b's form): 2-bit layer `layer` (0: the first), K = 4; throws for keys of another K
     static void pack_p2_layer(P2Layer& key, size_t layer, uint64_t mod);
     // tests only: re-plan the kernels for back end b after key generation (set_kernels() refuses then), with the CPU's
     // capabilities caps (default: kern::detect()): a new plan and NTT engine, and the panels of every P2 layer packed from
     // its kept Poly keys where the new plan runs it blocked (a layer whose Poly keys were released keeps its panels; one
     // the new plan runs on the reference body needs its Poly keys: throws otherwise). R4-3: decided per layer of the
-    // schedule by p2_blocked_rule (the dispatch's predicate), so K = 8 and approximate layers never get a 4-key panel;
-    // panels are never removed
+    // schedule by p2_blocked_rule (the dispatch's predicate); R4-3b: the new plan is made with the schedule's shapes
+    // (kernel_shape()) and every layer gets the panels of its own shape (K keys, its gadget's rows); panels are never removed
     void rebind_kernels_for_test(kern::Backend b, const kern::Caps* caps = nullptr);
     // the plan of back end b on a CPU with caps for this scheme's ring (tests: one AccRing per back end over the same keys)
     kern::Plan kernel_plan_for(kern::Backend b, const kern::Caps& caps, const std::string& source) const;
@@ -811,9 +862,10 @@ public:
     // one one-hot P2 layer of shape s (first: K = 4 at shift 1; middle: K = 4 or 8 at w = s.shift()) with the keys `key`
     // at a ring (its gadget g = *ring.g is the layer's); scaled: the exponents of the first layer (nullptr for a middle
     // layer). Every check comes before any row is computed (rule R6): the shape, check_ring, the keys' K_0 form, K and
-    // rows (g.rows() each, unless released). Then the blocks where ring.p2_blocked(s, g, derived) says so (S3b's, exact
-    // K = 4 only: their panels checked), else the reference body (K-templated, K = 4 or 8) with the ring's plan's
-    // refusal and in-place reductions (in_place(derived, K): the body's K)
+    // rows (g.rows() each, unless released). Then the blocks where ring.p2_blocked(s, g, derived) says so (R4-3b: the plan's
+    // step of the layer's type or shape; its K and exactness checked against the layer's, the panels of the layer's shape
+    // checked, and before a K = 8 layer's region every thread's blocks' rows), else the reference body (K-templated, K = 4
+    // or 8) with the ring's plan's refusal and in-place reductions (in_place(derived, K): the body's K)
     void p2_layer(const AccRing& ring, BootContext& ctx, uint64_t* acc, const p2::LayerShape& s, const P2Layer& key, const Poly* scaled);
     // R4-3 (spec S4 3.G): the blind rotation of bootstrapping_p2 up to the accumulators (the same calls in the same order):
     // returns the array that holds the result (ctx.acc, or ctx.buf after an odd number of tail swaps); the two-key input

@@ -38,6 +38,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <hexl/hexl.hpp>
 #include "kernels/Bounds.h"
@@ -131,6 +132,22 @@ InvPlan plan_inverse(uint64_t Q, unsigned beta);
 // multiplicands' 19 Q < 2^beta), as the plan's verdict names it
 std::string forward_refusal(uint64_t Q, unsigned beta);
 
+// R4-3b (Stack A): the shape of a one-hot P2 layer of a schedule that the plan checks on its own (MacPlan::shape_steps):
+// the first layer (split blocks, K = 4) or a middle layer (scatter blocks, K = 4 or 8), the operand rows D of its gadget
+// (an exact gadget's L digits, row 0 the source; an approximate gadget's L kept digit rows), whether the gadget is exact,
+// and the K_0 form of its keys
+struct P2Shape {
+    bool first = false;
+    size_t K = 4;
+    size_t D = 0;
+    bool exact = true;
+    bool derived = false;
+    bool operator==(const P2Shape& o) const {
+        return first==o.first && K==o.K && D==o.D && exact==o.exact && derived==o.derived;
+    }
+};
+std::string name(const P2Shape& s);   // e.g. "middle K=8 D=3 approximate", "first K=4 D=5 exact"
+
 // what the plan's bound verdicts depend on besides Q (from the scheme's gadgets)
 struct Shape {
     size_t L_acc = 0;                  // digits of the accumulator gadget (operand rows D of a MAC)
@@ -141,6 +158,10 @@ struct Shape {
     // slots, so the blocks read a wrapped source's rows lane-reversed (abi.h); otherwise the P2 layers run the
     // reference bodies (the plan says so)
     bool aut_reversal = true;
+    // R4-3b: the one-hot layers of a P2 schedule that the P2 layer types above do not serve (K = 8 layers, approximate
+    // gadgets, exact K = 4 layers with more than L_acc digits), each planned on its own (MacPlan::shape_steps); empty for
+    // today's layout, whose plan and report line are then S3b's
+    std::vector<P2Shape> p2_shapes;
 };
 
 
@@ -154,8 +175,11 @@ struct Shape {
 //   chosen block (include/kernels/Bounds.h, exact u128). A bound that fails for every block set and every
 //   forward mode sends the layer type to the reference body; the plan says why. S = kBlockS = 4 sources per
 //   block for every K = 4 layer, so the threads' alignment stays par::layer_align(4, K, M) = min(4, M).
-//   Made serially (scheme set-up, rebind_kernels_for_test(), a test's ring), read-only afterwards: the layer
-//   bodies read it inside the parallel regions.
+//   R4-3b (Stack A): the one-hot layers of a P2 schedule that the layer types do not serve are planned per shape
+//   (P2Shape: K = 8 layers with S = kBlockS8 = 8 sources per block and the alignment par::layer_align(4, 8, M) =
+//   min(8, M); approximate gadgets; exact K = 4 layers with more digits than the types' D).
+//   Made serially (scheme set-up, set_p2_schedule(), rebind_kernels_for_test(), a test's ring), read-only afterwards:
+//   the layer bodies read it inside the parallel regions.
 //---------------------------
 
 // The layer types of the plan (the P2 layers in both K_0 forms: the tests run both in every build)
@@ -171,15 +195,18 @@ enum class MacLayer : uint8_t {
 constexpr unsigned kMacLayers = 7;
 const char* name(MacLayer l);   // e.g. "P2 layer 0", "P2 layers m>=1 (K_0 derived)", "sign step"
 
-// the plan of one layer type
+// the plan of one layer type (R4-3b: or of one P2Shape)
 struct MacStep {
     MacPath path = MacPath::HELPER;
     const BlockSet* set = nullptr;     // BLOCKED: the blocks (abi.h BlockSet: arithmetic, reduction, sum bound)
     FwdMode fwd = FwdMode::CANON;      // forward output mode of the digit rows the layer reads (HELPER: CANON)
     uint64_t A = 1;                    // their bound in units of Q (1 CANON, 2 TWO_Q, 21 the engines' RAW, 4 HEXL's RAW)
     size_t D = 0;                      // operand rows per source the bounds hold for (single blocks: the longest gadget)
+    size_t K = 4;                      // R4-3b: the one-hot keys the bounds hold for (1: single blocks)
+    bool exact = true;                 // R4-3b: the bounds are an exact gadget's (false: an approximate gadget's, all D rows digit rows)
     uint64_t kc = 0;                   // derived scatter blocks: KC = (K-1) D A Q^2 (block_kc)
-    bool generic = false;              // D outside 2..8: the runtime-D body runs every block (correct, slower)
+    bool generic = false;              // D has no body of its own in the table (S3b's K = 4: outside 2..8; R4-3b's K = 8 and
+                                       // approximate entries: other than 3, 4): the runtime-D body runs every block (correct, slower)
     std::string why;                   // HELPER: why the reference body runs
     std::vector<Verdict> verdicts;     // BLOCKED: the chosen block's bounds; HELPER: the failed bound, if one failed
 };
@@ -204,9 +231,23 @@ struct MacPlan {
         const MacStep& s = step[static_cast<unsigned>(MacLayer::SINGLE_NONE) + static_cast<unsigned>(e)];
         return (s.path==MacPath::BLOCKED && D>=1 && D<=s.D) ? &s : nullptr;
     }
+    // R4-3b (Stack A): the steps of the schedule's P2 shapes (Shape::p2_shapes, in that order), made with the layer
+    // types' selection; a shape is found by equality of every field (no lazy planning: a shape the plan was not made
+    // for has no step, and its layer runs the reference body)
+    std::vector<std::pair<P2Shape, MacStep>> shape_steps;
+    // the step of shape s, whatever its path (null: the plan has no such shape)
+    const MacStep* shape_step(const P2Shape& s) const {
+        for( const auto& ps : shape_steps ) if( ps.first==s ) return &ps.second;
+        return nullptr;
+    }
+    // the blocked step of shape s, or null (the reference body runs)
+    const MacStep* p2_step(const P2Shape& s) const {
+        const MacStep* st = shape_step(s);
+        return st && st->path==MacPath::BLOCKED ? st : nullptr;
+    }
     // the "MAC ..." part of the kernels: report line: per layer type the path, the block set, the forward mode,
     // S and the alignment, the key access, and every bound verdict with its inequality (p2_build: the P2
-    // layers are listed first, in the build's K_0 form)
+    // layers are listed first, in the build's K_0 form). R4-3b: then the schedule's P2 shapes, when the plan has any
     std::string line(bool p2_build, bool derived_build) const;
 };
 
@@ -216,7 +257,9 @@ struct MacPlan {
 // HEXL_DISABLE_*: make_plan() honours those when it resolves the back end). Per layer type, the first
 // (block set, forward mode) whose every bound holds, block sets in the back end's order (ifma: IFMA52, then
 // U32 with Split52; avx512: U32 with DoubleMullo; scalar: SCALAR) and forward modes from the laziest (RAW,
-// TWO_Q, CANON). hexl: every layer type HELPER.
+// TWO_Q, CANON). hexl: every layer type HELPER. R4-3b: the same selection for every shape of shape.p2_shapes (its K,
+// D, exactness and K_0 form passed to the bound checks explicitly), where a set must also hold the table entry of every
+// block mode such a layer runs (a null entry, e.g. a K = 8 layer with K_0 derived, refuses the set)
 MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const Shape& shape, NttEngine ntt);
 
 // The reference path's sums at Q (design_presets 3.5 items 1-4; critique_correctness F12(c, d)): how

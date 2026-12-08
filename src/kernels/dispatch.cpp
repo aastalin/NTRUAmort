@@ -856,6 +856,95 @@ BlockKind kind_of(MacLayer l)
 
 }  // namespace
 
+namespace {
+
+// the forward output mode of the digit rows a step may take, with their bound A in units of Q
+struct FwdChoice { FwdMode f; uint64_t A; };
+
+// the mode of table slot mi (abi.h kBlockModes; the inverse of mode_index)
+unsigned mode_of_slot(unsigned mi)
+{
+    return ((mi & 1u) ? FIRST : 0u) | ((mi >> 1)==0 ? MIDDLE : (mi >> 1)==1 ? LAST : LAST_TAIL);
+}
+
+// R4-3b (critique F1 of the S4b review): "" when the set's table holds the entry of every block mode a P2 layer of this
+// shape runs (scatter or split: the K slot, the exactness, PanelU32 keys, the K_0 form, the six modes, D's slot), else what
+// is missing. A null entry (the K = 8 or approximate entries with K_0 derived, the K = 8 split) refuses the set here, so
+// that the layer is planned on the reference body instead of failing at the lookup
+std::string entry_refusal(const BlockSet& s, const BlockShape& b)
+{
+    if( b.kind==BlockKind::SINGLE ) return "";
+    const char* kind = b.kind==BlockKind::SPLIT ? "split" : "scatter";
+    if( b.K!=4 && b.K!=8 ) return std::string(kind) + " block: K = " + std::to_string(b.K) + " (the table holds K = 4 and K = 8)";
+    if( b.D<1 || b.D>kMaxGenericD ) return std::string(kind) + " block: D = " + std::to_string(b.D) + " (1.." + std::to_string(kMaxGenericD) + ")";
+    const unsigned ks = b.K==4 ? 0u : 1u, ex = b.exact ? 0u : 1u, ka = static_cast<unsigned>(KeyAccess::PanelU32), der = b.derived ? 1u : 0u;
+    for( unsigned mi=0; mi<kBlockModes; mi++ ) {
+        const bool null = b.kind==BlockKind::SPLIT ? s.split[ks][ex][ka][der][mi][d_slot(b.D)]==nullptr
+                                                   : s.scatter[ks][ex][ka][der][mi][d_slot(b.D)]==nullptr;
+        if( null ) {
+            return "no " + entry_name(b.K, b.exact, KeyAccess::PanelU32, b.derived, mode_of_slot(mi), kind) + " block in the table (not instantiated)";
+        }
+    }
+    return "";
+}
+
+// One step of the plan (a layer type, or R4-3b a P2 shape): the refusals that hold for every block set, then the selection
+// of plan_mac (the first block set in the back end's order, with the laziest forward mode, whose every bound holds; for P2
+// layers also the table entries). b carries the shape (kind, K, D, K_0 form, extra term, seams, exactness); `generic`
+// whether D runs the runtime-D body in every entry.
+void plan_step(MacStep& st, BlockShape b, Backend resolved, size_t N, bool p2, bool aut_reversal,
+               const std::vector<const BlockSet*>& sets, const std::vector<FwdChoice>& modes, uint64_t Q, bool generic)
+{
+    st.D = b.D;
+    st.K = b.K;
+    st.exact = b.exact;
+    if( resolved==Backend::HEXL ) { st.why = "the hexl back end"; return; }
+    if( N!=kNttN ) { st.why = "N = " + std::to_string(N) + ": the blocks serve the accumulator ring N = 1024 only"; return; }
+    if( b.D<1 || b.D>kMaxGenericD ) {
+        st.why = "D = " + std::to_string(b.D) + " operand rows per source: the blocks take 1.." + std::to_string(kMaxGenericD);
+        return;
+    }
+    if( p2 && !aut_reversal ) {
+        st.why = "the automorphism is not the reversal of the slots (NttTables::aut_is_reversal): the lane-reversed reads of "
+                 "the wrapped sources do not apply";
+        return;
+    }
+    if( sets.empty() ) { st.why = "no block set of the " + std::string(name(resolved)) + " back end runs here"; return; }
+    std::string refusals;   // the most permissive form (CANON digit rows) of each set that fails
+    for( const BlockSet* s : sets ) {
+        const std::string rr = reduction_refusal(*s, Q);
+        if( !rr.empty() ) { refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + rr; continue; }
+        const std::string er = entry_refusal(*s, b);
+        if( !er.empty() ) { refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + er; continue; }
+        std::string last;
+        for( const FwdChoice& md : modes ) {
+            b.A = md.A;
+            last = block_refusal(s->arith, s->sum_bits, Q, b);
+            if( !last.empty() ) continue;
+            st.path = MacPath::BLOCKED;
+            st.set = s;
+            st.fwd = md.f;
+            st.A = md.A;
+            st.kc = block_kc(Q, b);
+            st.generic = generic;
+            st.verdicts = block_verdicts(s->arith, s->sum_bits, Q, b);
+            break;
+        }
+        if( st.path==MacPath::BLOCKED ) break;
+        refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + last;
+        for( const Verdict& v : block_verdicts(s->arith, s->sum_bits, Q, b) ) if( !v.holds ) st.verdicts.push_back(v);
+    }
+    if( st.path!=MacPath::BLOCKED ) st.why = "every block refused: " + refusals;
+}
+
+}  // namespace
+
+std::string name(const P2Shape& s)
+{
+    return std::string(s.first ? "first" : "middle") + " K=" + std::to_string(s.K) + " D=" + std::to_string(s.D)
+         + (s.exact ? " exact" : " approximate") + (s.derived ? " (K_0 derived)" : "");
+}
+
 MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const Shape& shape, NttEngine ntt)
 {
     MacPlan m;
@@ -880,15 +969,13 @@ MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const
     }
     // the forward output modes of the engine that decomposes, laziest first, with the digit rows' bound A in
     // units of Q: the kernel engines' RAW (21), TWO_Q (2), CANON; HEXL's forward has output factors 4 and 1 only
-    struct Mode { FwdMode f; uint64_t A; };
-    std::vector<Mode> modes;
+    std::vector<FwdChoice> modes;
     if( ntt==NttEngine::HEXL ) modes = { { FwdMode::RAW, 4 }, { FwdMode::CANON, 1 } };
     else                       modes = { { FwdMode::RAW, bounds::kFwdRawBound }, { FwdMode::TWO_Q, 2 }, { FwdMode::CANON, 1 } };
     const size_t L_single = std::max(shape.L_acc, shape.L_aut);
 
     for( unsigned i=0; i<kMacLayers; i++ ) {
         const MacLayer l = static_cast<MacLayer>(i);
-        MacStep& st = m.step[i];
         BlockShape b;
         b.kind = kind_of(l);
         if( is_p2(l) ) {
@@ -902,42 +989,24 @@ MacPlan plan_mac(Backend resolved, const Caps& caps, uint64_t Q, size_t N, const
             b.extra = static_cast<SingleExtra>(i - static_cast<unsigned>(MacLayer::SINGLE_NONE));
             b.seams = false;
         }
-        st.D = b.D;
-        if( resolved==Backend::HEXL ) { st.why = "the hexl back end"; continue; }
-        if( N!=kNttN ) { st.why = "N = " + std::to_string(N) + ": the blocks serve the accumulator ring N = 1024 only"; continue; }
-        if( b.D<1 || b.D>kMaxGenericD ) {
-            st.why = "D = " + std::to_string(b.D) + " operand rows per source: the blocks take 1.." + std::to_string(kMaxGenericD);
-            continue;
-        }
-        if( is_p2(l) && !shape.aut_reversal ) {
-            st.why = "the automorphism is not the reversal of the slots (NttTables::aut_is_reversal): the lane-reversed reads of "
-                     "the wrapped sources do not apply";
-            continue;
-        }
-        if( sets.empty() ) { st.why = "no block set of the " + std::string(name(resolved)) + " back end runs here"; continue; }
-        std::string refusals;   // the most permissive form (CANON digit rows) of each set that fails
-        for( const BlockSet* s : sets ) {
-            const std::string rr = reduction_refusal(*s, Q);
-            if( !rr.empty() ) { refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + rr; continue; }
-            std::string last;
-            for( const Mode& md : modes ) {
-                b.A = md.A;
-                last = block_refusal(s->arith, s->sum_bits, Q, b);
-                if( !last.empty() ) continue;
-                st.path = MacPath::BLOCKED;
-                st.set = s;
-                st.fwd = md.f;
-                st.A = md.A;
-                st.kc = block_kc(Q, b);
-                st.generic = generic_d(b.D);
-                st.verdicts = block_verdicts(s->arith, s->sum_bits, Q, b);
-                break;
-            }
-            if( st.path==MacPath::BLOCKED ) break;
-            refusals += std::string(refusals.empty() ? "" : "; ") + s->name + ": " + last;
-            for( const Verdict& v : block_verdicts(s->arith, s->sum_bits, Q, b) ) if( !v.holds ) st.verdicts.push_back(v);
-        }
-        if( st.path!=MacPath::BLOCKED ) st.why = "every block refused: " + refusals;
+        plan_step(m.step[i], b, resolved, N, is_p2(l), shape.aut_reversal, sets, modes, Q, generic_d(b.D));
+    }
+    // R4-3b: the schedule's P2 shapes, each with its K, D, exactness and K_0 form passed explicitly to the bound checks and
+    // the table lookups (BlockShape::exact defaults to true: an approximate layer checked as exact could take a lazier mode
+    // than its sums allow, critique F6 of the S4b review). The own-D bodies of R4-3b's entries (K = 8, approximate gadgets)
+    // are D = 3 and 4 only (include/kernels/impl.h entry_d; critique F2): every other D runs the runtime-D body
+    for( const P2Shape& p : shape.p2_shapes ) {
+        BlockShape b;
+        b.kind = p.first ? BlockKind::SPLIT : BlockKind::SCATTER;
+        b.K = p.K;
+        b.D = p.D;
+        b.derived = p.derived;
+        b.exact = p.exact;
+        b.seams = true;
+        const bool generic = (p.K==8 || !p.exact) ? (p.D!=3 && p.D!=4) : generic_d(p.D);
+        MacStep st;
+        plan_step(st, b, resolved, N, true, shape.aut_reversal, sets, modes, Q, generic);
+        m.shape_steps.emplace_back(p, std::move(st));
     }
     return m;
 }
@@ -976,11 +1045,37 @@ std::string MacPlan::line(bool p2_build, bool derived_build) const
     for( size_t i=0; i<brief.size(); i++ ) s += (i ? "; " : "") + step_text(brief[i]);
     s += "; S=" + std::to_string(kBlockS) + " sources per block, pieces aligned to min(4,M) sources (par::layer_align(4,K,M)), "
          "wrapped sources read lane-reversed (row 0 copied)";
+    // R4-3b (Stack A): the schedule's P2 shapes that the layer types above do not serve, each with its own step: K = 8 layers
+    // in blocks of S = 8 sources (pieces aligned to min(8,M) sources), approximate gadgets without the row-0 copy (every row
+    // a digit row, read lane-reversed). Absent for today's layout (the line above is then S3b's, unchanged)
+    if( !shape_steps.empty() ) {
+        s += "; schedule shapes (R4-3b): ";
+        for( size_t i=0; i<shape_steps.size(); i++ ) {
+            const P2Shape& p = shape_steps[i].first;
+            const MacStep& st = shape_steps[i].second;
+            s += (i ? "; " : "") + name(p) + ": ";
+            if( st.path!=MacPath::BLOCKED ) { s += "reference body (" + st.why + ")"; continue; }
+            const size_t S = p.K==8 ? kBlockS8 : kBlockS;
+            s += std::string(p.first ? "split" : "scatter") + " blocks " + st.set->name + ", keys u32 panels, digit rows " + name(st.fwd)
+               + " (below " + std::to_string(st.A) + "Q), S=" + std::to_string(S) + " sources per block, pieces aligned to min("
+               + std::to_string(std::max<size_t>(S, p.K)) + ",M) sources" + (p.exact ? "" : ", no row-0 copy (every row a digit row)");
+            if( st.kc ) s += ", KC=(K-1)DAQ^2=" + num(st.kc);
+            if( st.generic ) s += ", WARNING: D=" + std::to_string(st.D) + " runs the generic runtime-D body (correct, slower)";
+        }
+    }
     s += " | MAC bounds:";
     for( MacLayer l : full ) {
         const MacStep& st = at(l);
         if( st.verdicts.empty() ) continue;
         s += std::string(" ") + name(l) + ":";
+        for( size_t i=0; i<st.verdicts.size(); i++ ) {
+            s += std::string(i ? ";" : "") + " " + st.verdicts[i].what + " " + st.verdicts[i].inequality + " " + yes(st.verdicts[i].holds);
+        }
+        s += ".";
+    }
+    for( const auto& [p, st] : shape_steps ) {
+        if( st.verdicts.empty() ) continue;
+        s += " " + name(p) + ":";
         for( size_t i=0; i<st.verdicts.size(); i++ ) {
             s += std::string(i ? ";" : "") + " " + st.verdicts[i].what + " " + st.verdicts[i].inequality + " " + yes(st.verdicts[i].holds);
         }

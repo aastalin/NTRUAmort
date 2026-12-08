@@ -698,7 +698,11 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
 //---------------------------
 
 // what the plan's bound verdicts depend on: the gadgets (before gen_gadget_matrix(), the build's widths),
-// the one-hot keys of a layer, whether K_0 is derived, and (R4-2b) whether the automorphism is the slot reversal
+// the one-hot keys of a layer, whether K_0 is derived, and (R4-2b) whether the automorphism is the slot reversal.
+// R4-3b (spec S4 3.N): a schedule other than today's layout adds the shapes of its one-hot layers (their gadgets' rows and
+// exactness, the K_0 form the build gives each), once each, except the exact K = 4 layers with at most L_acc digits: the
+// P2 layer types' steps (D = L_acc) serve those (p2_blocked_rule), so their shapes are not planned again. Today's layout
+// adds none: its plan, and the kernels: line, are S3b's.
 kern::Shape AmortizedScheme::kernel_shape() const
 {
     kern::Shape sh;
@@ -713,6 +717,15 @@ kern::Shape AmortizedScheme::kernel_shape() const
     sh.k0_derived = true;
 #endif
     sh.aut_reversal = ntt_tab.aut_is_reversal;
+    if( !sched_.is_default ) {
+        for( const p2::LayerShape& s : sched_.layers ) {
+            if( s.tail ) continue;
+            const helper::Gadget& g = sched_.gadgets.at(s.gadget);
+            const kern::P2Shape p = p2_mac_shape(s, g, sched_k0_derived(s, g));
+            if( p.exact && p.K==4 && p.D>=1 && p.D<=sh.L_acc ) continue;   // the P2 layer type's step
+            if( std::find(sh.p2_shapes.begin(), sh.p2_shapes.end(), p)==sh.p2_shapes.end() ) sh.p2_shapes.push_back(p);
+        }
+    }
     return sh;
 }
 
@@ -777,7 +790,7 @@ void AmortizedScheme::rebind_kernels_for_test(kern::Backend b, const kern::Caps*
     for( size_t k=0; k<p2_layers.size(); k++ ) {
         for( size_t m=0; m<p2_layers[k].size(); m++ ) {
             P2Layer& key = p2_layers[k][m];
-            if( blocked(m, key) && !key.has_panels() ) pack_p2_layer(key, sched_.layers[m].first ? 0 : 1, Q);
+            if( blocked(m, key) && !key.has_panels() ) pack_p2_layer(key, sched_.layers[m], Q);   // R4-3b: the layer's own shape
         }
     }
     kplan = std::move(plan);
@@ -868,6 +881,7 @@ void AmortizedScheme::check_ring(const AccRing& ring, const char* who)
         }
         bool p2_blocked = false;
         for( bool f : { true, false } ) for( bool d : { false, true } ) p2_blocked |= ring.mac->blocked(kern::MacPlan::p2(f, d));
+        for( const auto& ps : ring.mac->shape_steps ) p2_blocked |= ps.second.path==kern::MacPath::BLOCKED;   // R4-3b: the P2 shapes
         if( p2_blocked && !ring.tab->aut_is_reversal ) {
             throw std::logic_error(at + "the ring's MAC plan runs P2 layers blocked, but its automorphism is not the slot reversal");
         }
@@ -938,8 +952,23 @@ void AmortizedScheme::set_p2_schedule(const std::string& spec, uint32_t drop_bit
                                                      std::to_string(l.K), " sources per class" }));
         }
     }
+    // R4-3b (spec S4 3.N): the kernel plan follows the schedule (its P2 shapes, kernel_shape()), made as gen_gadget_matrix()
+    // makes it: the same request, source and CPU, so the same back end and NTT engine. Made whole before anything stays
+    // changed: if it throws, the schedule of before is restored.
+    p2::Schedule before = std::move(sched_);
     sched_ = std::move(s);
-    plan_schedule_refs();
+    kern::Plan plan;
+    try {
+        plan = kern::make_plan(kplan.requested, kplan.source, kplan.caps, Q, N, kernel_shape());
+        if( plan.ntt!=kplan.ntt || plan.resolved!=kplan.resolved ) {
+            throw std::logic_error(helper::str_cat({ at, "the kernel plan changed its back end or NTT engine" }));
+        }
+    } catch( ... ) {
+        sched_ = std::move(before);
+        throw;
+    }
+    kplan = std::move(plan);
+    plan_schedule_refs();   // after the plan: it reads kplan.shape.L_aut
 }
 
 AccRing AmortizedScheme::layer_ring(size_t m) const
@@ -977,13 +1006,17 @@ void AmortizedScheme::prepare_ws(BootContext& ctx, const helper::Gadget* other) 
 
 // R4-2b: the blocks' rows (BlkRows) of every thread for F digit rows per source: called serially by a stage whose ring
 // runs a blocked path, never otherwise (hexl's workspaces stay as they were). Sizes only grow; the layout follows F.
-void AmortizedScheme::prepare_blk(BootContext& ctx, size_t F) const
+// R4-3b: K = 8 (a K = 8 layer's blocks) sizes the allocation for BlkRows8 too: max(words(F), words8(F)) words, re-sized
+// whenever it is smaller than that, also when blk_fwd already covers F (a K = 8 layer after a K = 4 layer of the same F).
+// For K = 4 the sizes are S3b's.
+void AmortizedScheme::prepare_blk(BootContext& ctx, size_t F, size_t K) const
 {
     prepare_ws(ctx);
     for( auto& w : ctx.ws ) {
-        if( w.blk_fwd>=F && !w.blk.empty() ) continue;
         const size_t Fn = std::max(F, w.blk_fwd);
-        w.blk.resize(BlkRows::words(Fn));
+        const size_t need = K==8 ? std::max(BlkRows::words(Fn), BlkRows8::words(Fn)) : BlkRows::words(Fn);
+        if( w.blk_fwd==Fn && w.blk.size()>=need ) continue;
+        if( w.blk.size()<need ) w.blk.resize(need);
         w.blk_fwd = Fn;
     }
 }
@@ -1217,15 +1250,18 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
     gadget_aut = helper::init_gadget_widths(widths_aut, Q);
     l_aut = gadget_aut.L;
 
+    // R4-3: today's P2 layout with gadget_Q (set_p2_schedule() may replace it before the P2 keys); no random number is
+    // drawn. R4-3b: set before the kernel plan, which follows the schedule (kernel_shape(): today's layout adds no P2 shape)
+    sched_ = p2::Schedule::today(l_pos, gadget_Q);
+
     // R4-2: the kernel plan's bound verdicts at these gadgets (same request and CPU: the same back end and
     // engine, which stays as it is)
     const kern::NttEngine engine_before = kplan.ntt;
     kplan = kern::make_plan(kplan.requested, kplan.source, kplan.caps, Q, N, kernel_shape());
     if( kplan.ntt!=engine_before ) throw std::logic_error("gen_gadget_matrix: the kernel plan changed its NTT engine");
 
-    // R4-3: today's P2 layout with gadget_Q (set_p2_schedule() may replace it before the P2 keys) and the reference plans
-    // of its gadgets (gadget_Q's: kplan.ref's values); no random number is drawn
-    sched_ = p2::Schedule::today(l_pos, gadget_Q);
+    // R4-3: the reference plans of the schedule's gadgets (gadget_Q's: kplan.ref's values), after the plan (they read its
+    // shape's L_aut)
     plan_schedule_refs();
 
     printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) widths_Q=%s (l_Q=%lu) widths_aut=%s (l_aut=%lu)\n",
