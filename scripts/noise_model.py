@@ -1761,7 +1761,7 @@ def today_row(p: Params, target: float, C: dict, *, kappa: float = 1.0, Ls=(4, 5
 def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, rank=None, blocks: str = "current",
                      ks_qbits: int = 0, two_key: bool = False, sigma_floor: float = 1.0, kappa: float = 1.0,
                      max_k: int = 3, Ls=(3, 4, 5, 6, 7), max_ksk_mib=None, uniform: bool = False, top: int = 10,
-                     claim: int | None = None, fixed_sigma: bool = False) -> list[dict]:
+                     claim: int | None = None, fixed_sigma: bool = False, qsigma_bits: int = 0) -> list[dict]:
     """The Stack A schedule search (design_stacka 4.5; spec S4 3.K), the one engine of R4 (S5b's lutpresets passes
     exactly one cost set).  Inputs only from p: n, q, h, l_pos, Q, s2, msg_bits, the default gadget (acc_widths: the
     build's gadget_Q, whose L_acc decides which exact K = 4 layers run blocked under blocks="current") and the aut
@@ -1777,9 +1777,10 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
     p_fail); the set's cheapest is its winner (row field winner_of).  The returned rows are the union over the sets
     (deduplicated), each with its cost and ratio (to that set's today_row) under every set, ordered by the rank set's
     cost (default: cost_sets[0]).  max_ksk_mib: None, a number, or "today" (today's row's KSK under the rank set).
-    uniform: the uniform layouts only (item 1's rows).  claim / fixed_sigma only shape the rows' cmake arguments.
-    Constant per-unit costs [A].  Every value of a row is recomputed with noise(), cost_segments() and the count
-    functions of this file."""
+    uniform: the uniform layouts only (item 1's rows).  claim / fixed_sigma, and R4-4's qsigma_bits (the rows get
+    -DTWO_KEY_QSIGMA_BITS; the search itself uses sigma_floor) and kappa (-DLUT_KAPPA), only shape the rows' cmake
+    arguments.  Constant per-unit costs [A].  Every value of a row is recomputed with noise(), cost_segments() and the
+    count functions of this file."""
     if not target < 0:
         raise InputError(f"the target log2 p_fail must be < 0 (got {target:g})")
     if max_k not in (2, 3):
@@ -1885,15 +1886,15 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
         pr = f["p"]
         costs = {C["name"]: cost_segments(pr, "p2", C, blocks=blocks)["total"] for C in sets}
         out.append(_engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor,
-                               ks_qbits, blocks, claim, fixed_sigma))
+                               ks_qbits, blocks, claim, fixed_sigma, qsigma_bits))
     out.sort(key=lambda r: (r["cost_us"][rank], r["ks"]["l"], r["log2_pfail"], r["schedule"], r["uniform"]))
     return out
 
 
 def _engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_key, sigma_floor, ks_qbits, blocks,
-                claim, fixed_sigma) -> dict:
+                claim, fixed_sigma, qsigma_bits=0) -> dict:
     """One result row of search_schedules (every value recomputed from the row's Params pr; f["uniform"]: a uniform
-    layout, built with ACC_WIDTHS = E<L> and no P2_SCHEDULE)."""
+    layout, built with ACC_WIDTHS = E<L> and no P2_SCHEDULE; kappa and qsigma_bits also go into the cmake line)."""
     r = noise(pr, "p2", odd_ksaut=True)
     B, l, d = f["ks"]
     sig_max = _sigma_e_max(pr, target, kappa, lut) if two_key else None
@@ -1913,31 +1914,64 @@ def _engine_row(p, pr, f, target, costs, todays, per_set, sets, lut, kappa, two_
         ratio={n: (c / todays[n]["cost"] if todays[n] else None) for n, c in costs.items()},
         winner_of=[n for n, keys in per_set.items() if keys and keys[0] == f["key"]],
         cmake=cmake_args(pr, uniform=uniform, two_key=two_key, claim=claim, target=target, sigma_e=sig_max,
-                         fixed_sigma=sigma_floor if fixed_sigma else None))
+                         fixed_sigma=sigma_floor if fixed_sigma else None, kappa=kappa, qsigma_bits=qsigma_bits))
 
 
-_NOISE_ARGS = (("TERNARY", 0.5),) + tuple((f"CBD{e}", e / 2) for e in range(1, 17)) + tuple(
-    (f"UNIFORM{b}", b * (b + 1) / 3) for b in range(1, 5))
+CMAKE_CBD_MAX_ETA = 1024           # CMake ACC_NOISE=CBD<eta>: eta in 1..1024 (the sampler's limit)
+CMAKE_UNIFORM_MAX_B = 9999         # CMake ACC_NOISE=UNIFORM<B>: B written with 1 to 4 digits
+
+
+def cmake_noise_name(s2: float) -> str | None:
+    """The CMake ACC_NOISE name of noise variance s2 (None: no CMake noise has it): TERNARY (0.5), then CBD<eta> with
+    eta = 2 s2 in 1..1024 (variance eta/2), then UNIFORM<B> with B(B+1)/3 = s2, B in 1..9999 (values -B..B).  This order
+    keeps every earlier line (CBD4 over UNIFORM2 at s2 = 2), so a UNIFORM name appears only where no CBD has the
+    variance: B = 1 mod 3 (UNIFORM1, UNIFORM4, UNIFORM10 = 110/3, ...) or s2 > 512 (R4-4 part two)."""
+    if s2 == 0.5:
+        return "TERNARY"
+    if not math.isfinite(s2) or s2 <= 0:
+        return None
+    eta = 2 * s2
+    if eta == int(eta) and 1 <= eta <= CMAKE_CBD_MAX_ETA:
+        return f"CBD{int(eta)}"
+    b = int((math.sqrt(1 + 12 * s2) - 1) / 2)    # the B with B(B+1)/3 nearest below s2, then its neighbours
+    for bb in (b - 1, b, b + 1):
+        if 1 <= bb <= CMAKE_UNIFORM_MAX_B and bb * (bb + 1) / 3 == s2:
+            return f"UNIFORM{bb}"
+    return None
 
 
 def cmake_args(pr: Params, *, uniform: bool = False, two_key: bool = False, claim=None, target: float = -64.0,
-               sigma_e=None, fixed_sigma=None) -> list[str]:
+               sigma_e=None, fixed_sigma=None, kappa: float = 1.0, qsigma_bits: int = 0) -> list[str]:
     """CMake arguments of a configuration (the documented command lines of spec S4 3.M): PARAM, the accumulator
     preset (ACC_PARAM; ACC_Q / ACC_NOISE when no preset fits), ENABLE_P2, MSG_BITS, HAMMING / L_POS when not the
     config's, ACC_WIDTHS / AUT_WIDTHS when not the preset's, two keys (TWO_KEY, P_FAIL_CLAIM: sigma_e at claim - 2;
     TWO_KEY_SIGMA when the target is not claim - 2), the external KS (KS_QBITS; KS_BQ / KS_DROP unless the default
-    gadget), P2_SCHEDULE (not for uniform rows), SELECTED_FUNC=BOOTSTRAP."""
+    gadget), P2_SCHEDULE (not for uniform rows), SELECTED_FUNC=BOOTSTRAP.
+    R4-4 part two: the preset is looked up among the P1 candidates (exact (Q, s2)), then the 4b candidates
+    (P4B_CANDIDATES) by s2: ACC_PARAM=VAR<s2>, with ACC_Q=<Q> when Q is not the candidate's (CMake keeps the preset's
+    noise and widths and takes that Q); other noise variances get the CMake name of cmake_noise_name() with ACC_Q.
+    kappa != 1 adds LUT_KAPPA (lookup tables, msg_bits >= 2) and qsigma_bits = b adds TWO_KEY_QSIGMA_BITS=b (two keys
+    only, as CMake), both after the two-key arguments."""
+    if qsigma_bits and not two_key:
+        raise InputError(f"TWO_KEY_QSIGMA_BITS={qsigma_bits} is the floor of sigma_e of the F -> f_s switch: it needs two "
+                         "keys (CMake TWO_KEY=ON)")
     n = pr.n
     base = PAPER_BASE[n]
     args = [f"-DPARAM=CONFIG_AMORTIZED_{n}"]
     preset = next((c for c in P1_CANDIDATES if c.Q == pr.Q and c.s2 == pr.s2), None)
+    p4b = next((c for c in P4B_CANDIDATES if c.s2 == pr.s2), None)
     if preset is not None and preset.s2 != 0.5:
         args.append(f"-DACC_PARAM=VAR{preset.s2:g}")
         acc_w, aut_w = preset.widths, preset.widths
     elif preset is not None:                # the paper set: Q = 925,697, ternary
         acc_w, aut_w = uniform_widths(Q_PAPER, ACC_BASE_PAPER), uniform_widths(Q_PAPER, base["aut_base"])
+    elif p4b is not None:                   # R4-4 4b: the preset's noise CBD(2 s2); its Q unless the row's differs
+        args.append(f"-DACC_PARAM=VAR{p4b.s2:g}")
+        if pr.Q != p4b.Q:
+            args.append(f"-DACC_Q={pr.Q}")
+        acc_w, aut_w = p4b.widths, p4b.widths
     else:
-        nz = next((name for name, v in _NOISE_ARGS if v == pr.s2), None)
+        nz = cmake_noise_name(pr.s2)
         args += [f"-DACC_Q={pr.Q}", f"-DACC_NOISE={nz}" if nz else f"-DACC_NOISE=?(s2={pr.s2:g}: no CMake noise)"]
         acc_w, aut_w = (), ()
     args.append("-DENABLE_P2=ON")
@@ -1961,6 +1995,10 @@ def cmake_args(pr: Params, *, uniform: bool = False, two_key: bool = False, clai
             args.append(f"-DTWO_KEY_SIGMA={math.floor(sigma_e * 100) / 100:.2f}")
     elif claim is not None:
         args.append(f"-DP_FAIL_CLAIM={claim}")
+    if kappa != 1 and pr.msg_bits >= 2:
+        args.append(f"-DLUT_KAPPA={kappa:g}")
+    if qsigma_bits:
+        args.append(f"-DTWO_KEY_QSIGMA_BITS={qsigma_bits}")
     if pr.ks_qbits:
         args.append(f"-DKS_QBITS={pr.ks_qbits}")
         if (pr.Bq, pr.drop_q) != raised_gadget(pr.ks_qbits):
@@ -4470,7 +4508,8 @@ def cmd_schedule(a) -> int:
             return None if t is None else dict(
                 schedule=schedule_text(t["layers"], p.Q), acc_widths=list(t["p"].acc_widths),
                 ks=dict(B=t["p"].Bq, l=t["p"].l_q, drop=t["p"].drop_q), log2_pfail=t["log2_pfail"], cost_us=t["cost"],
-                ksk_bytes=ksk_bytes(t["p"]), bsk_bytes=bsk_bytes(t["p"], "p2"), cmake=cmake_args(t["p"], uniform=True))
+                ksk_bytes=ksk_bytes(t["p"]), bsk_bytes=bsk_bytes(t["p"], "p2"),
+                cmake=cmake_args(t["p"], uniform=True, kappa=a.kappa))
         json.dump(dict(params=_without(asdict(p), SCHEDULE_PARAM_KEYS + ("Bq", "drop_q", "tk_sigma", "ks_qbits")),
                        target=target, claim=a.claim, margin=a.margin if a.claim is not None else None, kappa=a.kappa,
                        two_key=two_key, sigma_floor=floor if two_key else None, ks_qbits=a.ks_qbits or 0,
@@ -4787,7 +4826,59 @@ def selftest_r4_4(expect) -> None:
 
 def selftest_r4_4b(expect) -> None:
     """R4-4 part two checks of selftest (spec S5b 5.5), with the frozen design-era costs (SELFTEST_DESIGN_COSTS): the
-    engine's sigma_e max of uniform rows with a 1-bit tail (R11)."""
+    rows' CMake lines (4b presets, noise names, LUT_KAPPA, TWO_KEY_QSIGMA_BITS) and the engine's sigma_e max of uniform
+    rows with a 1-bit tail (R11)."""
+    def refused(fn, *words):
+        try:
+            fn()
+        except ValueError as e:     # InputError included
+            return all(w in str(e) for w in words)
+        return False
+    D = (SELFTEST_DESIGN_COSTS,)
+    # 7. cmake_args: the 4b presets by s2 (ACC_PARAM=VAR<s2>, ACC_Q when the row's Q is not the candidate's), the CMake
+    # noise names (TERNARY, then CBD<eta>, then UNIFORM<B>: every earlier line unchanged), LUT_KAPPA and the floor
+    p64 = replace(p1_params(2048, 64.0), msg_bits=3)
+    rows = [search_schedules(replace(p64, Q=Q), -102.0, cost_sets=D, ks_qbits=26, two_key=True, claim=-100, top=1)[0]
+            for Q in (203_274_241, 209_651_713)]
+    tail = ["-DENABLE_P2=ON", "-DMSG_BITS=3", "-DTWO_KEY=ON", "-DP_FAIL_CLAIM=-100", "-DKS_QBITS=26", "-DKS_BQ=64",
+            "-DKS_DROP=8", "-DP2_SCHEDULE=2/A5,3/A4,3/A4", "-DSELECTED_FUNC=BOOTSTRAP"]
+    want = [["-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_PARAM=VAR64"] + tail,
+            ["-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_PARAM=VAR64", "-DACC_Q=209651713"] + tail]
+    rk = search_schedules(replace(p1_params(2048, 8.0), msg_bits=2), -100.0, cost_sets=D, kappa=2.0, top=1)[0]
+    p23 = replace(p1_params(8192, 8.0), h=23)
+    rc = search_schedules(p23, -102.0, cost_sets=D, ks_qbits=27, two_key=True, claim=-100, qsigma_bits=15,
+                          sigma_floor=two_key_sigma_floor(p23.q, 15), top=1)[0]
+    f = replace(p64, s2=48.0)
+    fn = ["-DACC_WIDTHS=7,7,7,7", "-DAUT_WIDTHS=7,7,7,7", "-DSELECTED_FUNC=BOOTSTRAP"]
+    names = {s2: cmake_noise_name(s2) for s2 in (0.5, 2 / 3, 2.0, 20 / 3, 8.0, 30.0, 48.0, 110 / 3, 602.0, 513.0)}
+    ok_names = (all(cmake_noise_name(e / 2) == f"CBD{e}" for e in range(2, 1025))
+                and all(cmake_noise_name(b * (b + 1) / 3) == (f"CBD{b * (b + 1) * 2 // 3}" if b * (b + 1) % 3 == 0
+                                                             and b * (b + 1) * 2 // 3 <= 1024 else f"UNIFORM{b}")
+                        for b in range(1, 10000)))
+    expect([r["cmake"] for r in rows] == want
+           and " ".join(rk["cmake"]) == "-DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 "
+                                        "-DLUT_KAPPA=2 -DKS_BQ=2 -DKS_DROP=4 -DP2_SCHEDULE=2/A5,3/A5,3/A6 "
+                                        "-DSELECTED_FUNC=BOOTSTRAP"
+           and " ".join(rc["cmake"]) == "-DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DHAMMING=23 "
+                                        "-DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DTWO_KEY_QSIGMA_BITS=15 -DKS_QBITS=27 "
+                                        "-DP2_SCHEDULE=2/A4,3/A4,3/A4,3/A4 -DSELECTED_FUNC=BOOTSTRAP"
+           and cmake_args(f) == ["-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_Q=203274241", "-DACC_NOISE=CBD96",
+                                 "-DENABLE_P2=ON", "-DMSG_BITS=3"] + fn
+           and cmake_args(replace(f, s2=110 / 3)) == ["-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_Q=203274241",
+                                                      "-DACC_NOISE=UNIFORM10", "-DENABLE_P2=ON", "-DMSG_BITS=3"] + fn
+           and cmake_args(replace(f, s2=64.0, acc_widths=(4,) * 7)) == [
+               "-DPARAM=CONFIG_AMORTIZED_2048", "-DACC_PARAM=VAR64", "-DENABLE_P2=ON", "-DMSG_BITS=3",
+               "-DACC_WIDTHS=4,4,4,4,4,4,4", "-DSELECTED_FUNC=BOOTSTRAP"]
+           and names == {0.5: "TERNARY", 2 / 3: "UNIFORM1", 2.0: "CBD4", 20 / 3: "UNIFORM4", 8.0: "CBD16", 30.0: "CBD60",
+                         48.0: "CBD96", 110 / 3: "UNIFORM10", 602.0: "UNIFORM42", 513.0: None}
+           and ok_names
+           and refused(lambda: cmake_args(p64, qsigma_bits=15), "TWO_KEY_QSIGMA_BITS=15", "two keys"),
+           "R4-4 part two cmake_args: the n=2048 Phase-B 3-bit row (design costs) -> -DACC_PARAM=VAR64 ... "
+           "-DP2_SCHEDULE=2/A5,3/A4,3/A4 (spec S5b 5.3.2), at Q = 209,651,713 -DACC_PARAM=VAR64 -DACC_Q=209651713; "
+           "-DLUT_KAPPA=2 (kappa 2, 2-bit 2^-100); -DTWO_KEY_QSIGMA_BITS=15 after the two-key arguments (C8192's line); "
+           "s2 = 48 -> -DACC_Q -DACC_NOISE=CBD96, 110/3 -> UNIFORM10; CMake noise names TERNARY, CBD<eta> (eta 1..1024), "
+           "UNIFORM<B> (B 1..9999) only where no CBD has the variance (30 -> CBD60, 602 -> UNIFORM42, 513 none); the "
+           "floor without two keys refused")
     # 8. R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail, as its p_fail and the C++ model do;
     # n=8192 Phase A 4-bit 2^-94 (E7 x5 + 1/E7, (32,4,7) at 2^27): 16.896 (17.3687 before), the sigma_e of S5a's
     # R2c report [M-prev]; schedule rows are unchanged (the schedule path counts the tail itself)
