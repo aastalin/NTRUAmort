@@ -1331,11 +1331,20 @@ kern::SingleExtra single_extra(const uint64_t* add, const uint64_t* mul_a)
     return mul_a ? kern::SingleExtra::MUL : add ? kern::SingleExtra::ADD : kern::SingleExtra::NONE;
 }
 
-// the blocked single step of an external product for a gadget of L digits under the MAC plan m, or null (the reference
-// body): ep_ntt's contract allows an addend and an extra product together (no caller passes both), the blocks take one
-const kern::MacStep* blocked_step(const kern::MacPlan& m, const uint64_t* add, const uint64_t* mul_a, size_t L)
+// R4-3: the single blocks (and S3b's P2 blocks) take exact gadgets only: their operand rows start with the source (P0-A
+// folding); an approximate gadget's rows are all digit rows, which the reference path takes (mac_operands)
+bool exact_gadget(const helper::Gadget& g)
 {
-    return (add && mul_a) ? nullptr : m.single(single_extra(add, mul_a), L);
+    return g.kind==helper::Gadget::EXACT && g.drop==0;
+}
+
+// the blocked single step of an external product with the gadget g under the MAC plan m, or null (the reference body):
+// ep_ntt's contract allows an addend and an extra product together (no caller passes both), the blocks take one.
+// R4-3 (spec S4 3.E; recheck A2): exact gadgets only (an approximate one runs the reference path; S4b may add blocks)
+const kern::MacStep* blocked_step(const kern::MacPlan& m, const helper::Gadget& g, const uint64_t* add, const uint64_t* mul_a)
+{
+    if( !exact_gadget(g) ) return nullptr;
+    return (add && mul_a) ? nullptr : m.single(single_extra(add, mul_a), g.L);
 }
 
 // the entry of a blocked single step for S sources of L digits (the plan made sure it exists)
@@ -1385,8 +1394,9 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
     ++ep_count;
 #endif
     const size_t L = g.L;
-    // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode)
-    if( const kern::MacStep* st = blocked_step(kplan.mac, add, mul_a, L) ) {
+    // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode);
+    // R4-3: exact gadgets only
+    if( const kern::MacStep* st = blocked_step(kplan.mac, g, add, mul_a) ) {
         if( L==0 || w.dig.size()<g.fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
             throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                      + " digits (size them with prepare_ws())");
@@ -1403,9 +1413,10 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
         if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
-        size_t t = 0;
-        a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
-        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        // R4-3: the operand rows of g (mac_operands: an exact gadget's d_hat and digit rows 1..L-1 with the folded key, as
+        // before; an approximate gadget's L kept digit rows with the unfolded key), then the extra product
+        size_t t = mac_operands(d_hat, g, w.dig.data(), a);
+        for( size_t j=0; j<t; j++ ) b[j] = key[j].get_ntt_data();
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, red_Q);
@@ -1423,7 +1434,7 @@ void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, Thre
 #endif
     const size_t L = g.L;
     if( ring.mac ) {
-        if( const kern::MacStep* st = blocked_step(*ring.mac, add, mul_a, L) ) {
+        if( const kern::MacStep* st = blocked_step(*ring.mac, g, add, mul_a) ) {   // R4-3: exact gadgets only
             decompose_ring(ring, g, w, d_hat, w.dig.data(), st->fwd);
             PROF_SEG(prof::SEG_MAC);
             PROF_COUNT_MAC(ring.Q, L + (mul_a ? 1 : 0));   // the extra X^a * ACC term of the sign step included
@@ -1437,9 +1448,9 @@ void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, Thre
         if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
-        size_t t = 0;
-        a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
-        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        // R4-3: the operand rows of g (mac_operands, as ep_ntt), then the extra product
+        size_t t = mac_operands(d_hat, g, w.dig.data(), a);
+        for( size_t j=0; j<t; j++ ) b[j] = key[j].get_ntt_data();
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(ring.Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, ring.red);
@@ -1461,7 +1472,8 @@ void AmortizedScheme::sign_rotate_ntt(const AccRing& ring, BootContext& ctx, uin
     const std::string sign = kern::ref_refusal(ring.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
     if( !sign.empty() ) throw std::runtime_error("sign_rotate_ntt: " + sign);
     prepare_ws(ctx, ring.g);
-    if( const kern::MacStep* st = ring.blocked(kern::MacLayer::SINGLE_MUL, ring.g->L) ) {
+    // R4-3: single blocks for an exact gadget only (blocked_step's rule; the P0 sign step's gadget is gadget_Q)
+    if( const kern::MacStep* st = exact_gadget(*ring.g) ? ring.blocked(kern::MacLayer::SINGLE_MUL, ring.g->L) : nullptr ) {
         if( bsk.size()<ring.g->L ) throw std::runtime_error("sign_rotate_ntt: the key has fewer rows than the gadget has digits");
         const LayerBlocks lb = single_blocks(*st, kern::SingleExtra::MUL, ring.g->L);
         prepare_blk(ctx, ring.g->fwd());
@@ -1591,6 +1603,9 @@ void AmortizedScheme::mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf
 // region per layer (row ranges of par::run_rows).
 // R4-2b: at a ring (the scheme's acc_ring(): exactly the checks and calls of before), with single blocks of up to S
 // rows where the ring's plan runs the CMux steps (and, for the rows j < rot, the ksk_aut steps) blocked.
+// R4-3 (spec S4 3.E; recheck A2): the P2 tail runs at its layer's ring (its gadget, possibly approximate: then the CMux
+// steps run the reference path); the blocked path needs exact gadgets (the CMux step's and the ksk_aut step's, which
+// is always the preset's gadget_aut: critique F4).
 void AmortizedScheme::cmux_layer_ntt(const AccRing& ring, BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
 {
@@ -1602,8 +1617,8 @@ void AmortizedScheme::cmux_layer_ntt(const AccRing& ring, BootContext& ctx, cons
     }
     prepare_ws(ctx, ring.g);
     if( rot ) prepare_ws(ctx, &ga);
-    const kern::MacStep* sa = ring.blocked(kern::MacLayer::SINGLE_ADD, ring.g->L);
-    const kern::MacStep* sn = rot ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
+    const kern::MacStep* sa = exact_gadget(*ring.g) ? ring.blocked(kern::MacLayer::SINGLE_ADD, ring.g->L) : nullptr;
+    const kern::MacStep* sn = rot && exact_gadget(ga) ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
     if( sa && (!rot || sn) ) {
         if( bsk.size()<ring.g->L || (rot && ksk.size()<ga.L) ) {
             throw std::runtime_error("cmux_layer_ntt: a key has fewer rows than its gadget has digits");

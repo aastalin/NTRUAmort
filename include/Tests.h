@@ -4637,6 +4637,79 @@ inline void test_approx_decomposition(const AmortizedScheme& scheme)
           "copies with shift[0] != W or a base");
 }
 
+// T2 [approx] (spec S4 4.1, 3.E): ep_ntt with an approximate gadget (A3, A4, A5 at the build's Q; the key unfolded: every
+// kept digit is an operand row) against a coefficient-domain reference: the kept digits of INTT(d_hat) by
+// gadget_decompose_raw (j0 = 0), their NTT (HEXL), the products with the key's rows and the sum mod Q in 128 bits, plus
+// the addend (a CMux step) or the extra product (the sign step); 20 inputs per gadget, bit-exact, under hexl and every back
+// end with blocks (rebind_kernels_for_test on a scheme without keys, as [kern-layer] (5)): an approximate gadget takes no
+// single block in S4a (blocked_step's exact-gadget rule), so the reference path runs under every plan, with the plan's
+// NTT engine for the decomposition.
+inline void test_approx_ep(AmortizedScheme& scheme)
+{
+    printf("  [approx] T2: ep_ntt with an approximate gadget == the coefficient-domain reference (decompose, NTT, multiply, sum mod Q)\n");
+    const kern::Caps caps = klt::hw_caps();
+    std::vector<kern::Backend> bs = { kern::Backend::HEXL };
+    for( kern::Backend b : klt::block_backends(caps) ) bs.push_back(b);
+    auto& engine = scheme.get_engine_Q();
+    AmortizedScheme t;   // no keys: its plan is rebound per back end; ep_ntt takes the key and the gadget as arguments
+    std::mt19937_64 gen(0x5432a7);
+    constexpr int kInputs = 20;
+    std::string names;
+    for( kern::Backend b : bs ) { names += names.empty() ? "" : ", "; names += kern::name(b); }
+    char msg[512];
+    for( size_t Lt : { size_t(3), size_t(4), size_t(5) } ) {
+        const helper::Gadget g = helper::gadget_tag('A', Lt, Q);
+        const size_t R = g.rows();
+        const std::vector<Poly> key = random_ntt_rows(R, gen);
+        // the inputs (d_hat, addend, extra product's rows) and the reference outputs: the kept digits of INTT(d_hat) (HEXL),
+        // their NTT (HEXL), the products with the key's rows, the extra term, summed in 128 bits and reduced once
+        std::vector<std::vector<uint64_t>> d_hat(kInputs), add(kInputs), xa(kInputs), xb(kInputs), expect(kInputs);
+        std::vector<uint64_t> coeff(N), tmp(N), raw(R*N), out(N);
+        for( int i=0; i<kInputs; i++ ) {
+            for( auto* v : { &d_hat[i], &add[i], &xa[i], &xb[i] } ) { v->resize(N); for( auto& x : *v ) x = gen() % Q; }
+            const int form = i % 3;   // 0: no extra term, 1: an addend (CMux), 2: an extra product (sign step)
+            engine.ComputeInverse(coeff.data(), d_hat[i].data(), 1, 1);
+            helper::gadget_decompose_raw(raw.data(), coeff.data(), N, Q, g, 0, tmp.data());
+            for( size_t j=0; j<R; j++ ) engine.ComputeForward(raw.data() + j*N, raw.data() + j*N, 1, 1);
+            expect[i].resize(N);
+            for( size_t k=0; k<N; k++ ) {
+                unsigned __int128 sum = 0;
+                for( size_t j=0; j<R; j++ ) sum += static_cast<unsigned __int128>(raw[j*N + k])*key[j].get_ntt_data()[k];
+                if( form==1 ) sum += add[i][k];
+                if( form==2 ) sum += static_cast<unsigned __int128>(xa[i][k])*xb[i][k];
+                expect[i][k] = static_cast<uint64_t>(sum % Q);
+            }
+        }
+        bool ok = true;
+        std::string bad;
+        size_t runs = 0;
+        for( kern::Backend b : bs ) {
+            t.rebind_kernels_for_test(b, &caps);
+            for( int i=0; i<kInputs; i++ ) {
+                const int form = i % 3;
+                std::fill(out.begin(), out.end(), 0);
+                t.ep_ntt(out.data(), d_hat[i].data(), key, g, form==1 ? add[i].data() : nullptr, form==2 ? xa[i].data() : nullptr,
+                         form==2 ? xb[i].data() : nullptr);
+                runs++;
+                if( out!=expect[i] ) {
+                    ok = false;
+                    if( bad.empty() ) {
+                        char where[128];
+                        snprintf(where, sizeof(where), " (first difference: %s, input %d)", kern::name(b), i);
+                        bad = where;
+                    }
+                }
+            }
+        }
+        t.rebind_kernels_for_test(kern::Backend::HEXL, &caps);
+        snprintf(msg, sizeof(msg), "A%zu %s (%zu rows, %zu forward NTTs per source): %d inputs (none / addend / extra product), %zu runs "
+                 "under %s: ep_ntt == the coefficient-domain reference%s", Lt, helper::gadget_str(g).c_str(), R, g.fwd(), kInputs, runs,
+                 names.c_str(), bad.c_str());
+        check(ok, msg);
+    }
+}
+
+
 // Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
 // those groups; without it every group runs.
 inline int run_all()
@@ -4673,7 +4746,7 @@ inline int run_all()
         { "kern-boot", [&]{ test_kern_boot(); } },
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
-        { "approx", [&]{ test_approx_decomposition(scheme); } },   // R4-3, after the existing groups (their key draws stay)
+        { "approx", [&]{ test_approx_decomposition(scheme); test_approx_ep(scheme); } },   // R4-3, after the existing groups (their key draws stay)
     };
 
     auto lower = [](std::string t) {
