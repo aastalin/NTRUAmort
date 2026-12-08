@@ -1489,10 +1489,14 @@ void record_ext_ks_pipeline(AmortizedScheme& scheme, size_t trial)
 // [0.85, 1.05] (expected 0.95-0.99: the digit model is conservative by 1-5 % in sigma per layer, design_stacka 4.1).
 // It only reads the accumulators that finalize_ntt() then switches: it draws no random number and writes nothing the
 // trials read, so FAILURE_HASH and every other statistic stay as they were. P2 builds (the trial's bootstrap is
-// blind_rotate_p2 + this + finalize_ntt, the calls bootstrapping() makes).
+// blind_rotate_p2 + this + finalize_ntt, the calls bootstrapping() makes). A LUT chain records the probe after its
+// misread split (failure_test_lut) and leaves the misread slots out, as every other statistic (R4-4): such a slot's
+// accumulator holds another table entry, so its error is whole table steps Q/(2p) and measures the table, not the noise.
 Probe& blind_rotation_probe() { return get_probe("blind rotation", "blind_rotation", "sqrt(bracket)", 0.85, 1.05); }
 
-void record_blind_rotation(AmortizedScheme& scheme, const uint64_t* acc, const Poly& expected, uint64_t p, uint64_t offset)
+// The [blind rotation] error of every slot k < n, in slot order (the probe's samples of one trial)
+std::vector<int64_t> blind_rotation_errors(AmortizedScheme& scheme, const uint64_t* acc, const Poly& expected, uint64_t p,
+                                           uint64_t offset)
 {
     const int64_t QQ = static_cast<int64_t>(Q);
     const Poly& fa = scheme.get_acc_sk();
@@ -1515,7 +1519,12 @@ void record_blind_rotation(AmortizedScheme& scheme, const uint64_t* acc, const P
         if( e>QQ/2 ) e -= QQ;
         errs[k] = e;
     }
-    blind_rotation_probe().record(errs);
+    return errs;
+}
+
+void record_blind_rotation(AmortizedScheme& scheme, const uint64_t* acc, const Poly& expected, uint64_t p, uint64_t offset)
+{
+    blind_rotation_probe().record(blind_rotation_errors(scheme, acc, expected, p, offset));
 }
 
 // R4-3: the bootstrap of a NAND trial (expected: the NAND output bits). P2 builds run it as blind_rotate_p2, the [blind
@@ -1833,17 +1842,21 @@ bool print_poisson_verdict(size_t count, double lambda)
 }
 
 // R4-3: the bootstrap of a LUT trial (expected: the table's values of the slots' messages). P2 builds run it as
-// blind_rotate_p2 (with bootstrapping_lut's check of the table), the [blind rotation] probe and finalize_ntt with the
-// table's offset: bootstrapping_lut()'s own calls, so the output is bit-identical; other builds call bootstrapping_lut()
-Poly lut_bootstrap(AmortizedScheme& scheme, Poly& ct, const AmortizedScheme::Lut& lut, const Poly& expected)
+// blind_rotate_p2 (with bootstrapping_lut's check of the table), the [blind rotation] errors of the n slots (returned in
+// br_errs: failure_test_lut records them after its misread split) and finalize_ntt with the table's offset:
+// bootstrapping_lut()'s own calls, so the output is bit-identical; other builds call bootstrapping_lut() and return
+// br_errs empty
+Poly lut_bootstrap(AmortizedScheme& scheme, Poly& ct, const AmortizedScheme::Lut& lut, const Poly& expected,
+                   std::vector<int64_t>& br_errs)
 {
 #if defined(BLIND_ROTATION_P2)
     BootContext& ctx = scheme.context();
     const uint64_t* acc = scheme.blind_rotate_p2(ctx, ct, lut);
-    record_blind_rotation(scheme, acc, expected, lut.p, lut.offset);
+    br_errs = blind_rotation_errors(scheme, acc, expected, lut.p, lut.offset);
     return scheme.finalize_ntt(ctx, acc, lut.offset);
 #else
     (void)expected;
+    br_errs.clear();
     return scheme.bootstrapping_lut(ct, lut);
 #endif
 }
@@ -1943,13 +1956,15 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
         const auto lut = scheme.make_lut(random_lut_table(p, true));
         record_two_key_noise(scheme, ct);
         for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
-        Poly bs = lut_bootstrap(scheme, ct, lut, gt);   // R4-3: P2 builds record [blind rotation] on the way
+        std::vector<int64_t> br_errs;   // R4-3: the [blind rotation] errors of the n slots (P2 builds; else empty)
+        Poly bs = lut_bootstrap(scheme, ct, lut, gt, br_errs);
         failure_hash.add(bs);
 
         auto err_bs = lut_noise(scheme, bs, gt, p);
         // R4-4: a wrong output with |e| >= 1.5 q/(4p) is a misread input (the bootstrap read this trial's chained
         // input as another message, so the output encrypts another table entry and e measures the table, not the
-        // noise): it is counted apart and kept out of the statistics. A trial without a misread records err_bs
+        // noise): it is counted apart and kept out of the statistics, the [blind rotation] probe included (its
+        // accumulator holds the other entry). A trial without a misread records err_bs and the probe's errors
         // exactly as before (same samples, same order).
         auto dec = scheme.decrypt_msg(bs, p);
         size_t wrong = 0, misread = 0;
@@ -1959,14 +1974,20 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
             if( std::abs(static_cast<double>(err_bs[j])) >= misread_at ) ++misread;
         }
         if( misread ) {
-            std::vector<int64_t> kept;
+            std::vector<int64_t> kept, kept_br;   // the probe's errors leave with the same slots
             kept.reserve(n - misread);
+            kept_br.reserve(br_errs.size());
             for( size_t j=0; j<n; j++ ) {
                 if( dec[j]!=gt[j] && std::abs(static_cast<double>(err_bs[j])) >= misread_at ) continue;
                 kept.push_back(err_bs[j]);
+                if( j<br_errs.size() ) kept_br.push_back(br_errs[j]);
             }
             err_bs.swap(kept);
+            br_errs.swap(kept_br);
         }
+#if defined(BLIND_ROTATION_P2)
+        blind_rotation_probe().record(br_errs);   // R4-3; still before [ext KS] (record_ext_ks_pipeline): same probe order
+#endif
         stats_bootstrap.record_vector(err_bs);
         key_stats.record_vector(err_bs);
         for( auto e:err_bs ) stats_bootstrap.track_failure(e, threshold);
