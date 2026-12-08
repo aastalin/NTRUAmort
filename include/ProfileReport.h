@@ -83,12 +83,14 @@ inline void bench_acc_ntt(const kern::AccNtt& e, size_t iters, double& fwd_us, d
 // library TU, so that the reference is the code the reference bodies run): one line per block kind, us per
 // source, the reference and every block set this CPU runs. NOT the bootstrap's cost (one block's rows and keys
 // stay in L1/L2; in the bootstrap the accumulator rows are cold and the keys stream): docs/IMPROVEMENTS.md R4-2
-// part b has the in-situ factors.
+// part b has the in-situ factors. R4-3b: one more line, the K = 8 (S = 8) scatter block of an approximate gadget
+// (hot as well; the in-situ K = 8 factor is S4b's gate's).
 inline void print_block_bench(uint64_t Q, size_t D) {
     const std::vector<kern::BlockBenchRow> rows = kern::bench_blocks(Q, D);
     if( rows.empty() ) return;
-    printf("  kernel MAC blocks, hot micro-benchmark (one block's rows and keys in L1/L2; not the in-situ cost), K=4, S=%u, D=%zu, "
-           "Q=%lu, us per source; the reference is helper.h as the reference bodies call it:\n", kern::kBlockS, D, static_cast<unsigned long>(Q));
+    printf("  kernel MAC blocks, hot micro-benchmark (one block's rows and keys in L1/L2; not the in-situ cost), K=4, S=%u, D=%zu "
+           "(the K=8 row: S=%u, D-1 digit rows of an approximate gadget), Q=%lu, us per source; the reference is helper.h as the "
+           "reference bodies call it:\n", kern::kBlockS, D, kern::kBlockS8, static_cast<unsigned long>(Q));
     for( const kern::BlockBenchRow& r : rows ) {
         printf("    %-34s reference %.3f", r.label.c_str(), r.ref_us);
         for( const auto& [name, us] : r.sets ) printf(" | %s %.3f (x%.2f)", name.c_str(), us, us/r.ref_us);

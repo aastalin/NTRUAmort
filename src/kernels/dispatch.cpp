@@ -663,24 +663,38 @@ Fn entry_or_throw(Fn f, const BlockSet& b, const std::string& what)
     return f;
 }
 
-}  // namespace
-
-ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D)
+// the K slot of the scatter and split tables (abi.h kKSlots): K = 4 slot 0, K = 8 slot 1 (R4-3b)
+unsigned k_slot(size_t K, const char* kind)
 {
-    if( K!=4 ) throw std::invalid_argument("scatter block: K = " + std::to_string(K) + " (the table holds K = 4)");
-    check_block_d(D);
-    const unsigned mi = mode_index(mode);
-    return entry_or_throw(b.scatter[0][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
-                          std::string("K=4 ") + name(ka) + (derived ? " derived " : " stored ") + mode_name(mode) + " scatter");
+    if( K==4 ) return 0;
+    if( K==8 ) return 1;
+    throw std::invalid_argument(std::string(kind) + " block: K = " + std::to_string(K) + " (the table holds K = 4 and K = 8)");
 }
 
-SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D)
+std::string entry_name(size_t K, bool exact, KeyAccess ka, bool derived, unsigned mode, const char* kind)
 {
-    if( K!=4 ) throw std::invalid_argument("split block: K = " + std::to_string(K) + " (the table holds K = 4)");
+    return "K=" + std::to_string(K) + (exact ? " exact " : " approximate ") + name(ka) + (derived ? " derived " : " stored ")
+         + mode_name(mode) + " " + kind;
+}
+
+}  // namespace
+
+ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D, bool exact)
+{
+    const unsigned ks = k_slot(K, "scatter");
     check_block_d(D);
     const unsigned mi = mode_index(mode);
-    return entry_or_throw(b.split[0][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
-                          std::string("K=4 ") + name(ka) + (derived ? " derived " : " stored ") + mode_name(mode) + " split");
+    return entry_or_throw(b.scatter[ks][exact ? 0 : 1][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
+                          entry_name(K, exact, ka, derived, mode, "scatter"));
+}
+
+SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D, bool exact)
+{
+    const unsigned ks = k_slot(K, "split");
+    check_block_d(D);
+    const unsigned mi = mode_index(mode);
+    return entry_or_throw(b.split[ks][exact ? 0 : 1][static_cast<unsigned>(ka)][derived ? 1 : 0][mi][d_slot(D)], b,
+                          entry_name(K, exact, ka, derived, mode, "split"));
 }
 
 SingleFn single_fn(const BlockSet& b, KeyAccess ka, SingleExtra e, size_t S, size_t D)
@@ -693,7 +707,7 @@ SingleFn single_fn(const BlockSet& b, KeyAccess ka, SingleExtra e, size_t S, siz
 
 uint64_t block_kc(uint64_t Q, const BlockShape& b)
 {
-    if( b.kind!=BlockKind::SCATTER || !b.derived ) return 0;
+    if( b.kind!=BlockKind::SCATTER || !b.derived || !b.exact ) return 0;
     const u128 kc = bounds::derived_kc(b.K, b.D, Q, std::max<uint64_t>(b.A, 1));
     if( kc>~uint64_t(0) ) throw std::overflow_error("block_kc: (K-1) D A Q^2 = " + num(kc) + " does not fit 64 bits");
     return static_cast<uint64_t>(kc);
@@ -715,11 +729,18 @@ std::vector<Verdict> block_verdicts(MacArith a, unsigned sum_bits, uint64_t Q, c
         add(std::string(name(a)) + " operands", "A Q <= 2^32 with A = " + std::to_string(A) + " (A Q = " + num(u128(A)*Q) + ")",
             kb::mac_u32_operands_ok(Q, A));
     }
-    // the sums
+    // the sums. R4-3b: an approximate gadget (b.exact false) has no source row: D digit rows below A Q per
+    // source (bounds::block_src), and no derived K_0 (<g~^-1(c), g> = c - eps: the derivation needs c)
+    const bool ex = b.exact;
+    const std::string src_text = ex ? "(Q-1)^2 + (D-1)(A Q - 1)(Q-1)" : "D (A Q - 1)(Q-1)";
+    const std::string apx = ex ? "" : ", approximate gadget";
+    if( b.derived && !ex && b.kind!=BlockKind::SINGLE ) {
+        add("derived K_0", "an exact gadget (approximate: <g^-1(c), g> = c - eps, K_0 cannot be derived)", false);
+    }
     u128 out = 0;
     switch( b.kind ) {
         case BlockKind::SCATTER:
-            if( b.derived ) {
+            if( b.derived && ex ) {
                 const u128 kc = kb::derived_kc(K, D, Q, A);
                 add("derived KC", "KC = (K-1) D A Q^2 = " + num(kc) + " < 2^62, a multiple of Q at or above (K-1) (row-0 and digit products)",
                     kc<kb::pow2(62) && kb::derived_kc_covers(K, Q, D, A, kc));
@@ -727,22 +748,22 @@ std::vector<Verdict> block_verdicts(MacArith a, unsigned sum_bits, uint64_t Q, c
                 add("scatter output (derived K_0)", "Q - 1 + KC + (K-1) (row-0 and digit products) = " + num(out) + " < " + pw,
                     kb::below_bits(out, sum_bits));
             } else {
-                out = kb::scatter_sum(K, Q, D, A);
-                add("scatter output", "K ((Q-1)^2 + (D-1)(A Q - 1)(Q-1)) = " + num(out) + " < " + pw, kb::below_bits(out, sum_bits));
+                out = kb::scatter_sum(K, Q, D, A, ex);
+                add("scatter output" + apx, "K (" + src_text + ") = " + num(out) + " < " + pw, kb::below_bits(out, sum_bits));
             }
             break;
         case BlockKind::SPLIT: {
-            const u128 p = kb::block_src(Q, D, A);
-            add("split P_v", "(Q-1)^2 + (D-1)(A Q - 1)(Q-1) = " + num(p) + " < " + pw, kb::below_bits(p, sum_bits));
+            const u128 p = kb::block_src(Q, D, A, ex);
+            add("split P_v" + apx, src_text + " = " + num(p) + " < " + pw, kb::below_bits(p, sum_bits));
             out = kb::split_out_sum(K, Q);
             add("split output", "K (Q-1)^2 = " + num(out) + " < " + pw, kb::below_bits(out, sum_bits));
             break;
         }
         case BlockKind::SINGLE: {
             const int e = static_cast<int>(b.extra);
-            out = kb::single_sum(Q, D, A, e);
-            add(std::string("single output (") + name(b.extra) + ")",
-                std::string("(Q-1)^2 + (D-1)(A Q - 1)(Q-1)") + (e==1 ? " + Q - 1" : e==2 ? " + (Q-1)^2" : "") + " = " + num(out) + " < " + pw,
+            out = kb::single_sum(Q, D, A, e, ex);
+            add(std::string("single output (") + name(b.extra) + ")" + apx,
+                src_text + (e==1 ? " + Q - 1" : e==2 ? " + (Q-1)^2" : "") + " = " + num(out) + " < " + pw,
                 kb::below_bits(out, sum_bits));
             break;
         }
@@ -760,8 +781,8 @@ std::string block_refusal(MacArith a, unsigned sum_bits, uint64_t Q, const Block
     for( const Verdict& v : block_verdicts(a, sum_bits, Q, b) ) {
         if( !v.holds ) {
             return std::string(name(b.kind)) + " block (" + name(a) + ", K=" + std::to_string(b.K) + ", D=" + std::to_string(b.D)
-                 + ", A=" + std::to_string(b.A) + ") at Q = " + std::to_string(Q) + " (" + log2s(Q) + "): " + v.what + ": " + v.inequality
-                 + " fails";
+                 + ", A=" + std::to_string(b.A) + (b.exact ? "" : ", approximate") + ") at Q = " + std::to_string(Q) + " (" + log2s(Q)
+                 + "): " + v.what + ": " + v.inequality + " fails";
         }
     }
     return "";

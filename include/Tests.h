@@ -2908,7 +2908,7 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
                 A.a = a; A.panel = pan1; A.merged = panm; A.row0 = copy[p].data(); A.outs = outs;
                 A.carry_in = carry[p].data(); A.carry_out = cout; A.head = head[p].data(); A.head_out = hout; A.tail = tail[p].data();
                 A.kc = c.kc; A.D = static_cast<uint32_t>(D);
-                kern::ScatterFn f = bs.scatter[0][pa][der][kern::mode_index(mode)][slot];
+                kern::ScatterFn f = bs.scatter[0][0][pa][der][kern::mode_index(mode)][slot];
                 if( !f ) { st.bad_out++; st.bad(label + ": no entry for " + kern::mode_name(mode)); return; }
                 f(&A, &rd);
             } else {
@@ -2925,7 +2925,7 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
                 A.a = a; A.panel = pan1; A.merged = panm; A.mono_pos = mps; A.mono_neg = mns; A.row0 = copy[p].data(); A.outs = outs;
                 A.carry_in = carry[p].data(); A.carry_out = cout; A.head = head[p].data(); A.head_out = hout; A.tail = tail[p].data();
                 A.D = static_cast<uint32_t>(D);
-                kern::SplitFn f = bs.split[0][pa][der][kern::mode_index(mode)][slot];
+                kern::SplitFn f = bs.split[0][0][pa][der][kern::mode_index(mode)][slot];
                 if( !f ) { st.bad_out++; st.bad(label + ": no entry for " + kern::mode_name(mode)); return; }
                 f(&A, &rd);
                 ar.next -= 2*S*(kN + 8);   // the monomial rows are scratch
@@ -3062,8 +3062,8 @@ inline void test_kern_mac()
             const kern::BlockSet& b = *m.set;
             const int P = static_cast<int>(kern::KeyAccess::PanelU32), R = static_cast<int>(kern::KeyAccess::RowsU64);
             for( int der=0; der<2; der++ ) for( unsigned mi=0; mi<kern::kBlockModes; mi++ ) for( unsigned ds=0; ds<kern::kDSlots; ds++ ) {
-                ok &= b.scatter[0][P][der][mi][ds]!=nullptr && b.split[0][P][der][mi][ds]!=nullptr;
-                ok &= b.scatter[0][R][der][mi][ds]==nullptr && b.split[0][R][der][mi][ds]==nullptr;
+                ok &= b.scatter[0][0][P][der][mi][ds]!=nullptr && b.split[0][0][P][der][mi][ds]!=nullptr;
+                ok &= b.scatter[0][0][R][der][mi][ds]==nullptr && b.split[0][0][R][der][mi][ds]==nullptr;
                 entries += 2;
             }
             for( unsigned e=0; e<kern::kSingleExtras; e++ ) for( unsigned s=0; s<kern::kMaxBlockS; s++ ) for( unsigned ds=0; ds<kern::kDSlots; ds++ ) {
@@ -3071,7 +3071,7 @@ inline void test_kern_mac()
                 entries++;
             }
             ok &= b.sum_bits==(b.arith==kern::MacArith::SCALAR || std::string(b.name).find("DoubleMullo")!=std::string::npos ? 62u : 63u);
-            ok &= throws_with([&] { kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K = 8")
+            ok &= throws_with([&] { kern::scatter_fn(b, 16, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K = 16")
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::RowsU64, false, kern::MIDDLE, 4); }, "not instantiated")
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::LAST | kern::MIDDLE, 4); }, "block mode")
                && throws_with([&] { kern::split_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST, 4); }, "block mode")
@@ -3079,7 +3079,7 @@ inline void test_kern_mac()
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 17); }, "D = 17")
                && throws_with([&] { kern::single_fn(b, kern::KeyAccess::RowsU64, kern::SingleExtra::ADD, 5, 4); }, "S = 5")
                && throws_with([&] { kern::single_fn(b, kern::KeyAccess::PanelU32, kern::SingleExtra::ADD, 4, 4); }, "not instantiated");
-            ok &= kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST | kern::LAST_TAIL, 9)==b.scatter[0][P][1][5][kern::kDGeneric]
+            ok &= kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST | kern::LAST_TAIL, 9)==b.scatter[0][0][P][1][5][kern::kDGeneric]
                && kern::single_fn(b, kern::KeyAccess::RowsU64, kern::SingleExtra::MUL, 3, 5)==b.single[R][2][2][3];
         }
         ok &= kern::mode_index(kern::MIDDLE)==0 && kern::mode_index(kern::FIRST | kern::MIDDLE)==1 && kern::mode_index(kern::LAST)==2
@@ -3087,7 +3087,7 @@ inline void test_kern_mac()
            && kern::d_slot(1)==kern::kDGeneric && kern::d_slot(2)==0 && kern::d_slot(8)==6 && kern::d_slot(9)==kern::kDGeneric;
         check(ok, ("block tables: " + std::to_string(entries) + " entries of " + std::to_string(sets.size())
                    + " block sets present (K=4 PanelU32 scatter/split, RowsU64 single), the other key accesses null; the lookups refuse "
-                   "K=8, an absent key access, invalid modes, D outside 1..16, S outside 1..4").c_str());
+                   "K=16, an absent key access, invalid modes, D outside 1..16, S outside 1..4").c_str());
     }
 
     // KeyPanel::pack: the layout [g][v][d][8 lanes], 64-byte aligned; a word >= Q is refused and leaves the panel as it was
