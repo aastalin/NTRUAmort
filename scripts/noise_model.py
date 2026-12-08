@@ -1282,13 +1282,16 @@ def acc_drop_bits_arg(w) -> int:
 
 
 def check_schedule_k0(sched, k0_derived: bool) -> None:
-    """P2_DERIVE_K0 (K_0 derived at use) applies to exact 2-bit layers only: C++ set_p2_schedule throws otherwise."""
+    """P2_DERIVE_K0 (K_0 derived at use) applies to exact 2-bit layers only: C++ set_p2_schedule throws for any
+    approximate layer (the 1-bit tail included: Schedule::any_approx) and any 3-bit layer, as CMake refuses
+    ACC_DROP_BITS, any /A tag and any 3-bit layer with P2_DERIVE_K0."""
     if not k0_derived:
         return
     for m, s in enumerate(sched):
-        if s.k >= 2 and (s.k != 2 or not s.exact):
+        if s.k == 3 or not s.exact:
             raise InputError(f"P2_DERIVE_K0 with layer {m} ({s.k}/{s.gadget_str()}): K_0 is derived only in exact "
-                             f"2-bit layers: {_K0_REASON}")
+                             f"2-bit layers, and a P2_DERIVE_K0 build takes no approximate gadget in any layer (the "
+                             f"1-bit tail included) and no 3-bit layer: {_K0_REASON}")
 
 
 def layer_units(k: int, k0_derived: bool = False) -> float:
@@ -4508,9 +4511,13 @@ def selftest_stacka(expect) -> None:
            and not block_bounds_ok("IFMA52", Q, "scatter", 4, 21, K=8, exact=False)
            and raises(lambda: noise(sched(pq, "2/A5,3/A4,3/A5"), "p2", k0_derived=True), "P2_DERIVE_K0", "layer 0")
            and raises(lambda: macs_per_msg(sched(pq, "2,3,3"), "p2", True), "P2_DERIVE_K0", "layer 1")
+           and raises(lambda: noise(sched(p81, "2,2,2,2,2,1/A4"), "p2", k0_derived=True), "P2_DERIVE_K0", "layer 5",
+                      "1-bit tail")
+           and noise(sched(p81, "2,2,2,2,2,1"), "p2", k0_derived=True).log2_pfail < 0
            and macs_per_msg(sched(pq, "2,2,2,2"), "p2", True) == 46 * (3 * 4 * 4 + 4),
            "all-digit block bounds (approximate shapes, src = D (A Q - 1)(Q - 1)): K = 8 D = 4 TWO_Q holds, RAW (21 Q) "
-           "does not, derived refused; K_0 derived only in exact 2-bit layers (approximate / 3-bit refused)")
+           "does not, derived refused; K_0 derived only in exact 2-bit layers (approximate / 3-bit refused, an approximate "
+           "1-bit tail too, as C++ set_p2_schedule and CMake; an exact tail accepted)")
     # 6. costs per layer: the design's formula (its prototype's layer_cost), K = 8 variants, panels per layer
     def design_cost(p, sch):
         C = SELFTEST_DESIGN_COSTS
