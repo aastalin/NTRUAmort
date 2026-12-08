@@ -634,7 +634,8 @@ if(P2_DERIVE_K0 AND (NOT ACC_DROP_BITS STREQUAL "" OR P2_SCHEDULE MATCHES "/A" O
                         "instead of 8 (design_stacka 2.4)")
 endif()
 # definitions only when set: the default build keeps today's compile flags (an empty -DACC_DROP_BITS_OVERRIDE= would not
-# compile); include/Param.h falls back to "" and 0. Nothing reads them yet (the key generation of R4-3 phase 1 will).
+# compile); include/Param.h falls back to "" and 0. main.cpp's setup_p2_schedule reads them at key generation (it calls
+# AmortizedScheme::set_p2_schedule only when one of them is set).
 if(NOT P2_SCHEDULE STREQUAL "")
     add_definitions(-DP2_SCHEDULE_SPEC="${P2_SCHEDULE}")
 endif()
