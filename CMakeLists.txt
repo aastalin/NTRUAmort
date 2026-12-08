@@ -114,9 +114,12 @@ if(TWO_KEY)
     add_definitions(-DTWO_KEY)
 endif()
 if(NOT TWO_KEY_SIGMA STREQUAL "")
-    if(NOT TWO_KEY_SIGMA MATCHES "^[1-9][0-9]*([.][0-9]+)?$")
+    # R4-4 review: at most 6 digits before the point (gen_two_key_ksk() allows sigma_e <= q/64 < 10^5 anyway): a longer
+    # integer such as 18446744073709551616 would wrap in the compiler's integer literal, to 0 = "automatic"
+    if(NOT TWO_KEY_SIGMA MATCHES "^[1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?([.][0-9]+)?$")
         message(FATAL_ERROR "TWO_KEY_SIGMA must be a number >= 1 (got '${TWO_KEY_SIGMA}'): below 1 most "
-                            "switching-key noise is 0, i.e. the noiseless ratio F/f_s")
+                            "switching-key noise is 0, i.e. the noiseless ratio F/f_s; at most 6 digits before the point "
+                            "(a longer integer literal could wrap in the compiler)")
     endif()
     if(NOT TWO_KEY)
         message(WARNING "TWO_KEY_SIGMA only matters with TWO_KEY=ON")
@@ -200,8 +203,11 @@ endif()
 # predicted p_fail, its warning, the claim lines and the automatic sigma_e use kappa (design_presets 2.7)
 run_option(LUT_KAPPA "")
 if(NOT LUT_KAPPA STREQUAL "")
-    if(NOT LUT_KAPPA MATCHES "^[1-9][0-9]*([.][0-9]+)?$")
-        message(FATAL_ERROR "LUT_KAPPA must be a number >= 1, e.g. 2 or 1.5 (got '${LUT_KAPPA}')")
+    # R4-4 review: at most 6 digits before the point: a longer integer such as 18446744073709551616 would wrap in the
+    # compiler's integer literal (to kappa 0)
+    if(NOT LUT_KAPPA MATCHES "^[1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?([.][0-9]+)?$")
+        message(FATAL_ERROR "LUT_KAPPA must be a number >= 1, e.g. 2 or 1.5 (got '${LUT_KAPPA}'), with at most 6 digits before "
+                            "the point (a longer integer literal could wrap in the compiler)")
     endif()
     if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
         message(FATAL_ERROR "LUT_KAPPA applies to the amortized parameter sets")
@@ -640,6 +646,14 @@ if(SELECTED_FUNC STREQUAL "TEST" OR SELECTED_FUNC STREQUAL "REJECT_SAMPLING")
     endif()
 else()
     set(_noise_cap_applied TRUE)
+    if(_noise_var6 GREATER _noise_cap6 AND NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        # R4-4 review: the native sets take no MSG_BITS > 1 (see MSG_BITS above), so no message modulus admits a wider
+        # noise; their key f_acc = 1 + 4f' keeps the old limit (NativeScheme refuses the same at run time)
+        message(FATAL_ERROR "${_noise_from} (accumulator noise ${_noise_name}, variance ${_noise_var}) is too wide for the native "
+                            "parameter sets: their accumulator key f_acc = 1 + 4f' has variance 8 and MSG_BITS > 1 needs an "
+                            "amortized set, so the noise variance must be at most 8 (CBD<eta> with eta <= 16, UNIFORM<B> with "
+                            "B <= 4; design_presets 3.1)")
+    endif()
     if(_noise_var6 GREATER _noise_cap6)
         set(_k_min 1)
         while(_k_min LESS 10)
