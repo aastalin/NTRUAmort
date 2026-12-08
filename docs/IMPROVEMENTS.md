@@ -155,7 +155,7 @@ python3 scripts/noise_model.py twokey
 - Q、bsk 和 ksk_aut 的雜訊分佈、accumulator 和 automorphism gadget 的各位寬度，都改成參數，也都能從 cmake 覆寫。
 - 取樣器三種：三元、{−B..B} 均勻分佈（rejection sampling，沒有取模偏差）、centered binomial。只有 EncV 和 ksk_aut 用寬的雜訊；f′_Q、base scheme 的雜訊、external KSK 都維持原樣。
 - Gadget 支援混合寬度（`init_gadget_widths`）。
-- 啟動時檢查：Q、q 是質數且 ≡ 1 mod 2N／2n；雜訊變異數在 (0, 8] 之內（f_Q 的變異數是 8，金鑰不能比雜訊窄）；gadget 最多 15 位。
+- 啟動時檢查：Q、q 是質數且 ≡ 1 mod 2N／2n；雜訊變異數在 (0, 8] 之內（f_Q 的變異數是 8，金鑰不能比雜訊窄；R4-4 起上限是金鑰 f_Q = 1 + 2p f′ 的變異數 2p²，由 cmake 和 `gen_sk_key()` 檢查，`NativeScheme` 仍是 (0, 8]，見第 3 節 R4-4）；gadget 最多 15 位。
 - 順便修好原本就編不過的 `CONFIG_NATIVE_*`。
 
 參數（P1 (params)）：
@@ -537,7 +537,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 
 **每組金鑰的 band（plan 6.2 第 2 列）。** 升高 KS 的 build，FAILURE_PROBABILITY 的 sanity band 改成每組金鑰 r ∈ [0.85, 1.15]，那一行寫 `(raised key switch)`。在 q 做 key switch 的 build，每組金鑰的 band 只供參考（R4-4 審查後的決定，見下面的 T1）：那一行仍印 [0.80, 1.15] 和 yes／NO，後面加 `(informational with the key switch at q: its per-key offset is not in the model)`，紅色和判斷只看合併的 band。原因：在 q 時每把金鑰有 key switch 的偏移（base-B_q 的 digit 平均 −1/2），而且偏移隨輸出的位置變化，模型沒有這一項，所以單一金鑰的 r 可以超出任何固定的 band 而不表示模型錯：T1 的第 4 組金鑰 r = 1.18（平均 −0.34 σ）；第 4 節 `[lut]` 那一列的 260 把金鑰裡也有一把 1.16；`[ext KS]` probe 在 q 時同樣只供參考。合併的 band 是模型本身的範圍（E_out 是對金鑰和資料的變異數），仍然是判斷。只改報表；升高 KS 的 build 印的行和以前完全相同。
 
-**LUT 鏈的錯誤輸出分成兩個事件（尾端的執行要靠它）。** R4-0 的 `[LUT]` Poisson 行（第 3 節 R4-0）把鏈上所有錯誤輸出和 N·p_next（下一次 bootstrap 讀錯的機率，代入實測 RMS）比。可是讀錯的輸入（bootstrap 把鏈上的輸入讀成另一個訊息）產生的輸出加密的是 T[m′] 而不是 T[m]（隨機排列的表），它的「誤差」是 (T[m′] − T[m])·q/(2p) + e，p = 16 時約 45 個模型 σ；一次讀錯就讓 T1 的合併均方多約 1%。所以即使尾端剛好是高斯，那一行也幾乎總是 FAIL：T1／T2／T3 在設計的 r 下 P(FAIL) = 1.00／0.94／1.00，模擬 C++ 的鏈 PASS 0/40、2/16、0/16 [Mod]。設計 E1 的「12 個對 11.4 個預期」其實是 12 個輸出解密失敗對這個事件預期的 7.9 個，是巧合 [M-prev，E1 的 log]。現在：
+**LUT 鏈的錯誤輸出分成兩個事件（尾端的執行要靠它）。** R4-0 的 `[LUT]` Poisson 行（第 3 節 R4-0）把鏈上所有錯誤輸出和 N·p_next（下一次 bootstrap 讀錯的機率，代入實測 RMS）比。可是讀錯的輸入（bootstrap 把鏈上的輸入讀成另一個訊息）產生的輸出加密的是 T[m′] 而不是 T[m]（隨機排列的表），它的「誤差」是 (T[m′] − T[m])·q/(2p) + e，p = 16 時約 45 個模型 σ；一次讀錯就讓 T1 的合併均方多約 1%。所以即使尾端剛好是高斯，那一行也幾乎總是 FAIL：T1／T2／T3 在設計的 r 下 P(FAIL) = 1.00／0.94／1.00，模擬 C++ 的鏈 PASS 0/40、2/16、0/16 [Mod]。設計 E1 的「12 個對 11.4 個預期」其實是 12 個輸出解密失敗（[M]，設計階段 E1 的 log）對這個事件預期的 7.9 個（[Mod]），是巧合。現在：
 - 錯誤輸出（`dec ≠ gt`，`lut_wrong` 照舊計所有的）裡，|e| ≥ 1.5·q/(4p) 的算**讀錯的輸入**（它的輸入被讀成另一個訊息：|誤差| ≥ 2t − |e|），其餘是**輸出解密失敗**。T1 約 0.5% 的讀錯落在 1.5t 以下、約 2·10^-4 的解密失敗在它之上，都遠小於 Poisson 的起伏 [Mod]。
 - 讀錯的輸出不進入任何統計；沒有讀錯的試驗記錄的樣本和順序和以前完全相同（golden 的每一列 `fail.lut.wrong` 都是 0，所以 `BITID` 不變）。
 - 每組金鑰另外數讀「鏈上的輸入」（上一次試驗的輸出）的試驗數 c_k。
@@ -673,7 +673,13 @@ VM 上的 FAILURE_PROBABILITY，不是論文數字；這些數字檢查變異數
 | I-B16 | n=2048 VAR16 P2 L7 4-bit，宣稱 2^-94，KS (32,4,6) 在 2^26 | 加入 4c 的 commit | 0.9974（0.0012） | 0.9886–1.0054 | 2^-96.2 | 0.9999 ≤ 1.0327 | 1.001 | 0.999 | 0 | 753.0／2^-116.67／4.84 |
 | I-B32 | n=2048 VAR32 P2 L6 4-bit，同上 | 加入 4c 的 commit | 0.9958（0.0012） | 0.9874–1.0094 | 2^-96.3 | 0.9982 ≤ 1.0259 | 1.001 | 1.000 | 0 | 847.3／2^-105.62／3.54 |
 
-**審查修正之後的驗證 [M]**（最後一個 commit 的匯出）：〔最後的驗證〕
+**審查修正之後的驗證 [M]**（「Document the R4-4 measurements, review fixes and Python model」那個 commit 的 `git archive` 匯出，開發 VM，nice 19；它之後只有一個只改文件的 commit：這一段、第 3 節 P1 的一句說明和兩個數字的標記，沒有改到任何會編譯或執行的檔案）：
+- **bitid：** `scripts/bitid.sh check S3a_6acfae1.txt --full`：S3a golden 的 51 組都是 0 changed／0 missing／0 added（3,684 行相同），R4-4 的 10 組是 NO-GOLDEN、BUILD ok、EXIT 0（921 行）；這份紀錄就是 S5a 的 golden 檔。整份紀錄（61 組、4,605 行）和實作的最後一個 commit 的紀錄逐行相同，所以審查修正沒有改到任何 `BITID`／雜湊行。
+- **TEST 矩陣**（上面「測試」那 12 個 build，同樣的選項，沒有 `FIXED_SEED`）：每個 build 都 exit 0、0 失敗，項數和實作的最後一個 commit 相同：n=2048 VAR8 P2 202（434 秒）、論文參數 P0 202（460 秒）、n=4096 79（473 秒）、n=8192 79（847 秒）、VAR16 213（420 秒）、VAR32 213（420 秒）、VAR64 206（398 秒）、VAR128 213（434 秒）、two-key h = 35 203（373 秒）、`THREADS=4` 207（537 秒）、VAR64 的 binary 用 `NTRU_KERNELS=auto` 206（404 秒）、ASan／UBSan 的 `p4b,p4c,lut34` 25（216 秒，0 行 sanitizer 報告）。
+- **cmake 的情況：** 96 個全部符合，包括 non-sticky：規格 8.6 的、驗證時另加的，以及審查修正加的 15 個（`LUT_KAPPA`／`TWO_KEY_SIGMA` 小數點前 6 位可以，7 位、2^64、10^20 拒絕；native 參數組的 `CBD17`、`UNIFORM5` 和 FAILURE_PROBABILITY 的 `CBD64` 用 native 的訊息拒絕，`UNIFORM4` 可以；amortized 參數組的 `CBD17` 仍寫「needs MSG_BITS >= 2」）。
+- **執行時的情況：** 22 個全部符合：規格 8.6 的四個（`TWO_KEY_SIGMA=20` 低於下限 28.88；n=8192、h = 23 的 σ_auto 155.66 低於 176.00，訊息建議較大的 `TWO_KEY_QSIGMA_BITS`；同一設定沒有下限時可以跑；宣稱 2^-200 時寫「the floor ... is not the cause」）；σ_e 剛好等於下限（28.875030517578125）可以、28.875 拒絕；C2048 的設定 b = 14 拒絕（σ_min 57.75）、b = 16 可以（14.44），n=8192 的 b = 16 可以（88.00），也就是建議的方向是對的；`LUT_KAPPA=1.5`、NAND 的 κ；C4096、C2048-7 的報表行；以及 S5 標記的九種組合：VAR32、VAR64、VAR64 配 `CBD128`（preset 自己的變異數）和 VAR128 是 `[S5: extrapolated, not estimated`，VAR8 配 `CBD64`、VAR64 配 `CBD100`、VAR64 配 `ACC_Q`、VAR16 配 `CBD64`、VAR128 配 `CBD32` 是 `[S5: not estimated`，VAR128 的 preset Q 都另帶實驗性的說明。
+- **Python：** 61 個指令和 29ddfcf 比，只有允許的差別（`selftest` 多 17 行、沒有刪除；`estimator-inputs` 舊的輸出是新輸出的前綴；四個 `--help` 頁），回傳碼全部相同（57 個 0、1 個 1、3 個 2）；`selftest` 0 失敗（包括 `R4_4_CPP_CHECKS` 的三列）；`tables` exit 0；`docs/estimator_inputs.md` 等於兩行開頭的註解加上 `estimator-inputs` 的輸出；新旗標的 27 個錯誤情形都 exit 2、一行訊息；`--s2 32 --acc-q 32=106524673` 和 `--Q 106524673` 的 `--json` 除了名稱都相同；沒有 `__pycache__`。
+- **統計：** 審查修正只改了在 q 做 key switch 時 LUT 尾端和每組金鑰 band 的判斷，所以只重跑 T1（上面的 T1r、T1r2，用的是修正 C++ 的最後一個 commit 的匯出，之後 C++ 沒有再改）。升高 KS 的關卡用 `FIXED_SEED=7` 比對修正前後的整份輸出：T3、C2048、R1a 的設定逐行相同，所以那些關卡不必重跑；在 q 的 NAND 只多 band 那一行的「只供參考」。
 
 #### 安全度的關卡
 
