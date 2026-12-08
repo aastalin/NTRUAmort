@@ -1350,6 +1350,65 @@ void record_ext_ks_pipeline(AmortizedScheme& scheme, size_t trial)
 #endif
 }
 
+// R4-3 (spec S4 3.G): [blind rotation], the error of the blind rotation alone, in the Q domain, against sqrt(blind_p2), the
+// model's bracket before (q/Q)^2 (the schedule's, or today's layout's: E_ACC0 + the layers + E_ksaut with a 1-bit tail).
+// Per slot k: the INTT of accumulator row k plus the finalize offset, the constant coefficient of (coefficients x f_Q)
+// (negacyclic, one N-term sum, exact in __int128), minus the expected value round(Q L_k / (2p)) (L_k: the slot's NAND
+// output bit with p = 2, or its LUT value), centred mod Q: as scripts/experiments/lut_stage_split.cpp computes it. Band
+// [0.85, 1.05] (expected 0.95-0.99: the digit model is conservative by 1-5 % in sigma per layer, design_stacka 4.1).
+// It only reads the accumulators that finalize_ntt() then switches: it draws no random number and writes nothing the
+// trials read, so FAILURE_HASH and every other statistic stay as they were. P2 builds (the trial's bootstrap is
+// blind_rotate_p2 + this + finalize_ntt, the calls bootstrapping() makes).
+Probe& blind_rotation_probe() { return get_probe("blind rotation", "blind_rotation", "sqrt(bracket)", 0.85, 1.05); }
+
+void record_blind_rotation(AmortizedScheme& scheme, const uint64_t* acc, const Poly& expected, uint64_t p, uint64_t offset)
+{
+    const int64_t QQ = static_cast<int64_t>(Q);
+    const Poly& fa = scheme.get_acc_sk();
+    std::vector<int64_t> fq(N);   // f_Q, centred
+    for( size_t i=0; i<N; i++ ) fq[i] = fa[i]>Q/2 ? static_cast<int64_t>(fa[i]) - QQ : static_cast<int64_t>(fa[i]);
+    offset %= Q;
+    std::vector<uint64_t> c(N);
+    std::vector<int64_t> errs(n);
+    for( size_t k=0; k<n; k++ ) {
+        scheme.get_engine_Q().ComputeInverse(c.data(), acc + k*N, 1, 1);
+        for( auto& v : c ) { v += offset; if( v>=Q ) v -= Q; }
+        // (c f_Q)_0 = c_0 f_Q[0] - sum_{i>=1} c_{N-i} f_Q[i] (negacyclic)
+        __int128 a = static_cast<__int128>(c[0])*fq[0];
+        for( size_t i=1; i<N; i++ ) a -= static_cast<__int128>(c[N-i])*fq[i];
+        a %= static_cast<__int128>(Q);
+        if( a<0 ) a += Q;
+        const int64_t centre = static_cast<int64_t>((Q*expected[k] + p) / (2*p));
+        int64_t e = (static_cast<int64_t>(a) - centre) % QQ;
+        if( e<0 ) e += QQ;
+        if( e>QQ/2 ) e -= QQ;
+        errs[k] = e;
+    }
+    blind_rotation_probe().record(errs);
+}
+
+// R4-3: the bootstrap of a NAND trial (expected: the NAND output bits). P2 builds run it as blind_rotate_p2, the [blind
+// rotation] probe and finalize_ntt with the binary offset: bootstrapping()'s own calls, so the output is bit-identical;
+// every other build calls bootstrapping()
+template <typename Scheme>
+Poly nand_bootstrap(Scheme& scheme, Poly& ct, const Poly& expected)
+{
+#if defined(BLIND_ROTATION_P2)
+    if constexpr( std::is_same_v<Scheme, AmortizedScheme> ) {
+        BootContext& ctx = scheme.context();
+        const uint64_t* acc = scheme.blind_rotate_p2(ctx, ct);
+        record_blind_rotation(scheme, acc, expected, 2, scheme.nand_offset());
+        return scheme.finalize_ntt(ctx, acc, scheme.nand_offset());
+    } else {
+        (void)expected;
+        return scheme.bootstrapping(ct);
+    }
+#else
+    (void)expected;
+    return scheme.bootstrapping(ct);
+#endif
+}
+
 // P3-A: error of the switch, phase under f_s of the switched ciphertext minus the phase under F
 inline void record_two_key_noise(AmortizedScheme& scheme, Poly& ct)
 {
@@ -1501,9 +1560,9 @@ void failure_test(Scheme& scheme, size_t TRIALS, double threshold, const noise::
 
         auto out = scheme.nand(ct_a, ct_b);
         if constexpr( std::is_same_v<Scheme, AmortizedScheme> ) record_two_key_noise(scheme, out);
-        auto bs  = scheme.bootstrapping(out);
-        failure_hash.add(bs);
         for( size_t j=0; j<n; j++ ) gt[j] = (pt_a[j]+pt_b[j])<2 ? 1 : 0;
+        auto bs  = nand_bootstrap(scheme, out, gt);   // R4-3: P2 builds record [blind rotation] on the way
+        failure_hash.add(bs);
 
         auto err_bs = compute_signed_noise(scheme, bs, gt, q, delta_q);
         stats_bootstrap.record_vector(err_bs);
@@ -1622,6 +1681,22 @@ std::vector<int64_t> lut_noise(AmortizedScheme& scheme, Poly& c, const Poly& m, 
 
 size_t lut_wrong = 0, lut_outputs = 0, lut_restarts = 0;
 
+// R4-3: the bootstrap of a LUT trial (expected: the table's values of the slots' messages). P2 builds run it as
+// blind_rotate_p2 (with bootstrapping_lut's check of the table), the [blind rotation] probe and finalize_ntt with the
+// table's offset: bootstrapping_lut()'s own calls, so the output is bit-identical; other builds call bootstrapping_lut()
+Poly lut_bootstrap(AmortizedScheme& scheme, Poly& ct, const AmortizedScheme::Lut& lut, const Poly& expected)
+{
+#if defined(BLIND_ROTATION_P2)
+    BootContext& ctx = scheme.context();
+    const uint64_t* acc = scheme.blind_rotate_p2(ctx, ct, lut);
+    record_blind_rotation(scheme, acc, expected, lut.p, lut.offset);
+    return scheme.finalize_ntt(ctx, acc, lut.offset);
+#else
+    (void)expected;
+    return scheme.bootstrapping_lut(ct, lut);
+#endif
+}
+
 // R4-0: wrong LUT outputs against the count expected from the measured rms: lambda = N p, p this
 // build's p_fail formula at the measured rms; k must lie in the exact Poisson 95% interval of
 // lambda, and be 0 when lambda < 2^-10
@@ -1662,9 +1737,9 @@ void failure_test_lut(AmortizedScheme& scheme, size_t TRIALS, double threshold, 
     for( size_t i=0; i<TRIALS; i++ ) {
         const auto lut = scheme.make_lut(random_lut_table(p, true));
         record_two_key_noise(scheme, ct);
-        Poly bs = scheme.bootstrapping_lut(ct, lut);
-        failure_hash.add(bs);
         for( size_t j=0; j<n; j++ ) gt[j] = lut.table[msg[j]];
+        Poly bs = lut_bootstrap(scheme, ct, lut, gt);   // R4-3: P2 builds record [blind rotation] on the way
+        failure_hash.add(bs);
 
         auto err_bs = lut_noise(scheme, bs, gt, p);
         stats_bootstrap.record_vector(err_bs);
@@ -1772,6 +1847,9 @@ void failure_amortized_test(size_t TRIALS, double threshold) {
         if( scheme.two_key() ) two_key_probe().model_sigma = std::sqrt(model.V_2k);
 #if !defined(LEGACY_BOOTSTRAP)
         ext_ks_probe(scheme.ks_raised()).model_sigma = std::sqrt(model.E_ms + model.E_ks);   // R4-1
+#endif
+#if defined(BLIND_ROTATION_P2)
+        blind_rotation_probe().model_sigma = std::sqrt(model.blind_p2);   // R4-3: the bracket, Q domain
 #endif
         last_model = model;
         const size_t trials = TRIALS/keys + (k < TRIALS%keys ? 1 : 0);
