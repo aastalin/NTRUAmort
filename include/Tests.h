@@ -3910,10 +3910,14 @@ inline void test_kern_boot()
     // C1: key generation without keep_poly_keys under a back end with blocks (the hardware's widest, whatever NTRU_KERNELS says).
     // R4-3 (spec S4 3.C; recheck A4): decided per layer by the dispatch's predicate p2_blocked_rule under that plan: a layer
     // the plan runs blocked gets panels and gen_bs_key_p2 releases its Poly keys right after packing it; any other layer
-    // keeps its Poly keys and has no panels. (S3b's rule, release only when both P2 layer types of the build's K_0 form run
-    // blocked, gives the same on every plan of the matrix: they block all four types or none.) A released layer keeps only
-    // its panels: the reference body and a rebind to hexl refuse it, and the blocked P2 bootstrap still decrypts to NAND,
-    // the same bits as the P0 path of the same keys
+    // keeps its Poly keys and has no panels. The expectation does not come from that predicate: the scheme keeps today's
+    // layout here (tests::keygen_amortized), whose layers are exact K = 4 layers with gadget_Q (L = L_acc, the D of S3b's type
+    // steps), so each one runs blocked iff the plan blocks its P2 layer type, as S3b's C1 expected (panels per type), and
+    // p2_blocked_rule must say the same. Spec 3.P item 3: the per-layer release then equals S3b's whole-build rule (release
+    // only when both P2 layer types of the build's K_0 form run blocked) on every plan that blocks both types or neither,
+    // which every plan of the matrix and of the section-4.3 builds does; checked here too (on a plan that blocks only one
+    // type the sizes line would differ from S3b's). A released layer keeps only its panels: the reference body and a rebind
+    // to hexl refuse it, and the blocked P2 bootstrap still decrypts to NAND, the same bits as the P0 path of the same keys
     {
 #ifdef P2_DERIVE_K0
         const bool der = true;
@@ -3928,24 +3932,29 @@ inline void test_kern_boot()
         const kern::MacPlan& m = s.kernel_plan().mac;
         const p2::Schedule& S = s.p2_schedule();
         const auto& P2 = s.get_p2_layers();
-        const bool both = m.blocked(kern::MacPlan::p2(true, der)) && m.blocked(kern::MacPlan::p2(false, der));   // S3b's rule
-        bool ok = !s.keep_poly_keys();
-        size_t layers = 0, released = 0, blocked = 0, rel_k = SIZE_MAX, rel_m = 0;
+        const bool b_first = m.blocked(kern::MacPlan::p2(true, der)), b_mid = m.blocked(kern::MacPlan::p2(false, der));
+        const bool both = b_first && b_mid;   // S3b's whole-build rule
+        bool ok = !s.keep_poly_keys() && S.is_default;
+        size_t layers = 0, released = 0, blocked = 0, rule_differs = 0, rel_k = SIZE_MAX, rel_m = 0;
         for( size_t k=0; k<P2.size(); k++ ) {
             for( size_t l=0; l<P2[k].size(); l++ ) {
                 const AmortizedScheme::P2Layer& key = P2[k][l];
                 const p2::LayerShape& sh = S.layers.at(l);
-                const bool bl = p2_blocked_rule(&m, sh, S.gadgets.at(sh.gadget), der)!=nullptr;
+                // S3b's per-type expectation for today's layout, independent of p2_blocked_rule
+                const bool bl = sh.first ? b_first : b_mid;
+                const bool rule = p2_blocked_rule(&m, sh, S.gadgets.at(sh.gadget), der)!=nullptr;
                 layers++;
                 blocked += bl ? 1 : 0;
+                rule_differs += rule!=bl ? 1 : 0;
                 const bool empty = std::all_of(key.onehot.begin(), key.onehot.end(), [](const std::vector<Poly>& v) { return v.empty(); })
                                 && std::all_of(key.merged.begin(), key.merged.end(), [](const std::vector<Poly>& v) { return v.empty(); });
                 released += key.poly_released ? 1 : 0;
                 if( key.poly_released && rel_k==SIZE_MAX ) { rel_k = k; rel_m = l; }
-                // panels where the plan runs the layer blocked (make_p2_layer packs those), released iff so
+                // panels where the plan runs the layer's type blocked (make_p2_layer packs those), released iff so
                 ok &= key.poly_released==bl && empty==bl && key.has_panels()==bl && key.k0_derived==der && key.K==sh.K && key.sched_layer==l;
             }
         }
+        ok &= rule_differs==0;
         const AmortizedScheme::P2KeyBytes bytes = s.p2_key_bytes();
         ok &= layers>0 && (released==layers ? bytes.poly==0 : bytes.poly>0) && (bytes.panels>0)==(blocked>0);
         std::string refusals;
@@ -3983,13 +3992,16 @@ inline void test_kern_boot()
         }
         ok &= wrong==0;
         const bool s3b_same = both ? released==layers : released==0;   // S3b's whole-build rule on this plan
-        snprintf(msg, sizeof(msg), "key generation under %s without keep_poly_keys: %zu of %zu P2 layers released their Poly keys after "
-                 "packing (p2_blocked_rule per layer: %zu run blocked, all of them released, the others kept; S3b's whole-build rule "
-                 "would release %s: %s), panels %.2f MiB, Poly rows %.2f MiB%s; the P2 bootstrap on the panels decrypts to NAND like "
-                 "the P0 path (%zu of %zu slots wrong)", kern::name(b), released, layers, blocked, both ? "all" : "none",
-                 s3b_same ? "the same" : "DIFFERENT", bytes.panels/1048576.0, bytes.poly/1048576.0, refusals.c_str(), wrong,
-                 static_cast<size_t>(n));
-        check(ok, msg);
+        ok &= s3b_same;
+        char msg1[900];
+        snprintf(msg1, sizeof(msg1), "key generation under %s without keep_poly_keys: %zu of %zu P2 layers released their Poly keys "
+                 "after packing (today's layout; the plan blocks P2 layer 0: %s, layers m>=1: %s; expected: panels and released "
+                 "iff the layer's type runs blocked, %zu layers; p2_blocked_rule %s; S3b's whole-build rule would release %s: %s), "
+                 "panels %.2f MiB, Poly rows %.2f MiB%s; the P2 bootstrap on the panels decrypts to NAND like the P0 path (%zu of %zu "
+                 "slots wrong)", kern::name(b), released, layers, b_first ? "yes" : "no", b_mid ? "yes" : "no", blocked,
+                 rule_differs ? "DISAGREES" : "agrees on every layer", both ? "all" : "none", s3b_same ? "the same" : "DIFFERENT",
+                 bytes.panels/1048576.0, bytes.poly/1048576.0, refusals.c_str(), wrong, static_cast<size_t>(n));
+        check(ok, msg1);
     }
 }
 
