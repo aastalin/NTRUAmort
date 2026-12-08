@@ -42,7 +42,8 @@ Implements the models of the design note "NTRU Amortized Bootstrapping 實作改
 * R4-4 part two (item 4 with Stack A): `lutpresets`, the 3/4-bit LUT presets per item subset (today, 1 = Phase A,
   1+3, 1+4b, 1+3+4b = Phase B, and the 4c rows) under one cost set, a thin wrapper of search_schedules, with their
   CMake lines (VAR16..VAR128, LUT_KAPPA, TWO_KEY_QSIGMA_BITS) and --acc-q for the re-derivation once the
-  estimators answer
+  estimators answer; twokey --schedule / --acc-drop-bits (the 4c rows with Stack A); schedule --acc-q (the 4b Q)
+  and --qsigma-bits (the floor sigma_min as the feasibility point)
 
 Standard library only.  NOTHING here runs a lattice estimator: every security number must
 come from the original Sage scripts (see the `estimator-inputs` subcommand).
@@ -4229,15 +4230,25 @@ def cmd_twokey(a) -> int:
     sigma_e of the switching key that keeps p_fail at 2^-64 / 2^-100 (--targets; NAF digits,
     base 2), the q/sigma_e it gives the sparse key, and the doc's rule of thumb (V_2k = 2 E_out).
     R4-1 --ks-qbits b: the external key switch at Q' (gadget at Q': Param.h's default or --Bq/--drop);
-    sigma_e is printed with two decimals and the last column is p_fail at the floor sigma_e = 1."""
+    sigma_e is printed with two decimals and the last column is p_fail at the floor sigma_e = 1.
+    R4-4 part two --schedule S / --acc-drop-bits W (design_presets 4.2): the P2 rows use that P2 schedule (per-layer
+    model, E_ksaut once with a tail) where their l_pos + 1 is its bit sum, and with W only the sets whose accumulator
+    gadget's lowest digit is W bits; every other P2 row is left out with a note."""
     ns, notes = ks_ns(a)
     targets = parse_targets(a.targets)
     raised = bool(a.ks_qbits)
     kappa, qbits, h_opt, lpos_opt = twokey_options(a, ns)    # R4-4 (each None / 1.0 when not given)
+    spec, acc_drop = getattr(a, "schedule", None), acc_drop_bits_arg(getattr(a, "acc_drop_bits", None))
+    sched_on = spec is not None or bool(acc_drop)
+    sbits = sum(int(m.group(1)) for m in (re.match(r"\s*([0-9]+)", t) for t in spec.split(",")) if m) if spec else None
+    p2_rows, p2_bits = 0, set()
     rows = []
     for n in ns:
         for acc_name, s2 in LUT_ACCS:
             base = ks_base_params(paper_params(n) if s2 is None else p1_params(n, s2), a)
+            if acc_drop and base.acc_widths[0] != acc_drop:   # R4-3 / R4-4 part two: as lut --acc-drop-bits
+                notes.append(f"R4-3: n={n} {acc_name} P2 left out: ACC_DROP_BITS={acc_drop}, the lowest digit of "
+                             f"{fmt_widths(base.acc_widths)} is {base.acc_widths[0]} bits")
             hh = TWO_KEY_H[n] if h_opt is None else h_opt
             if lpos_opt is not None:     # R4-4 --lpos L: every variant uses L
                 variants = [(base.h, lpos_opt), (hh, lpos_opt)] if h_opt is None else [(hh, lpos_opt)]
@@ -4252,6 +4263,19 @@ def cmd_twokey(a) -> int:
                 sig_min = two_key_sigma_floor(ph.q, qbits) if qbits else None
                 for label, model, kw in (("P0", "corrected", {}),
                                          ("P2", "p2", {"odd_ksaut": True, "k0_derived": a.p2_k0_derived})):
+                    if label == "P2" and sched_on:   # R4-4 part two: the P2 row with the schedule
+                        if acc_drop and base.acc_widths[0] != acc_drop:
+                            continue
+                        p2_bits.add(ph.bits)
+                        if spec and sbits != ph.bits:
+                            notes.append(f"R4-4: n={n} {acc_name} h/l_pos {h}/{lp}: P2 left out: l_pos + 1 = {ph.bits}, "
+                                         f"the schedule has {sbits} bits")
+                            continue
+                        ph = replace(ph, schedule=parse_schedule(spec or "", ph.Q, lp, ph.acc_widths, acc_drop),
+                                     acc_drop=acc_drop)
+                        check_schedule_k0(ph.schedule, a.p2_k0_derived)
+                        label = "P2 " + schedule_text(ph.schedule, ph.Q)
+                        p2_rows += 1
                     r = noise(ph, model, **kw)
                     cells = [] if sig_min is None else [f"{sig_min:.2f}"]
                     for t in targets:
@@ -4268,11 +4292,20 @@ def cmd_twokey(a) -> int:
                         cells.append(f"2^{f1.log2_pfail_lut(kappa) if a.msg_bits > 1 else f1.log2_pfail:.1f}")
                     rows.append([str(n), acc_name, label, f"{h}/{lp}", str(ph.h * ph.bits), f"{delta_bits(acc, tot):.2f}",
                                  f"{r.sigma:,.1f}" if raised else f"{r.sigma:,.0f}", *cells])
+    if sched_on and not p2_rows:     # R4-4 part two: no P2 row takes the schedule
+        if spec:                     # a malformed schedule gets Schedule::parse's message first
+            parse_schedule(spec, P1_CANDIDATES[-1].Q, max(sbits - 1, 0), P1_CANDIDATES[-1].widths)
+        if not p2_bits:
+            raise InputError(f"--acc-drop-bits {acc_drop}: no set's accumulator gadget has a lowest digit of {acc_drop} bits "
+                             "(" + ", ".join(f"{nm} {(paper_params(2048) if s is None else p1_params(2048, s)).acc_widths[0]}"
+                                             for nm, s in LUT_ACCS) + ")")
+        raise InputError(f"--schedule {spec}: no P2 row has l_pos + 1 = {sbits} bits (the rows have l_pos + 1 = "
+                         f"{', '.join(map(str, sorted(p2_bits)))}; --n picks the set, --lpos L gives L + 1)")
     print(f"P3-A two keys (base-2 NAF switch, messages Z_{1 << a.msg_bits}). sigma_e: largest switching-key noise "
           f"meeting the p_fail target; 'none' if the one-key set already misses it. "
           + ("Column 'rule V=2E_out'" if raised else "Last column") + ": the note's rule of thumb V_2k = 2 E_out and "
           "the p_fail it gives." + (" Last column: p_fail with the switch at the floor sigma_e = 1." if raised else "")
-          + ks_header(a, ns) + twokey_header(kappa, qbits, h_opt, lpos_opt))
+          + ks_header(a, ns) + twokey_header(kappa, qbits, h_opt, lpos_opt, spec, acc_drop))
     for note in notes:
         print(note)
     print_table(["n", "acc", "BR", "h/l_pos", "ext.prod/msg", "delta", "sigma_out",
@@ -4295,8 +4328,10 @@ def twokey_options(a, ns) -> tuple[float, int, int | None, int | None]:
     return kappa, b, h, lpos
 
 
-def twokey_header(kappa: float, qbits: int, h: int | None, lpos: int | None) -> str:
-    """R4-4: one sentence per twokey flag given ('' without them: the output of earlier rounds)."""
+def twokey_header(kappa: float, qbits: int, h: int | None, lpos: int | None, schedule: str | None = None,
+                  acc_drop: int = 0) -> str:
+    """R4-4: one sentence per twokey flag given ('' without them: the output of earlier rounds); part two: the P2
+    schedule (--schedule / --acc-drop-bits)."""
     out = ""
     if kappa != 1.0:
         out += f" R4-4 kappa = {kappa:g}: the next bootstrap reads sums of {kappa:g} outputs (CMake LUT_KAPPA)."
@@ -4307,6 +4342,10 @@ def twokey_header(kappa: float, qbits: int, h: int | None, lpos: int | None) -> 
         out += (" R4-4 weights: " + (f"h = {h}" if h is not None else "the paper h and the note's smaller h")
                 + (f", l_pos = {lpos} in every row" if lpos is not None else
                    ", l_pos of the set (+1 when delta > 4)") + ".")
+    if schedule is not None or acc_drop:
+        out += (" R4-4 part two: the P2 rows use the P2 schedule of the BR column (CMake P2_SCHEDULE"
+                + (f", ACC_DROP_BITS={acc_drop}" if acc_drop else "") + "; per-layer model, E_ksaut once with a tail)"
+                + ("; only the rows whose l_pos + 1 is its bit sum" if schedule else "") + ".")
     return out
 
 
@@ -4439,8 +4478,10 @@ def cmd_accvar(a) -> int:
 def schedule_params(a) -> Params:
     """schedule: the base configuration: a Param.h config (--param-h, --config, -D) or the P1 accumulator candidate
     --acc s2 (default 8: VAR8) at n; then --Q / --s2 (with --Q and no --widths / --aut-widths both gadgets are the
-    balanced ones of the new Q with the preset's digit counts), --widths (the default gadget gadget_Q only: the aut
-    gadget stays the preset's, critique F4), --aut-widths, --h, --lpos, --msg-bits (default 2)."""
+    balanced ones of the new Q with the preset's digit counts), R4-4 part two --acc-q S2=Q (eval's rule: after --s2,
+    for the configuration's own s2; each gadget kept when it covers bit_width(Q - 1), else balanced with the same
+    number of digits; not with --Q), --widths (the default gadget gadget_Q only: the aut gadget stays the preset's,
+    critique F4), --aut-widths, --h, --lpos, --msg-bits (default 2)."""
     if a.param_h:
         try:
             p = params_from_param_h(a.param_h, a.config or f"CONFIG_AMORTIZED_{a.n}", a.define or ())
@@ -4459,6 +4500,19 @@ def schedule_params(a) -> Params:
         p = replace(p, Q=a.Q)
     if a.s2 is not None:
         p = replace(p, s2=a.s2)
+    if getattr(a, "acc_q", None):    # R4-4 part two: the estimator's Q for this s2, as eval --acc-q
+        if a.Q is not None:
+            raise InputError("--acc-q and --Q both set Q: give one of them")
+        table = parse_acc_q(a.acc_q)
+        if p.s2 not in table:
+            raise InputError(f"--acc-q gives Q for s2 = {', '.join(f'{s:g}' for s in table)}, not for this configuration's "
+                             f"s2 = {p.s2:g}")
+        Q = table[p.s2]
+        if not ntt_friendly(Q, p.N):
+            raise InputError(f"--acc-q {p.s2:g}={Q}: Q is not a prime = 1 mod 2N = {2 * p.N}")
+        bits = (Q - 1).bit_length()
+        p = replace(p, Q=Q, acc_widths=p.acc_widths if sum(p.acc_widths) >= bits else balanced_widths(Q, len(p.acc_widths)),
+                    aut_widths=p.aut_widths if sum(p.aut_widths) >= bits else balanced_widths(Q, len(p.aut_widths)))
     if a.widths is not None:
         p = replace(p, acc_widths=parse_widths(a.widths))
     elif q_changed:
@@ -4488,10 +4542,17 @@ def cmd_schedule(a) -> int:
         raise InputError("--sigma-floor needs --two-key")
     if a.two_key_sigma is not None and not a.two_key_sigma >= 1:
         raise InputError(f"--two-key-sigma must be >= 1 like CMake's TWO_KEY_SIGMA (got {a.two_key_sigma:g})")
+    qsb = check_qsigma_bits(getattr(a, "qsigma_bits", None))     # R4-4 part two: the floor sigma_min as feasibility point
+    if qsb and not a.two_key:
+        raise InputError("--qsigma-bits (CMake TWO_KEY_QSIGMA_BITS) is the floor of sigma_e of the F -> f_s switch, at which "
+                         "the two-key rows must meet the target: it needs --two-key")
+    if qsb and a.sigma_floor is not None:
+        raise InputError("--qsigma-bits sets the feasibility point sigma_min = max(1, q/2^b): not with --sigma-floor")
     target = float(a.target) if a.target is not None else a.claim - a.margin
     p = schedule_params(a)
     two_key = a.two_key or a.two_key_sigma is not None
-    floor = a.two_key_sigma if a.two_key_sigma is not None else (a.sigma_floor if a.sigma_floor is not None else 1.0)
+    floor = a.two_key_sigma if a.two_key_sigma is not None else (a.sigma_floor if a.sigma_floor is not None else
+                                                                 two_key_sigma_floor(p.q, qsb) if qsb else 1.0)
     cap = a.max_ksk_mib
     if cap is not None and cap != "today":
         try:
@@ -4503,7 +4564,7 @@ def cmd_schedule(a) -> int:
     rows = search_schedules(p, target, cost_sets=sets, rank=a.rank, blocks=blocks, ks_qbits=a.ks_qbits or 0,
                             two_key=two_key, sigma_floor=floor, kappa=a.kappa, max_k=a.max_k, Ls=parse_int_list(a.L),
                             max_ksk_mib=cap, uniform=a.uniform, top=a.top, claim=a.claim,
-                            fixed_sigma=a.two_key_sigma is not None)
+                            fixed_sigma=a.two_key_sigma is not None, qsigma_bits=qsb)
     names = [C["name"] for C in sets]
     rank = a.rank or names[0]
     base = replace(p, schedule=None, ks_qbits=0, tk_sigma=0.0)
@@ -4515,12 +4576,17 @@ def cmd_schedule(a) -> int:
                 ks=dict(B=t["p"].Bq, l=t["p"].l_q, drop=t["p"].drop_q), log2_pfail=t["log2_pfail"], cost_us=t["cost"],
                 ksk_bytes=ksk_bytes(t["p"]), bsk_bytes=bsk_bytes(t["p"], "p2"),
                 cmake=cmake_args(t["p"], uniform=True, kappa=a.kappa))
-        json.dump(dict(params=_without(asdict(p), SCHEDULE_PARAM_KEYS + ("Bq", "drop_q", "tk_sigma", "ks_qbits")),
-                       target=target, claim=a.claim, margin=a.margin if a.claim is not None else None, kappa=a.kappa,
-                       two_key=two_key, sigma_floor=floor if two_key else None, ks_qbits=a.ks_qbits or 0,
-                       blocks=resolve_blocks(blocks), uniform=a.uniform, max_ksk_mib=cap, rank=rank,
-                       cost_sets=[dict(name=C["name"], backend=C["backend"], label=C["label"]) for C in sets],
-                       today={n: today_json(t) for n, t in todays.items()}, rows=rows), sys.stdout, indent=1)
+        doc = dict(params=_without(asdict(p), SCHEDULE_PARAM_KEYS + ("Bq", "drop_q", "tk_sigma", "ks_qbits")),
+                   target=target, claim=a.claim, margin=a.margin if a.claim is not None else None, kappa=a.kappa,
+                   two_key=two_key, sigma_floor=floor if two_key else None, ks_qbits=a.ks_qbits or 0,
+                   blocks=resolve_blocks(blocks), uniform=a.uniform, max_ksk_mib=cap, rank=rank,
+                   cost_sets=[dict(name=C["name"], backend=C["backend"], label=C["label"]) for C in sets],
+                   today={n: today_json(t) for n, t in todays.items()}, rows=rows)
+        if qsb:                     # R4-4 part two: keys only with the new flags (the default JSON is unchanged)
+            doc["qsigma_bits"] = qsb
+        if getattr(a, "acc_q", None):
+            doc["acc_q"] = {f"{s:g}": Q for s, Q in parse_acc_q(a.acc_q).items()}
+        json.dump(doc, sys.stdout, indent=1)
         print()
         return 0
     lut = p.msg_bits > 1
@@ -4529,8 +4595,9 @@ def cmd_schedule(a) -> int:
           + (f"LUT p={p.p_msg}, kappa={a.kappa:g}" if lut else "NAND") + " ==")
     print(f"target: log2 p_fail <= {target:g}" + (f" (claim {a.claim} - margin {a.margin:g})" if a.claim is not None
                                                    else "")
-          + (f"; two keys, feasible at sigma_e = {floor:g}" + (" (fixed)" if a.two_key_sigma is not None else
-                                                              ", sigma_e max at the target") if two_key else "; one key")
+          + ((f"; two keys, feasible at the floor sigma_min = max(1, q/2^{qsb}) = {floor:.2f} (TWO_KEY_QSIGMA_BITS={qsb})"
+              if qsb else f"; two keys, feasible at sigma_e = {floor:g}")
+             + (" (fixed)" if a.two_key_sigma is not None else ", sigma_e max at the target") if two_key else "; one key")
           + (f"; external KS at Q' (KS_QBITS={a.ks_qbits}, l' <= {KS_MAX_L_RAISED})" if a.ks_qbits else
              "; external KS at q")
           + (f"; KSK <= today's" if cap == "today" else f"; KSK <= {cap:g} MiB" if cap is not None else "")
@@ -5306,6 +5373,8 @@ def selftest_r4_4b(expect) -> None:
     f3 = cell_row(full[(2048, 3, -100)], ("1", "3"))
     b2, b4 = cell_row(full[(2048, 3, -100)], ("1", "4b")), cell_row(full[(4096, 3, -100)], ("1", "4b"))
     v16 = next(c for c in b2["s2_candidates"] if c["s2"] == 16.0)
+    b44 = cell_row(full[(4096, 4, -94)], ("1", "4b"))     # the 0.5 % rule: VAR16, although VAR32 / VAR64 cost less
+    c44 = {c["s2"]: c["ratio"] for c in b44["s2_candidates"]}
     ok = (key(t4, par[4096])[:3] == ("2/E7,2/E7,2/E7,2/E7,2/E7", (2, 18, 3), "-104.97") and t4["ks"]["at"] == "q"
           and f"{t4['cost_us'][SELFTEST_DESIGN_COSTS['name']] / par[4096]:.3f}" == "1.367" and t4["ksk_bytes"] == 288 * MIB
           and t4["sigma_e_max"] is None
@@ -5316,11 +5385,14 @@ def selftest_r4_4b(expect) -> None:
           and v16["schedule"] == "2/E5,2/E5,2/E5,2/E5" and v16["ratio"] <= 1 + LUT_TIE
           and key(b4, par[4096]) == ("2/E4,2/E4,2/E4,2/E4,2/E4", (64, 3, 9), "-112.87", "9.40", "0.819")
           and b4["s2"] == 64.0 and "same_as" not in b4
+          and key(b44, par[4096]) == ("2/E6,2/E6,2/E6,2/E6,2/E6", (32, 4, 7), "-107.97", "5.27", "1.179")
+          and b44["s2"] == 16.0 and 1.0 < c44[16.0] <= 1 + LUT_TIE and min(c44.values()) == 1.0
           and cell_row(full[(2048, 3, -100)], ("today",))["schedule"] is None)
     expect(ok, "lutpresets today / 1+3 / 1+4b: today n=4096 3-bit E7 x5 + KS(2,18,3) at q 2^-104.97 x1.367 KSK 288 MiB, "
                "n=8192 E5 x5 + 1/E5 (4,9,5) 2^-131.01 x1.216, n=2048 unreachable; 1+3 n=2048 2/E5,3/A5,3/A5 2^-102.92 "
                "2.30 x0.856; 1+4b n=2048 3-bit = the 1 row (VAR8: VAR16's E5 x4 ties within 0.5 %), n=4096 VAR64 E4 x5 "
-               "2^-112.87 9.40 x0.819")
+               f"2^-112.87 9.40 x0.819; n=4096 4-bit 2^-94 VAR16 E6 x5 2^-107.97 5.27 x1.179 (the 0.5 % rule: VAR16 at "
+               f"x{c44[16.0]:.4f} of the cheapest s2)")
     # 5. the 4c rows with Stack A (1+3+4c, design_presets 4.3's "1+3" rows, k_0 = 2)
     bad = []
     for (n, k), want in R4_4B_4C.items():
@@ -5402,15 +5474,35 @@ def selftest_r4_4b(expect) -> None:
            f"R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail: n=8192 Phase A 4-bit 2^-94 "
            f"(E7 x5 + 1/E7, (32,4,7) at 2^27, 2^{r['log2_pfail']:.2f} at sigma_e = 1): {r['sigma_e_max']:.3f} (C++ "
            f"model 16.896, S5a's R2c report; 17.3687 without it); a schedule's sigma_e max is unchanged")
-    # 10. lutpresets: the command line end to end (text and --json) and its input errors (main: exit 2)
     import contextlib
     import io
 
-    def run(*args):
+    def run_cmd(*argv):
+        a = build_parser().parse_args(list(argv))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = cmd_lutpresets(build_parser().parse_args(["lutpresets", *args]))
+            rc = a.func(a)
         return rc, buf.getvalue()
+    # 9. twokey --schedule (design_presets 4.2): the P2 rows with the schedule's per-layer model where l_pos + 1 is its
+    # bit sum; A.3's first row (n=2048 h=35 l_pos=7 NAND, the floor q/2^15) = check 5's 1+3+4c row
+    rc, txt = run_cmd("twokey", "--n", "2048", "--msg-bits", "1", "--h", "35", "--lpos", "7", "--qsigma-bits", "15",
+                      "--ks-qbits", "26", "--targets=-102", "--schedule", "2/A4,3/A4,3/A4")
+    tab = {tuple(c.strip() for c in ln.strip("|").split("|"))[:3]: [c.strip() for c in ln.strip("|").split("|")]
+           for ln in txt.splitlines() if ln.startswith("| 2048 ")}
+    v8 = tab.get(("2048", "VAR8", "P2 2/A4,3/A4,3/A4"))
+    rc2, txt2 = run_cmd("twokey", "--n", "2048", "--msg-bits", "1", "--h", "35", "--targets=-102", "--schedule",
+                        "2/A4,3/A4,3/A4")
+    expect(rc == 0 and v8 is not None and v8[3] == "35/7" and v8[7] == "28.88" and v8[8] == "62.36 (q/s=2^13.89)"
+           and ("2048", "VAR8", "P0") in tab and "R4-4 part two: the P2 rows use the P2 schedule" in txt
+           and rc2 == 0 and "R4-4: n=2048 VAR8 h/l_pos 35/8: P2 left out: l_pos + 1 = 9, the schedule has 8 bits" in txt2,
+           "twokey --schedule 2/A4,3/A4,3/A4 (n=2048 h=35 l_pos=7 NAND, --qsigma-bits 15, KS_QBITS 26, 2^-102): the P2 row "
+           "'P2 2/A4,3/A4,3/A4' with sigma_e 62.36 (q/s=2^13.89) >= sigma_min 28.88 (= lutpresets' 1+3+4c row); without "
+           "--lpos the l_pos + 1 rows (9 bits) are left out with a note")
+    # 10. lutpresets: the command line end to end (text and --json); the input errors of lutpresets, twokey --schedule
+    # and schedule --acc-q / --qsigma-bits (InputError: main exits 2)
+
+    def run(*args):
+        return run_cmd("lutpresets", *args)
     rc, txt = run("--n", "2048", "--cells", "3:-100")
     rcj, js = run("--n", "2048", "--cells", "3:-100", "--json")
     doc = json.loads(js)
@@ -5445,6 +5537,25 @@ def selftest_r4_4b(expect) -> None:
                     "claim, duplicates; --s2 not a candidate; --acc-q not prime / not listed / not a candidate's s2; "
                     "--qbits count, range, Q' <= q; two cost sets; --h / --qsigma-bits without 4c; --items without 1; "
                     "--qsigma-bits range; --h > n; --kappa < 1 or with NAND only; --n; --margin < 0"
+           + (f" (not refused as expected: {bad})" if bad else ""))
+    tk = ("twokey", "--n", "2048")
+    sc = ("schedule", "--n", "2048", "--target", "-100")
+    errs = (((*tk, "--p2-k0-derived", "--schedule", "2/A4,3/A4,3/A4"), ("P2_DERIVE_K0",)),
+            ((*tk, "--schedule", "2/A4,3/A4,2/A4,2/A4,2/A4"), ("no P2 row has l_pos + 1 = 11 bits", "8, 9")),
+            ((*tk, "--schedule", "2/A4,4/A4,2/A4"), ("P2_SCHEDULE=", "k must be 1, 2 or 3")),
+            ((*tk, "--acc-drop-bits", "3"), ("no set's accumulator gadget", "VAR8 7")),
+            ((*tk, "--acc-drop-bits", "21"), ("1..20",)),
+            ((*sc, "--acc", "64", "--msg-bits", "3", "--acc-q", "64=209651713", "--Q", "209651713"), ("both set Q",)),
+            ((*sc, "--acc-q", "64=209651713"), ("not for this configuration's s2 = 8",)),
+            ((*sc, "--acc", "64", "--msg-bits", "3", "--acc-q", "64=209651712"), ("not a prime",)),
+            ((*sc, "--qsigma-bits", "15"), ("needs --two-key",)),
+            ((*sc, "--two-key", "--qsigma-bits", "15", "--sigma-floor", "2"), ("not with --sigma-floor",)),
+            ((*sc, "--two-key", "--qsigma-bits", "23"), ("8..22",)))
+    bad = [" ".join(args) for args, words in errs if not refused(lambda x=args: run_cmd(*x), *words)]
+    expect(not bad, f"twokey --schedule / --acc-drop-bits and schedule --acc-q / --qsigma-bits refuse {len(errs)} "
+                    "invalid inputs (InputError, exit 2): K_0 derived with approximate / 3-bit layers, no row with the "
+                    "schedule's bit sum, a malformed schedule, no set with the dropped width, ACC_DROP_BITS range; --acc-q "
+                    "with --Q, for another s2, not prime; the floor without --two-key, with --sigma-floor, out of 8..22"
            + (f" (not refused as expected: {bad})" if bad else ""))
 
 
@@ -6219,6 +6330,13 @@ def build_parser() -> argparse.ArgumentParser:
                                           "those rows (with l_pos + 1 when delta > 4)")
     tk.add_argument("--lpos", type=int, help="R4-4: l_pos of every row (1..13, 2^l_pos <= n; no l_pos + 1 row)")
     ks_options(tk)
+    tk.add_argument("--schedule", metavar="S",
+                    help="R4-4 part two (CMake -DP2_SCHEDULE=S): the P2 rows use this P2 schedule (per-layer model, E_ksaut "
+                         "once with a tail); only rows whose l_pos + 1 is its bit sum (--lpos L: L + 1); untagged layers "
+                         "take each set's accumulator gadget")
+    tk.add_argument("--acc-drop-bits", type=int, metavar="W",
+                    help="R4-3: untagged layers of the P2 rows drop the accumulator gadget's lowest digit (W bits; the sets "
+                         "whose lowest digit has another width are left out)")
     tk.set_defaults(func=cmd_twokey)
 
     sc = sub.add_parser("schedule", help="R4-3: Stack A schedule search (P2 layers and gadgets x external-KS gadgets, "
@@ -6228,7 +6346,9 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--target", type=float, help="log2 p_fail target (one of --target / --claim)")
     sc.add_argument("--claim", type=int, help="claimed log2 p_fail C (CMake P_FAIL_CLAIM): target C - margin")
     sc.add_argument("--margin", type=float, default=2.0, help="bits between claim and target (default 2, the C++ rule)")
-    sc.add_argument("--acc", type=float, default=8.0, help="P1 accumulator candidate by s2: 0.5 (paper), 2, 4, 8 (default)")
+    sc.add_argument("--acc", type=float, default=8.0, help="accumulator candidate by s2: P1 0.5 (paper), 2, 4, 8 (default); "
+                                                           "R4-4 4b 16, 32, 64, 128 (Q extrapolated: S5; --msg-bits >= 2, "
+                                                           "2, 3, 3)")
     sc.add_argument("--param-h", help="read the base configuration from a Param.h instead of --acc")
     sc.add_argument("--config", help="Param.h config name (default CONFIG_AMORTIZED_<n>)")
     sc.add_argument("-D", "--define", action="append", help="extra -D flag for --param-h (repeatable)")
@@ -6258,6 +6378,14 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--top", type=int, default=10, help="rows per cost set (default 10)")
     sc.add_argument("--json", action="store_true")
     sc.add_argument("--cmake", action="store_true", help="print the cmake line of every row (default: the winners')")
+    sc.add_argument("--acc-q", action="append", metavar="S2=Q",
+                    help="R4-4 part two: Q for noise variance S2 (repeatable, e.g. 64=209651713, an estimator's answer), "
+                         "applied after --s2 for the configuration's own s2; its gadgets stay if they cover Q, else "
+                         "balanced with the same number of digits (--widths / --aut-widths win); not with --Q")
+    sc.add_argument("--qsigma-bits", type=int, help="R4-4 part two (CMake TWO_KEY_QSIGMA_BITS=b, 8..22; needs --two-key, "
+                                                    "not with --sigma-floor): the two-key rows must meet the target at the "
+                                                    "floor sigma_min = max(1, q/2^b); their cmake lines get "
+                                                    "-DTWO_KEY_QSIGMA_BITS=b")
     sc.set_defaults(func=cmd_schedule)
 
     lp = sub.add_parser("lutpresets", help="R4-4 part two: the 3/4-bit LUT presets per item subset (today, 1 = Phase A, "
