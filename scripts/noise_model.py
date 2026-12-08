@@ -687,8 +687,10 @@ def naf_weight_mean(q: int) -> float:
 
 
 def two_key_variance(n: int, q: int, sigma_e: float) -> float:
-    """P3-A: V_2k = n W sigma_e^2 with W the mean NAF weight (base-2 switch; 0 without two keys)."""
-    return n * naf_weight_mean(q) * sigma_e * sigma_e if sigma_e > 0 else 0.0
+    """P3-A: V_2k = n W (sigma_e^2 + 1/12) with W the mean NAF weight (base-2 switch; 0 without two keys).  R4 final
+    (V5): the switching key's errors are llround(N(0, sigma_e^2)) (src/NTRU.cpp gen_two_key_ksk), whose variance is
+    sigma_e^2 + 1/12 (Var(round N(0, 1)) = 1.0833); the same arithmetic as include/NoiseModel.h two_key_variance."""
+    return n * naf_weight_mean(q) * (sigma_e * sigma_e + 1.0 / 12.0) if sigma_e > 0 else 0.0
 
 
 def two_key_sigma_floor(q: int, qsigma_bits: int) -> float:
@@ -699,7 +701,10 @@ def two_key_sigma_floor(q: int, qsigma_bits: int) -> float:
 
 def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, kappa: float = 1.0, **kw) -> float:
     """P3-A: the largest sigma_e with p_fail <= 2^target (0 if the one-key scheme misses it).  R4-4: with lut the
-    next bootstrap reads sums of kappa outputs (LUT_KAPPA); the NAND formula has no kappa."""
+    next bootstrap reads sums of kappa outputs (LUT_KAPPA); the NAND formula has no kappa.  The bisection runs on
+    sigma_e through noise() (V_2k = two_key_variance), so it needs no inversion: it gives the sigma_e of
+    include/NoiseModel.h two_key_sigma_for, which bisects on V and returns sqrt(max(0, V/(n W) - 1/12)) (R4 final, V5;
+    0 when even the smallest sigma_e > 0, V = n W/12, misses the target)."""
     def lp(sig):
         r = noise(replace(p, tk_sigma=sig), model, **kw)
         return r.log2_pfail_lut(kappa) if lut else r.log2_pfail
@@ -3175,11 +3180,11 @@ def cmd_eval(a) -> int:
         floor = {m: replace(r, V_2k=two_key_variance(p.n, p.q, 1.0)) for m, r in res.items()}
     if p.tk_sigma > 0:
         rows += [
-            row("V_2k (two keys)", "n W sigma_e^2 (W = mean NAF weight)", lambda r: r.V_2k),
+            row("V_2k (two keys)", "n W (sigma_e^2 + 1/12) (W = mean NAF weight)", lambda r: r.V_2k),
             row("NAND log2 p_fail", "erfc(thr / sqrt(2 (E_out + V_2k/4)))", lambda r: r.log2_pfail, "{:.3f}"),
         ]
         if floor and p.msg_bits == 1:
-            rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail:.3f}" for m in models])
+            rows.append(["  at sigma_e = 1", "V_2k = n W (1 + 1/12)"] + [f"{floor[m].log2_pfail:.3f}" for m in models])
     if p.msg_bits > 1:
         one = {m: replace(r, V_2k=0.0) for m, r in res.items()}   # the same budget with one key
         rows += [
@@ -3200,7 +3205,8 @@ def cmd_eval(a) -> int:
                     lambda r: r.log2_pfail_lut(kappa), "{:.3f}"),
             ]
             if floor:
-                rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail_lut(kappa):.3f}" for m in models])
+                rows.append(["  at sigma_e = 1", "V_2k = n W (1 + 1/12)"]
+                            + [f"{floor[m].log2_pfail_lut(kappa):.3f}" for m in models])
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
     if p.tk_sigma > 0 and getattr(a, "two_key", False) and not a.two_key_sigma:
@@ -4214,7 +4220,7 @@ def cmd_twokey(a) -> int:
                         below = " <floor" if sig_min is not None and 1 <= sig < sig_min else ""
                         cells.append(f"{sig:6.2f} (q/s=2^{math.log2(ph.q / sig):.2f}){below}" if raised and sig >= 1 else
                                      f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f}){below}" if sig >= 1 else "none")
-                    doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
+                    doc_sig = math.sqrt(max(0.0, 2 * r.E_out / (n * naf_weight_mean(ph.q)) - 1 / 12))   # V = 2 E_out
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
                     lp_doc = lp_doc.log2_pfail_lut(kappa) if a.msg_bits > 1 else lp_doc.log2_pfail
                     cells.append(f"{doc_sig:.1f} -> 2^{lp_doc:.1f}")
@@ -4604,8 +4610,17 @@ def cmd_selftest(a) -> int:
             return w
         brute = sum(naf_w(abs(x if x <= qq // 2 else x - qq)) for x in range(qq)) / qq
         expect(abs(naf_weight_mean(qq) - brute) < 1e-12, f"NAF weight mean of {qq} by popcount(x^3x) == digit loop")
-    expect(abs(two_key_variance(2048, 946_177, 40.0) - 2048 * naf_weight_mean(946_177) * 1600) < 1e-6
-           and noise(paper_params(2048)).V_2k == 0.0, "two-key variance n W sigma_e^2; 0 with one key")
+    expect(abs(two_key_variance(2048, 946_177, 40.0) - 2048 * naf_weight_mean(946_177) * (1600 + 1 / 12)) < 1e-6
+           and noise(paper_params(2048)).V_2k == 0.0, "two-key variance n W (sigma_e^2 + 1/12); 0 with one key")
+
+    def var_rounded(s):       # Var(llround(N(0, s^2))): the switching key's errors (src/NTRU.cpp gen_two_key_ksk)
+        c = s * math.sqrt(2)
+        return sum(k * k * 0.5 * (math.erfc(-(k + 0.5) / c) - math.erfc(-(k - 0.5) / c))
+                   for k in range(-12 * int(s) - 12, 12 * int(s) + 13))
+    vr = {s: var_rounded(s) / (s * s + 1 / 12) - 1 for s in (1.0, 2.0, 4.966395229809904, 40.0)}
+    expect(abs(vr[1.0]) < 2e-8 and all(abs(v) < 1e-12 for s, v in vr.items() if s > 1),
+           f"V5: Var(llround(N(0, sigma_e^2))) = sigma_e^2 + 1/12 (rel. diff {vr[1.0]:.1e} at sigma_e = 1, "
+           f"<= {max(abs(v) for s, v in vr.items() if s > 1):.0e} at 2, 4.97, 40): the 1/12 of two_key_variance")
     for n in NS_DOC:
         p = p1_params(n, 8.0)
         a2, b2 = p.layers
@@ -4751,7 +4766,8 @@ def selftest_r4_4(expect) -> None:
            f"R4-4 kappa in sigma_auto (2048_kappa2: R4-1 n=2048 preset, target -58): sigma_e {s1:.4f} (kappa 1) / "
            f"{s2_:.4f} (kappa 2); sigma(1)^2 - sigma(2)^2 = E_out/(n W) = {e_out / nw:.6f} (rel 1e-9, design_presets "
            f"4.2); NAND ignores kappa")
-    # 4a: design_presets 1.1's reference values and the Phase-A sigma of E2 / E3 (C++ reports of S1 [M-prev])
+    # 4a: design_presets 1.1's reference values and the Phase-A sigma of E2 / E3 (C++ reports of S1 [M-prev]; sigma_e
+    # with the two-key rounding of R4 final (V5): the pre-V5 reports printed 11.00 / 4.52 / 3.47)
     par = tuple(f"{noise(parity_point(n), 'p2', odd_ksaut=True).log2_pfail_lut(1.0):.2f}" for n in NS_DOC)
     nand_ref = tuple(f"{noise(p1_params(n, 8.0), 'p2', odd_ksaut=True).log2_pfail:.2f}" for n in NS_DOC)
     expect({"parity": par, "nand": nand_ref} == R4_4_REFS,
@@ -4761,9 +4777,9 @@ def selftest_r4_4(expect) -> None:
                                       ((4,) + (3,) * 7, 4, 27, 128, 6, -96.0)):
         p = replace(p1_params(2048, 8.0), acc_widths=widths, msg_bits=k, ks_qbits=qb, Bq=B, drop_q=drop)
         got.append((f"{noise(p, 'p2', **kw).sigma:.1f}", f"{two_key_sigma_for(p, 'p2', t, True, **kw):.2f}"))
-    expect(got == [("1982.0", "11.00"), ("780.2", "4.52"), ("851.5", "3.47")],
-           "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 11.00 "
-           "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.52 at -96; (128,3,6) at 2^27 851.5, 3.47 at -96 (E3)")
+    expect(got == [("1982.0", "10.99"), ("780.2", "4.51"), ("851.5", "3.46")],
+           "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 10.99 "
+           "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.51 at -96; (128,3,6) at 2^27 851.5, 3.46 at -96 (E3)")
     # the C++ BITID of three new bitid.sh rows: eval with the same flags (the counterpart of C++ two_key.log2_pfail_sigma1
     # is eval's p_fail at sigma_e = 1, in sums of kappa outputs for a LUT)
     for row, (flags, c) in R4_4_CPP_CHECKS.items():
@@ -4783,14 +4799,16 @@ def selftest_r4_4(expect) -> None:
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
-# the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3)
+# the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3).  R4 final
+# (V5, the switch's rounding variance n W/12): the design printed 7.15 / 16.96 at 2^-120 before V5; the model now
+# gives 7.14 / 16.95 (n = 8192's 46.25 holds)
 R4_CPP_CHECKS = {
     2048: dict(sigma=4496.4226259434117, sigma_e=4.9747778756454952, log2_pfail_sigma1=-123.86159030494031,
                E_ms1=0.54389563624075343, E_ms2=85.333333333333329, E_ks_gadget=213966.36472695065,
-               E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.15")),
+               E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.14")),
     4096: dict(sigma=8736.2248644618194, sigma_e=15.404672061517573, log2_pfail_sigma1=-132.40301751476366,
                E_ms1=0.54576068885614704, E_ms2=170.66666666666666, E_ks_gadget=4578172.4806241859,
-               E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.96")),
+               E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.95")),
     8192: dict(sigma=25644.776607000458, sigma_e=43.81763564790478, log2_pfail_sigma1=-142.99217878445953,
                E_ms1=5.0690117781944801, E_ms2=341.33333333333331, E_ks_gadget=85043905.509312883,
                E_ks_drop=21260327.563620836, ksk_bytes=67108864, printed=("25644.8", "43.82", "46.25")),
@@ -5073,11 +5091,12 @@ STACKA_4_6 = {
     (8192, 1, -64.0): ("2/A3,3/A4,3/A4,3/A4", (16, 4, 7), "0.728")}
 # plan 7.1 (two keys, KS_QBITS, claim -120, margin 2) and spec S4 3.K's anchors: n -> (KS_QBITS, schedule,
 # (B', l', drop'), ratio to today's parity row, log2 p_fail at sigma_e = 1, sigma_e max at 2^-122, transforms,
-# MACs, EncV, rows, BSK bytes)
+# MACs, EncV, rows, BSK bytes).  R4 final (V5): p_fail at sigma_e = 1 and sigma_e max count the switch's rounding
+# (n W/12); before V5 they were -128.0815 / -135.7380 / -142.4214 and 8.7158 / 17.4705 / 43.3064
 STACKA_PRESETS = {
-    2048: (26, "2/A4,3/A4,3/A4", (64, 3, 8), "0.673", -128.0815, 8.7158, 552, 2944, 36, 108, 40_697_856),
-    4096: (27, "2/A4,3/A4,3/A4,2/A4", (256, 2, 11), "0.689", -135.7380, 17.4705, 512, 2432, 43, 129, 33_816_576),
-    8192: (27, "2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "0.759", -142.4214, 43.3064, 416, 2288, 51, 153, 32_587_776)}
+    2048: (26, "2/A4,3/A4,3/A4", (64, 3, 8), "0.673", -128.0744, 8.7110, 552, 2944, 36, 108, 40_697_856),
+    4096: (27, "2/A4,3/A4,3/A4,2/A4", (256, 2, 11), "0.689", -135.7338, 17.4681, 512, 2432, 43, 129, 33_816_576),
+    8192: (27, "2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "0.759", -142.4203, 43.3055, 416, 2288, 51, 153, 32_587_776)}
 # spec S4 4: test_schedules(l_pos) by l_pos + 1: (a) Stack A, (b) K = 8 layers, (c) exact, new shift / tail, (d) E5
 TEST_SCHEDULES = {7: ("2/A4,3/A4,2/A4", "2,3,2", "2,2,2,1", "2/E5,2,2,1"),
                   8: ("2/A5,3/A4,3/A5", "2,3,3/A4", "2,3,2,1", "2/E5,2,2,2"),
@@ -5158,8 +5177,8 @@ def selftest_stacka(expect) -> None:
         ok &= (pp.l_q == l and abs(got - lp1) < 5e-5 and abs(s122 - sig) < 5e-5 and transforms_per_msg(pp, "p2") == tr
                and macs_per_msg(pp, "p2") == mac and encv_per_coeff(pp, "p2") == encv and rows_per_coeff(pp) == rows
                and bsk_bytes(pp, "p2") == bsk and bsk_bytes(pp, "p2", word_bytes=4, blocks="all") == bsk // 2)
-    expect(ok, "final presets (two keys, KS_QBITS 26 (64,3,8) / 27 / 27): 2^-128.0815 / -135.7380 / -142.4214 at "
-               "sigma_e = 1, sigma_e max 8.7158 / 17.4705 / 43.3064 at 2^-122, 552 / 2,944, 512 / 2,432, 416 / 2,288, "
+    expect(ok, "final presets (two keys, KS_QBITS 26 (64,3,8) / 27 / 27): 2^-128.0744 / -135.7338 / -142.4203 at "
+               "sigma_e = 1, sigma_e max 8.7110 / 17.4681 / 43.3055 at 2^-122, 552 / 2,944, 512 / 2,432, 416 / 2,288, "
                "EncV / rows 36 / 108, 43 / 129, 51 / 153, BSK 40,697,856 / 33,816,576 / 32,587,776 B (panels: half)")
     runs = ((4096, 2, "2/A4,3/A4,3/A4,2/A4", 0, (4, 5), -107.1483, 5e-5), (8192, 2, "2,3,3,3", 7, (8, 5), -135.6168, 5e-5),
             (2048, 1, "2/A4,3/A4,3/A4", 0, (4, 6), -98.4957, 5e-5), (4096, 2, "", 7, (4, 5), -105.0822, 5e-5),
