@@ -1078,14 +1078,14 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 
 **怎麼用一個 binary 比**：同一個 build 交錯執行 `NTRU_KERNELS=hexl` 和 `NTRU_KERNELS=auto`（或 `avx512`、`scalar`、`HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`）；plan 在每個 process 開始時決定，金鑰的格式跟著它（panel 在產生金鑰時打包）。`FIXED_SEED` 的 build 在每個 back end 的 `CIPHERTEXT_HASH`、`FAILURE_HASH` 和每一行 `BITID` 都必須相同（`scripts/bitid.sh check GOLDEN --env 'NTRU_KERNELS=...'`）；`ENABLE_PROFILE` 的 build 比各段的時間，計數必須相同。
 
-**為什麼 `KERNELS` 預設仍是 `HEXL`**：整個 bootstrap 在開發 VM 上的計時在之後的計時階段；論文的數字只用 c8a.xlarge（Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]），而 c8a 上的關卡 G-K0 還沒有跑。要不要把預設改成 `AUTO` 由使用者決定（plan 8.3 第 1 點）。另外，scalar 的 block 在這台機器上比參照慢（熱的微基準 [M]：scatter、split ×1.8–2.3，single ×4.3–4.7）：沒有 AVX-512 的 CPU 上 `auto` 會選 `scalar`，在那裡很可能比預設的 `hexl` 慢 [Inf]。在這種 CPU 上用預設的 `hexl`；要不要讓 `auto` 在那裡改選 `hexl`、或把 scalar TU 編成 x86-64-v3（plan W7），在那種機器上比過 `hexl` 和 `scalar` 之後由使用者決定（plan 8.3）。
+**為什麼 `KERNELS` 預設仍是 `HEXL`**：開發 VM 上 `auto` 的整個 bootstrap 是 `hexl` 的 ×0.68–0.75（本小節最後的「VM 計時 [M]」），但論文的數字只用 c8a.xlarge（Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]），而 c8a 上的關卡 G-K0 還沒有跑。要不要把預設改成 `AUTO` 由使用者決定（plan 8.3 第 1 點）。另外，scalar 的 block 在這台機器上比參照慢（熱的微基準 [M]：scatter、split ×1.8–2.3，single ×4.3–4.7）：沒有 AVX-512 的 CPU 上 `auto` 會選 `scalar`，在那裡很可能比預設的 `hexl` 慢 [Inf]。在這種 CPU 上用預設的 `hexl`；要不要讓 `auto` 在那裡改選 `hexl`、或把 scalar TU 編成 x86-64-v3（plan W7），在那種機器上比過 `hexl` 和 `scalar` 之後由使用者決定（plan 8.3）。
 
 **Python 模型**（`scripts/noise_model.py`、`scripts/README.md`「R4-2 b 部分」；design_kernels 12、design_stacka 4.4、plan W5）：
 - **BSK 實際存的大小。** `bsk_bytes(p, scheme, k0_derived=False, word_bytes=8)`：`word_bytes=4` 是 kernel 存的 32-bit panel（P2 的 one-hot 和合併金鑰）；奇數 1-bit 層的 `p2_last` 和 P0 路徑的金鑰在每個 back end 都還是 8-byte 列，不受影響。`eval --kernels panel32` 在 counts 表多一列 `BSK MiB as stored`，並印出 P2 BSK 的位元組數（`--json` 是 `sizes_mib.bsk_stored`）；預設的 `--kernels hexl` 輸出和以前逐字相同。n=2048 對等設定 48.52 → 24.26 MiB（50,872,320 → 25,436,160 byte），n=4096 對等設定 42.50 → 21.25 MiB，n=8192 對等設定 28.44 → 14.625 MiB（29,818,880 → 15,335,424 byte；`%.2f` 在 C 和 Python 都印 14.62；設計文件的 14.22 假設 `p2_last` 也打包）[Mod]；三個升高 KS 的 preset 38.81 → 19.41、34.00 → 17.00、28.44 → 14.625 MiB。這些和 C++ 的 `sizes` 行（`NTRU_KERNELS=auto`）相同。8-byte 的值和 6acfae1 golden 裡 `2048_parity`、`8192_parity`、`2048_var8_p2_k0`、`8192_var8_p2_k0` 的 `BITID size.bsk_bytes` 逐 byte 相同（`selftest`）；`BITID` 行一直是這個 8-byte 的值，所以每個 back end 都相同。
 - **MAC plan 的模型。** `mac_plan(p, backend, k0_derived)` 用和 `include/kernels/Bounds.h` 相同的整數不等式（`block_bounds_ok`），照 C++ plan（`kern::plan_mac`）的規則挑每種層型的 block 組和 forward 模式（block 組依 back end 的順序，模式從最寬鬆的 RAW 試起，含 seam 的上限）：VAR8 每種層型都是 IFMA52 TWO_Q；論文的 Q（L5，也包括 L7 列）IFMA52 RAW；108,986,369 是 U32 RAW（K_0 推出時中間層 U32 TWO_Q）；203,274,241 第一層 U32 RAW、中間層 U32 TWO_Q；avx512 在 VAR8 是 U32 RAW。IFMA52 的 RAW 到 Q = 14,644,354（2^23.8）、TWO_Q 到 47,453,132（2^25.5）、CANON 到 2^26 − 1（`selftest` 在邊界上和外一步檢查）。這些和 C++ 的 `kernels:` 行、`[kern-layer]` 的第一項相同（對等設定、F3、U32 邊界、L7 的 build 都比過）；兩邊不一致時以 C++ 為準。
 - **分段成本模型。** `cost_segments(p, "p2", unit_costs)` 是和 Stack A 共用的函式（design_stacka 4.4 的式子和鍵：c_tr、c_mac、c_dec、c_move、c_mono、c_mac1、c_move1、c_fixed(n)、c_ks(n)），把每個 message 的時間拆成 profile 報表的段（transforms、MAC、decomposition、move、fixed、external KS）。c_tr 依每種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑（上面的 plan）。只算 transform 的 `cost_terms`（`tables` 用它）不變。
   - preset `hexl-vm`：design_stacka 4.4 的第一輪 profile 值，在 R4-5 對齊工作區之前量的（pre-alignment，[M-prev]）；n=2048 P2-VAR8 L4 算出 2761.5 µs，第一輪量到 2761.6。
-  - preset `kernels-vm`（ifma）[Mod]：transform 用 R4-2 第一部分 in situ 量的係數（CANON ×0.97、TWO_Q ×0.95、RAW ×0.91 [M]），乘加用 design_kernels 9.1 熱微基準範圍的中點（2-bit 層 IFMA52 ×0.235、U32 ×0.305；single key 和單項式 ×0.45／×0.51），move ×0.9 [A]。kernels-vm ÷ hexl-vm：三個對等設定 ×0.711／×0.712／×0.747，三個升高 KS 的 preset ×0.715／×0.717／×0.746（n = 2048／4096／8192）[Mod]；乘加的係數換成這一部分 in situ 量到的 ×0.275，分別是 ×0.724／×0.725／×0.758 和 ×0.728／×0.730／×0.756。這只是模型；計時階段用這一步自己的 ABAB profile 換掉兩組 preset。
+  - preset `kernels-vm`（ifma）[Mod]：transform 用 R4-2 第一部分 in situ 量的係數（CANON ×0.97、TWO_Q ×0.95、RAW ×0.91 [M]），乘加用 design_kernels 9.1 熱微基準範圍的中點（2-bit 層 IFMA52 ×0.235、U32 ×0.305；single key 和單項式 ×0.45／×0.51），move ×0.9 [A]。kernels-vm ÷ hexl-vm：三個對等設定 ×0.711／×0.712／×0.747，三個升高 KS 的 preset ×0.715／×0.717／×0.746（n = 2048／4096／8192）[Mod]；乘加的係數換成這一部分 in situ 量到的 ×0.275，分別是 ×0.724／×0.725／×0.758 和 ×0.728／×0.730／×0.756。這只是模型；計時階段已經用這一步自己的 ABAB profile 換掉兩組 preset（見本小節最後的「VM 計時 [M]」），上面兩點是換之前的值。
   - `eval --p2 --cost segments [--unit-costs NAME|FILE.json ...]`：每組單位成本一欄、和第一組的比值，以及每組的 back end、每種層型的 MAC 路徑和 forward 模式。使用者在 c8a 上跑的 profile（`NTRU_KERNELS=hexl` 和 `auto`）可以寫成 JSON（格式、`"base"`、從 profile 報表推出每個鍵的方法見 `scripts/README.md`），用 `--unit-costs` 直接得到 c8a 上的分段比值。
 - 驗證 [M]：`selftest` 多 25 項，全部通過；`tables`、`eval`（含 `--json`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 不加新旗標時的輸出和 f6a6426 逐字相同（54 個指令逐 byte 比對：只有 `selftest` 多的那 25 行和 `eval --help` 的三個新旗標不同）。審查時重算了上面的大小、邊界和比值，都相同。
 
@@ -1099,7 +1099,7 @@ HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=avx512 ./build/ntru_bench   # U32 engine
 - `scripts/check_isa.sh`（對等設定的 TEST build）：PASS。block 那一段的 spill 表（資訊）在 S/EXACT 變成 template 參數之後是空的（它找的是舊的 6 個參數的名字）：這一段修正了，表又和上面相同（IFMA52 D = 2..5 存的 0、D = 4／5 推出的 2／4；U32 avx512 46／84、ifma 62／102）。
 - ASan + UBSan 的 TEST build（對等設定）：`NTRU_TESTS=kern-layer,threads`、`NTRU_KERNELS=auto`，36 項全部通過，沒有 sanitizer 的報告。
 - 測試抓不抓得到整合的錯（repository 外的副本，一次改壞一處，對等設定的 TEST build，`NTRU_TESTS=kern-layer`）：在類別中間結束的 split piece 的最後一個 block 不把 carry 寫進 tail，14 項中 6 項失敗；在類別結尾結束的 split piece 用 LAST 而不是 LAST_TAIL，8 項；中間層的分解用 RAW 而 plan 檢查的是 TWO_Q（IFMA52 的乘積超過 2^52），9 項；推出 K_0 的 KC 照 A = 1 算（今天的 K3）而 digit 列是 TWO_Q／RAW，4 項；CMux 的一個 block 混了 j < rot 和 j ≥ rot 的列，1 項（P0 路徑：rot = 1、2 時會跨過）；整個類別的 head 寫到錯的類別列，7 項；sign step 寫到 D 列而不是原位寫回 ACC，1 項；推出 K_0 的層用了 K_0 存的表項，4 項。每一個都被 `[kern-layer]` 抓到。
-- 計時：沒有（這一段只看正確性、計數和大小；整個 bootstrap 的計時在之後的計時階段）。
+- 計時：沒有（這一段只看正確性、計數和大小；整個 bootstrap 的計時見本小節最後的「VM 計時 [M]」）。
 
 **審查與修正（b 部分）**
 
@@ -1149,7 +1149,56 @@ validator（測試矩陣）和 reviewer 檢查 8ffdd3a：validator 的每一項�
 - 逐位元（`scripts/bitid.sh check S3a_6acfae1.txt`）：`--full --env 'NTRU_KERNELS=auto'` 51 組 PASS，3,684 行都相同，沒有改變、缺少或新增的行（`kernels=ifma in 51 runs`）；其中三個對等設定和三個升高 KS 的 preset 的 FAILURE_PROBABILITY 行（`FAILURE_HASH`、`fail.*`、`probe.*`，共 306 行）逐行相同。`--quick` 的預設 build 10 組 PASS，771 行相同，沒有改變、缺少或新增的行（`kernels=hexl in 10 runs`）；同一個 build 目錄加 `--env 'NTRU_KERNELS=auto'`、`'NTRU_KERNELS=avx512'`、`'NTRU_KERNELS=scalar'`：每一行都相同（`kernels=ifma`、`kernels=avx512`、`kernels=scalar in 10 runs`）。
 - Python：`selftest` 0 個失敗（這一段沒有改 `scripts/noise_model.py`）。
 - golden：之後的步驟用這一步最後的 commit 在乾淨的 worktree 上記錄的 `/home/user/builds/golden/S3b_<commit>.txt`（`bitid.sh record --full`，預設 build）。
-- 計時：沒有（這一階段不計時；R-R2、R-R8 留給 Tune 階段）。
+- 計時：沒有（這一階段不計時；計時見下面的「VM 計時 [M]」。R-R2、R-R8 原本留給 Tune 階段；目標已經達成，依 workflow 的規則 Tune 階段只在目標沒有達成時才跑，所以兩項留給之後的步驟）。
+
+**VM 計時 [M]**（這台 4 vCPU 的開發 VM，程式是 b5047b3。下面是同一台 VM 上成對量測的比值，不是論文數字；論文要用的數字只能來自 c8a，見第 7 節。）
+
+- 方法：同一個 binary 用 `NTRU_KERNELS` 換 back end：`hexl` 是參照的程式（R4-5 和 a 部分的 body、HEXL 的 NTT），`auto` 在這台 VM 上是 `ifma`（IFMA52 engine、IFMA52 + Split52 的 block，每種層型的 digit 列都是 TWO_Q）。`taskset -c 2 nice -n 10`，成對交錯（AB、BA、…）；比值是新 ÷ 舊（`auto` ÷ `hexl`，< 1 是變快），寫中位數（最小–最大）。沒有 `FIXED_SEED`。每組開始前確認機器空閒（同一台 VM 上其他 workflow 的工作在計時期間暫停），每次執行期間其他程式平均只用 0.01–0.09 個 CPU；128 次執行和同一個 process 裡交錯的 36 輪，解密都正確，`kernels:` 行都是要求的 back end。這一次 VM 比 a 部分計時時安靜：同一個 binary 的執行之間差約 ±6%（a 部分 ±10%）。
+- 目標（這一步的驗收第 5 項；使用者的「整體約快 1.3 倍」）：乘加段 ≤ ×0.40、整個 bootstrap ≤ ×0.77，用兩個 process 成對的中位數判斷；transform 段和搬移段只報告（預期 transform ×0.95–0.98，搬移的設計目標 ≤ ×1.00）。**兩個目標都達成**：乘加 ×0.265、整個 ×0.713（20 對）；同一個 process 裡的交錯（下面）也在目標的同一邊。
+
+n=2048 對等設定，`ENABLE_PROFILE`（`BENCH_ITERS=5`），20 對，每個 message 的 µs（中位數）：
+
+| 段 | `hexl` | `auto` | 成對的 `auto` ÷ `hexl` | 抵掉之後（÷ external KS 段） | 目標 |
+| --- | --- | --- | --- | --- | --- |
+| transform | 1620.4 | 1546.3 | ×0.952（0.909–1.038） | ×0.981（0.851–1.033） | 只報告；預期 ×0.95–0.98 |
+| 乘加 | 1025.6 | 271.9 | **×0.265（0.252–0.288）** | ×0.273（0.237–0.289） | ≤ ×0.40：達成 |
+| 分解 | 174.1 | 170.7 | ×0.978（0.929–1.061） | — | — |
+| 搬移 | 79.8 | 76.0 | ×0.948（0.901–1.034） | ×0.973（0.871–1.021） | ≤ ×1.00：達成 |
+| untimed | 41.1 | 39.1 | ×0.965（0.905–1.109） | ×0.977 | — |
+| **整個 bootstrap** | 2942.0 | 2105.1 | **×0.713（0.682–0.778）** | ×0.736（0.638–0.773） | ≤ ×0.77：達成 |
+
+- 絕對時間：`hexl` 2.942 ms／message、`auto` 2.105 ms／message（profile build，每次 5 個 bootstrap）。20 對的整個 bootstrap 都在 ×0.78 以下，19 對在 ×0.77 以下；乘加段 20 對都在 ×0.29 以下。
+- 抵掉的方法：段的成對比值除以兩個 back end 跑同一段程式的段的成對比值，抵掉整個 process 一起變快、變慢的部分。這一步之後乘加段和搬移段的程式不同了；剩下的是分解段（同一個 `gadget_decompose_raw`，只有寫的列不同：block 的工作列或 `w.dig`）和 external KS 段（n 點的 HEXL NTT、它自己的乘加迴圈、modulus switch：程式和列都相同）。用 external KS 段抵掉是上表；用分解段抵掉：transform ×0.971、乘加 ×0.269、搬移 ×0.970、整個 ×0.729。分解段不完全中立：同一個 process 裡 `auto` 的分解慢約 6%（24 輪中 20 輪）——block 的程式先把 4 個 source 分解進 4 × 4 個工作列（128 KiB），參照的程式一直重用 L1 裡的同 4 列 [Inf]——所以用它抵掉會讓 `auto` 多好看 4–7%；external KS 段中立，但只有約 52 µs，一輪一輪的抖動大。
+- 同一個 process 裡交錯（repository 外的小程式，從 a 部分計時的 `ab_insitu.cpp` 改寫，連結 profile build 的 library）：兩個 `AmortizedScheme`，`set_kernels(HEXL)` 和 `set_kernels(AUTO)`，各自的金鑰和密文，各先跑一次不計時的 bootstrap，再 H A、A H 交錯 12 輪，每個輸出都解密檢查，每個 bootstrap 讀全部 stage × 段的計數器。兩種建構順序：
+
+| 建構順序 | 輪數 | transform | 乘加 | 整個 bootstrap | 整個 ÷ external KS 段 | 整個 ÷ 分解段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `hexl` 先 | 12 | ×0.951（0.793–1.097） | **×0.266（0.228–0.314）** | **×0.716（0.602–0.832）** | ×0.724 | ×0.673 |
+| `auto` 先 | 12 | ×0.975（0.887–1.067） | **×0.275（0.253–0.302）** | **×0.736（0.672–0.806）** | ×0.759 | ×0.696 |
+
+  同一個 process 裡前後兩個 bootstrap 仍差到 ±15%，所以每輪的範圍寬；中位數和兩個 process 的結果一致。依 stage 分開：第一層（split block）的乘加 ×0.293，中間層（scatter block）×0.249；第一層的乘加佔主迴圈乘加的 32%（`hexl`）、36%（`auto`）。
+- 計數：profile 的 52 次執行（`hexl`、`ifma`、`avx512`）計數表完全相同，也和 a 部分（6acfae1）相同：每個 message 920 次主迴圈 transform、921 次 accumulator ring 的 transform、3,864.22 次長度 N 的乘加，每次 bootstrap 377,856 個 external product。
+- 熱的微基準（profile 報表的 bench 行，40 次執行的中位數；不是 in situ 的成本）：原位的 NTT，engine ÷ HEXL forward ×0.939、inverse ×0.891；block ÷ 參照：scatter IFMA52 ×0.248、U32 + DoubleMullo ×0.389，split IFMA52 ×0.277，single 加加數 IFMA52 ×0.475，scalar ×2.0–2.6。這次乘加的熱微基準和 in situ（上面依 stage 分開的 ×0.249／×0.293）只差 0–6%，不像 a 部分的 NTT 差很多。
+- 沒有 IFMA 的機器（同一個 profile binary，兩邊都 `HEXL_DISABLE_AVX512IFMA=1`，`avx512` ÷ `hexl`，6 對）：transform ×0.656（0.609–0.699）、乘加 **×0.379（0.353–0.408）**、整個 bootstrap **×0.610（0.568–0.653）**；`hexl` 3.737、`avx512` 2.275 ms／message。同一個 process 裡交錯（6 + 6 輪）：乘加 ×0.368、整個 ×0.587。a 部分只換 NTT 時整個是 ×0.81。
+
+BOOTSTRAP build（沒有 profile），`auto` ÷ `hexl`，各 6 對；peak RSS 是每次執行的 `ru_maxrss`（這台 VM 沒有 `/usr/bin/time`，用一個 `wait4` 的小程式量，就是 `time -v` 印的 Maximum resident set size），6 次的中位數：
+
+| 設定（`BENCH_ITERS`） | `hexl` ms／message | `auto` ms／message | `auto` ÷ `hexl` | peak RSS `hexl` → `auto` |
+| --- | --- | --- | --- | --- |
+| n=2048 對等設定（5） | 2.790 | 1.965 | **×0.683（0.667–0.734）** | 151.0 → 126.8 MiB（−24.1） |
+| n=4096 對等設定（5） | 2.403 | 1.697 | **×0.703（0.652–0.747）** | 193.5 → 172.3 MiB（−21.2） |
+| n=8192 對等設定（2） | 1.931 | 1.411 | **×0.746（0.672–0.768）** | 420.9 → 407.4 MiB（−13.5） |
+| n=2048 升高模數的 preset（5） | 2.346 | 1.666 | **×0.713（0.689–0.750）** | 102.3 → 83.0 MiB（−19.3） |
+| n=4096 升高模數的 preset（5） | 2.009 | 1.371 | **×0.697（0.650–0.727）** | 139.4 → 122.6 MiB（−16.9） |
+| n=8192 升高模數的 preset（2） | 1.882 | 1.373 | **×0.725（0.629–0.761）** | 298.1 → 284.5 MiB（−13.6） |
+
+- 36 對都是 `auto` 比較快。預期（乘加的目標成立時）是對等設定 ×0.75–0.82，實際更好。沒有 profile 的 build 比 profile build 的 ×0.713 再低一些：profile 在每一段前後讀 rdtsc，兩個 back end 都多花一樣的時間，把比值往 1 拉 [Inf]。n=8192 的比值較高：它的奇數 1-bit 層和 `ksk_aut` 走 single block（熱的微基準 ×0.48），乘加省得比較少 [Inf；下面的模型也是 ×0.75]。
+- peak RSS 少的就是 BSK 打包成 u32 panel 省下的（`sizes` 行：24.26、21.25、14.62、19.41、17.00、14.62 MiB，分別是 48.52、42.50、28.44、38.81、34.00、28.44 MiB 的 8-byte 列）；`Poly` 金鑰一層一層地釋放，peak 沒有升高。
+- 多執行緒（參考，各 2 次）：`THREADS=4` 的 n=2048 升高模數 preset，`BENCH_THREADS=1,4`、`BENCH_ITERS=3`、`OMP_WAIT_POLICY=passive OMP_PROC_BIND=close OMP_PLACES=cores`：`hexl` 的 T = 1 是 2.24、T = 4 是 0.687 ms／message，`auto` 是 1.63、0.470；`auto` ÷ `hexl` 在 T = 1 是 ×0.735／×0.722、T = 4 是 ×0.685／×0.683；T = 4 的加速 ×3.13–3.59，每次執行 T = 1 和 T = 4 的密文都相同。
+- 單位成本：`scripts/noise_model.py` 的兩組 preset 換成這一次 profile 的值（`hexl-vm` 取 `hexl` 那邊、`kernels-vm` 取 `auto` 那邊，每個計數的中位數；8f34872）：`hexl-vm` c_tr 1.741、c_mac 0.2494、c_mono 0.5291、c_dec 0.9075、c_move 0.3255、c_fixed(2048) 79.90 µs；`kernels-vm` c_tr（TWO_Q）1.662、c_mac（IFMA52）0.06072、c_mono 0.2060、c_dec 0.8905、c_move 0.3035、c_fixed(2048) 77.61 [M]。乘加段依同一個 process 裡量到的第一層佔比分成 c_mac 和 c_mono；`kernels-vm` 的 CANON、RAW 用 a 部分 in situ 的比例，U32 用上面沒有 IFMA 那組的 `avx512` 那邊，single key 用熱的 bench 行；n=2048 量不到的 c_mac1、c_move1（奇數層）、c_ks、n = 4096／8192 的 c_fixed 沿用第一輪的值（照比例換算）[A]。兩組 preset 重現 n=2048 對等設定量到的每一段（`selftest`）。用它們算其他設定：`kernels-vm` ÷ `hexl-vm` 在三個對等設定是 ×0.716／×0.718／×0.754、三個 preset ×0.719／×0.722／×0.752 [Mod]，比上表 BOOTSTRAP 量到的高 0.006–0.033（profile 的 rdtsc 也在單位成本裡）。舊的 preset（第一輪的值和設計的係數）留在檔案裡，附來源。
+- 工作列的位置（A9；同一個 process 的小程式印出、gdb 在 BOOTSTRAP binary 的 IFMA52 D = 5 MIDDLE scatter block 讀 `ScatterArgs` 確認）：`blk` 的固定列在 mod 4096 的 64、128、…、1088（每列錯開 64 byte），4 個 source 的 digit 列在 1152、1216、1280、1344（同一個 source 的 4 列是連續的 8 KiB 列，位置相同），panel 是另外的配置。但 block 的 4 個輸出／第 0 列（accumulator 的列，每列 8 KiB）都在 64，和 carry 第 0 列相同，錯開的方向又和 slot vector 前進的方向相同：就是審查的 R-R2。這只影響速度；兩個目標在現在的排法下已經達成，所以這一步不調它（依 workflow 的規則，Tune 階段只在目標沒有達成時才跑），留給之後的步驟；它值多少沒有量過 [Inf]。
+- `KERNELS` 的預設仍是 `HEXL`：這台 VM 上 `auto` 快了約 1.4 倍（×0.68–0.75），而且輸出逐位元相同；但論文的數字只用 c8a.xlarge（Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]），關卡 G-K0 也還沒有跑。要不要改成 `AUTO` 由使用者決定（plan 8.3 第 1 點）。
+- 換算到 c8a 只是 [E]：COMPARISON.md 的對等設定換算值（1.25／1.09／0.80 ms）乘上表的比值，是 0.85／0.77／0.60 ms；n=2048 低於使用者說的約 0.95 ms。換算值是在 R4-5 對齊工作區之前得到的（這台 VM 上對齊快了約 ×1.15），也沒有在 Zen 5 上驗證過 [A]。真正的數字要等使用者在 c8a 上的執行（本小節的「c8a 上要回報的」、第 7 節）。
 
 
 
