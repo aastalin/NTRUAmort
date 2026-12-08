@@ -22,8 +22,10 @@
 # of its name (every FUNC symbol of the object, local ones included). A name two kernel objects define
 # counts for both (ifma.cpp and ifma_u32.cpp instantiate some of the same internal templates).
 # Information (not a check): zmm stack accesses (spill stores and reloads relative to rsp / rbp) of
-# the K = 4 MIDDLE-shape scatter bodies (the hot blocks of the 2-bit layers), per TU and D, with a
-# WARNING when an IFMA52 one with D <= 5 has any (the design keeps them at 0).
+# the MIDDLE-shape scatter bodies with their own D (the hot blocks of the layers m >= 1: K = 4 with
+# S = 4, and, R4-3b, K = 8 with S = 8 in key-major order; exact and approximate gadgets), per TU and
+# D, with a WARNING when an IFMA52 K = 4 exact one with D <= 5, or an IFMA52 K = 8 one, has any (the
+# design keeps them at 0).
 # Exit 0 if every check passes, 1 on a violation, 2 on a usage error (missing files or tools).
 # Tools: objdump, readelf, gcc-nm (or NM=...; it reads the LTO objects of ntru_lib), c++filt.
 set -u
@@ -143,31 +145,46 @@ for t in "${KTUS[@]}"; do
     fi
 done
 
-# information: zmm stack accesses of the hot K = 4 scatter bodies (MIDDLE shape, own D), per kernel TU
-echo "   zmm stack accesses (spills) of the K = 4 MIDDLE scatter bodies (information; stored / derived K_0, by D):"
+# information: zmm stack accesses of the hot scatter bodies (MIDDLE shape, own D), per kernel TU: K = 4 (S = 4) and,
+# R4-3b, K = 8 (S = 8, key-major order), of exact and approximate gadgets. --show-all-symbols: a body GCC folded into
+# another with the same code (identical code folding: an approximate gadget's MIDDLE body is the exact one's) is an
+# alias at the same address, listed with the counts of that code.
+echo "   zmm stack accesses (spills) of the MIDDLE scatter bodies (information; K=4 S=4 and K=8 S=8, exact and approximate gadgets,"
+echo "   stored (s) / derived (d) K_0, by D):"
 for t in "${KTUS[@]}"; do
-    objdump -d --no-show-raw-insn -C "$KDIR/$t.cpp.o" | awk -v t="$t" '
-        function flush(   s, mac, f, d, der) {
-            if (fn == "") return
+    objdump -d --no-show-raw-insn --show-all-symbols -C "$KDIR/$t.cpp.o" | awk -v t="$t" '
+        function record(fn,   s, mac, f, d, der, k, key) {
             gsub(/kern::[a-z0-9_]+::\(anonymous namespace\)::/, "", fn)
-            # scatter_body<Mac, true, S = 4u, K = 4u, D, derived, false, true>: aligned, S = K = 4, its own D (not 0:
-            # the runtime-D body), the MIDDLE shape (no wrap), an exact gadget
-            if (match(fn, /scatter_body<[A-Za-z0-9_]+(<[A-Za-z0-9_]+>)?, true, 4u, 4u, [1-9][0-9]*u, (false|true), false, true>/)) {
-                s = substr(fn, RSTART, RLENGTH)
-                split(s, f, ", ")
-                mac = f[1]; sub(/^scatter_body</, "", mac)
-                d = f[5]; sub(/u$/, "", d); der = f[6]
-                acc[mac] = acc[mac] (acc[mac] == "" ? "" : " ") "D" d (der == "true" ? "d" : "s") "=" nz
-                if (!(mac in seen)) { seen[mac] = 1; order[++no] = mac }
-                if (mac == "MacIFMA52" && der == "false" && d + 0 <= 5 && nz > 0) warn = warn " D=" d "(" nz ")"
-            }
+            # scatter_body<Mac, true, S, K, D, derived, false, exact>: aligned, (S, K) = (4, 4) or (8, 8), its own D (not 0:
+            # the runtime-D body), the MIDDLE shape (no wrap)
+            if (!match(fn, /scatter_body<[A-Za-z0-9_]+(<[A-Za-z0-9_]+>)?, true, (4u, 4u|8u, 8u), [1-9][0-9]*u, (false|true), false, (true|false)>/)) return
+            s = substr(fn, RSTART, RLENGTH)
+            split(s, f, ", ")
+            mac = f[1]; sub(/^scatter_body</, "", mac)
+            k = f[4]; sub(/u$/, "", k)
+            d = f[5]; sub(/u$/, "", d); der = f[6]
+            key = mac ": K" k (f[8] ~ /^false/ ? " approximate" : "")
+            if (key in seen_d && index(seen_d[key], " D" d (der == "true" ? "d" : "s") "=")) return
+            seen_d[key] = seen_d[key] " D" d (der == "true" ? "d" : "s") "=" nz
+            if (!(key in seen)) { seen[key] = 1; order[++no] = key }
+            if (mac == "MacIFMA52" && k == "4" && f[8] ~ /^true/ && der == "false" && d + 0 <= 5 && nz > 0) warn = warn " D=" d "(" nz ")"
+            if (mac == "MacIFMA52" && k == "8" && nz > 0) warn8 = warn8 " D=" d (f[8] ~ /^false/ ? " approximate" : "") "(" nz ")"
         }
-        /^[0-9a-f]+ <.*>:$/ { flush(); fn = $0; nz = 0; next }
-        fn != "" && /^ +[0-9a-f]+:\t/ && /zmm/ && /\(%(rsp|rbp)\)/ { nz++ }
+        function flush(   i) {
+            for (i = 1; i <= ng; i++) record(grp[i])
+            ng = 0
+        }
+        /^[0-9a-f]+ <.*>:$/ {
+            name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
+            if (ng > 0 && ni == 0) { grp[++ng] = name; next }   # another symbol at the same address
+            flush(); grp[ng = 1] = name; nz = 0; ni = 0; next
+        }
+        ng > 0 && /^ +[0-9a-f]+:\t/ { ni++; if ($0 ~ /zmm/ && $0 ~ /\(%(rsp|rbp)\)/) nz++ }
         END {
             flush()
-            for (i = 1; i <= no; i++) print "     " t ": " order[i] ": " acc[order[i]]
+            for (i = 1; i <= no; i++) print "     " t ": " order[i] ":" seen_d[order[i]]
             if (warn != "") print "     WARNING " t ": zmm spills in the IFMA52 K=4 stored blocks with D <= 5:" warn
+            if (warn8 != "") print "     WARNING " t ": zmm spills in the IFMA52 K=8 (key-major) blocks:" warn8
         }'
 done
 
