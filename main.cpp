@@ -1634,17 +1634,70 @@ void print_key_ratio(const NoiseStats& key_stats, const noise::Budget* model)
 }
 
 #ifdef P_FAIL_CLAIM
+// R4 final (F4): the claim gate's verdict, shared by the [claim] line and BITID fail.claim.pass. The pooled SE
+// r / sqrt(2S) treats the S samples as independent, but the output error has a mean that depends on the key set, so
+// r also varies from key set to key set: at the presets sd(r_k) / sqrt(16) = 0.0019-0.0025 against a pooled SE of
+// 0.0011-0.0012 [M, S4a stats.md 5]. With K >= 4 key sets the gate takes the spread of the per-key ratios r_k =
+// rms_k / model sigma into account: SE_keys = sd(r_k) / sqrt(K) (sd with K - 1) and SE_gate = max(SE, SE_keys); with
+// fewer key sets SE_gate = SE (bitid's rows run 2 key sets: their lines do not change). Coverage: with the SE from the
+// sd of K key sets, r + 2 SE_gate is a one-sided bound of coverage P(T_{K-1} <= 2) = 0.968 / 0.957 / 0.930 at K = 16 /
+// 8 / 4 (normal: 0.977) [Exact, numerical t CDF]; the max with r / sqrt(2S) keeps a small K from a too small SE.
+const size_t CLAIM_MIN_KEYS = 4;
+struct ClaimGate {
+    size_t K = 0;              // key sets
+    bool keys = false;         // K >= CLAIM_MIN_KEYS: SE_keys is computed and enters SE_gate
+    double r_max = 0;          // ratio_at_claim()
+    double se = 0;             // pooled r / sqrt(2S)
+    double se_keys = 0;        // sd(r_k) / sqrt(K), 0 without `keys`
+    double se_gate = 0;        // max(se, se_keys) with `keys`, else se
+    double bound = 0;          // r + 2 SE_gate
+    bool pass = false;         // bound <= r_max
+};
+
+ClaimGate claim_gate(const noise::Budget& model, const NoiseRatio& pooled)
+{
+    ClaimGate g;
+    g.K       = stats_bootstrap_key.size();
+    g.keys    = g.K>=CLAIM_MIN_KEYS;
+    g.r_max   = ratio_at_claim(model, P_FAIL_CLAIM);
+    g.se      = pooled.se;
+    g.se_gate = pooled.se;
+    if( g.keys ) {
+        std::vector<double> r;
+        double sum = 0;
+        for( const auto& s : stats_bootstrap_key ) {
+            r.push_back(noise_ratio(s, model).r);
+            sum += r.back();
+        }
+        const double K = static_cast<double>(g.K), mean = sum/K;
+        double ss = 0;
+        for( const double v : r ) ss += (v-mean)*(v-mean);
+        g.se_keys = std::sqrt(ss/(K-1.0))/std::sqrt(K);
+        g.se_gate = std::max(g.se, g.se_keys);
+    }
+    g.bound = pooled.r + 2.0*g.se_gate;
+    g.pass  = g.bound <= g.r_max;
+    return g;
+}
+
 // R4-0: claim gate. r_max is the ratio at which this build's p_fail formula reaches 2^claim; the
-// pooled measurement passes iff r + 2 SE <= r_max; a key set is flagged when r_k - 2 SE_k > r_max.
+// pooled measurement passes iff r + 2 SE_gate <= r_max (claim_gate(); SE_gate = SE below 4 key sets);
+// a key set is flagged when r_k - 2 SE_k > r_max.
 void print_claim_gate(const noise::Budget& model, const NoiseRatio& pooled)
 {
-    const double r_max = ratio_at_claim(model, P_FAIL_CLAIM);
-    const double bound = pooled.r + 2.0*pooled.se;
-    const bool pass = bound <= r_max;
+    const ClaimGate g = claim_gate(model, pooled);
+    const double r_max = g.r_max;
+    const bool pass = g.pass;
     printf("[claim] P_FAIL_CLAIM: p_fail <= 2^%d; this build's formula reaches it at r = rms / model sigma = %.4f "
            "(r_max; the model itself, r = 1, gives 2^%.1f)\n", P_FAIL_CLAIM, r_max, model_log2_pfail(model, model_E_out(model), LUT_KAPPA_V));
-    printf("%s[claim] pooled: r + 2 SE = %.4f + 2 x %.4f = %.4f %s r_max %.4f: %s%s\n", pass ? GREEN : RED,
-           pooled.r, pooled.se, bound, pass ? "<=" : ">", r_max, pass ? "PASS" : "FAIL", RESET);
+    if( g.keys ) {   // R4 final (F4): both standard errors; the verdict stays at the end of the line
+        printf("%s[claim] pooled: r + 2 SE_gate = %.4f + 2 x %.4f = %.4f %s r_max %.4f (SE_gate = max(SE = r / sqrt(2S) = %.4f, "
+               "SE over keys = sd(r_k) / sqrt(%zu) = %.4f)): %s%s\n", pass ? GREEN : RED, pooled.r, g.se_gate, g.bound,
+               pass ? "<=" : ">", r_max, g.se, g.K, g.se_keys, pass ? "PASS" : "FAIL", RESET);
+    } else {
+        printf("%s[claim] pooled: r + 2 SE = %.4f + 2 x %.4f = %.4f %s r_max %.4f: %s%s\n", pass ? GREEN : RED,
+               pooled.r, pooled.se, g.bound, pass ? "<=" : ">", r_max, pass ? "PASS" : "FAIL", RESET);
+    }
     std::string flagged;
     for( size_t k=0; k<stats_bootstrap_key.size(); k++ ) {
         const auto x = noise_ratio(stats_bootstrap_key[k], model);
@@ -2061,9 +2114,13 @@ void print_failure_bitid(const noise::Budget* model)
         bitid_f("fail.pooled.se", x.se);
         bitid_f("fail.pooled.log2_pfail_measured", x.log2_p);
 #ifdef P_FAIL_CLAIM
-        const double r_max = ratio_at_claim(*model, P_FAIL_CLAIM);
-        bitid_f("fail.claim.r_max", r_max);
-        bitid_u("fail.claim.pass", x.r + 2.0*x.se <= r_max ? 1 : 0);
+        const ClaimGate g = claim_gate(*model, x);   // R4 final (F4): the [claim] line's verdict
+        bitid_f("fail.claim.r_max", g.r_max);
+        if( g.keys ) {   // only with >= 4 key sets: bitid's rows (2 key sets) keep their lines
+            bitid_f("fail.claim.se_keys", g.se_keys);
+            bitid_f("fail.claim.se_gate", g.se_gate);
+        }
+        bitid_u("fail.claim.pass", g.pass ? 1 : 0);
 #endif
     }
     for( const auto& p : probes ) {
