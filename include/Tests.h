@@ -1169,6 +1169,26 @@ inline void keygen_raised(AmortizedScheme& s, uint64_t p, uint64_t Qk, uint64_t 
     s.gen_automorphism_ks_key();
 }
 
+// R4-4 part two: keygen_raised's key set (two keys, the key switch at Qk with the gadget (base, drop), sigma_e) with the
+// P2 schedule `spec` set right after gen_gadget_matrix() (S4a's rule) and P2 keys instead of P0 keys; ksk_aut only if
+// the schedule ends with a 1-bit tail
+inline void keygen_raised_schedule(AmortizedScheme& s, uint64_t p, uint64_t Qk, uint64_t base, uint64_t drop,
+                                   double sigma_e, const std::string& spec)
+{
+    s.set_message_modulus(p);
+    s.set_two_key(true);
+    s.set_ks_modulus(Qk);
+    fit_test_noise(s);   // R4-4
+    s.gen_sk_key();
+    s.gen_evk_key((5*q+4) / 8);
+    s.gen_gadget_matrix(base, drop, acc_gadget_widths, aut_gadget_widths);
+    s.set_p2_schedule(spec, 0);   // R4-3: draws no random number
+    s.gen_two_key_ksk(sigma_e);
+    s.gen_bs_key_p2((Q+2) / 4);
+    s.gen_ks_key();
+    if( s.p2_has_last() ) s.gen_automorphism_ks_key();
+}
+
 // decompose xs (values mod `mod`) with g; the largest |sum_j g_j d_j - x| (centred mod `mod`) and
 // whether every digit, centred, lies in [-2^(w_j-1), 2^(w_j-1))
 inline std::pair<int64_t, bool> recomposition_check(const helper::Gadget& g, const Poly& xs, uint64_t mod)
@@ -1720,6 +1740,30 @@ inline void test_p4c_floor(AmortizedScheme& scheme)
     }
 }
 
+// wrong outputs of one bootstrap against the output-decryption event, at the model (strict or Poisson) and from the
+// measured errors (the Poisson lambda); t = q/(4p), the half box. [lut34]'s rule (its lambda until R4-4 part two),
+// shared with [lutsched]
+inline bool lut_wrong_rule(size_t wrong, double rms, double mean, double E_model, double t, std::string& text)
+{
+    const double log2n = std::log2(static_cast<double>(n));
+    const double lp_model = log2n + std::log2(noise::lut_dec_prob(0.0, std::sqrt(E_model), t));
+    const double s_meas = std::sqrt(std::max(0.0, rms*rms - mean*mean));
+    const double lambda = static_cast<double>(n)*noise::lut_dec_prob(mean, s_meas, t);
+    char buf[240];
+    if( lp_model < -10.0 ) {
+        snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f < 2^-10: none allowed)", wrong, lp_model);
+        text = buf;
+        return wrong==0;
+    }
+    const auto [lo, hi]     = noise::poisson_interval(lambda, 0.0005);
+    const auto [lo95, hi95] = noise::poisson_interval95(lambda);
+    snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f; measured lambda = n p_dec(mean, s) = %.3g, Poisson 99.9%% interval "
+             "[%llu, %llu], 95%% [%llu, %llu])", wrong, lp_model, lambda, static_cast<unsigned long long>(lo),
+             static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo95), static_cast<unsigned long long>(hi95));
+    text = buf;
+    return wrong>=lo && wrong<=hi;
+}
+
 // [lut34] p = 8 and 16 end to end (design_presets 2.7), with two keys and the external key switch at the 2^28 table
 // prime with its default gadget (512, 2, 10), sigma_e = 1, as [ksraise]: at q the key switch's rounding term alone
 // exceeds the 3/4-bit half box. The count of wrong outputs is the output decryption of a bootstrap of a fresh
@@ -1739,25 +1783,9 @@ inline void test_lut_end_to_end_raised(uint64_t p)
     const double log2n = std::log2(static_cast<double>(n));
     char msg[480];
 
-    // wrong outputs of one bootstrap against the output-decryption event, at the model (strict or Poisson) and
-    // from the measured errors (the Poisson lambda)
+    // wrong outputs of one bootstrap against the output-decryption event (lut_wrong_rule)
     auto wrong_rule = [&](size_t wrong, double rms, double mean, double E_model, std::string& text) {
-        const double lp_model = log2n + std::log2(noise::lut_dec_prob(0.0, std::sqrt(E_model), t));
-        const double s_meas = std::sqrt(std::max(0.0, rms*rms - mean*mean));
-        const double lambda = static_cast<double>(n)*noise::lut_dec_prob(mean, s_meas, t);
-        char buf[240];
-        if( lp_model < -10.0 ) {
-            snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f < 2^-10: none allowed)", wrong, lp_model);
-            text = buf;
-            return wrong==0;
-        }
-        const auto [lo, hi]     = noise::poisson_interval(lambda, 0.0005);
-        const auto [lo95, hi95] = noise::poisson_interval95(lambda);
-        snprintf(buf, sizeof(buf), "%zu wrong (model n p_dec = 2^%.1f; measured lambda = n p_dec(mean, s) = %.3g, Poisson 99.9%% interval "
-                 "[%llu, %llu], 95%% [%llu, %llu])", wrong, lp_model, lambda, static_cast<unsigned long long>(lo),
-                 static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo95), static_cast<unsigned long long>(hi95));
-        text = buf;
-        return wrong>=lo && wrong<=hi;
+        return lut_wrong_rule(wrong, rms, mean, E_model, t, text);
     };
 
     Poly m = generate_random_message(n, q, p);
@@ -7324,6 +7352,153 @@ inline void test_p2k_pieces(AmortizedScheme& scheme)
     }
 }
 
+//---------------------------
+//   R4-4 part two: [lutsched] 3/4-bit lookup tables under the Phase-B P2 schedules
+//---------------------------
+
+// R4-4 part two: the Phase-B shapes (design_presets 2.5, plan 7.2-7.3: 3-bit 2^-100 and 4-bit 2^-94) by l_pos + 1;
+// tags re-balance at every Q (balanced widths), so every TEST build's Q takes them. Each row also holds the shape's
+// EncV and rows per key coefficient, which check S compares with the scheme's (exact, independent of Q: K one-hot keys
+// plus K - 2 merged keys in the first layer and K - 1 in a middle layer; A<L> keeps L - 1 rows, E<L> L rows)
+struct LutSchedShape { size_t bits; uint64_t p; const char* spec; size_t encv, rows; };
+
+inline const LutSchedShape* lut_sched_shape(size_t lpos, uint64_t p)   // nullptr: no shape for this bit count
+{
+    static const LutSchedShape shapes[] = {
+        {  8,  8, "2/A5,3/A4,3/A4",      36, 114 },   // n = 2048
+        {  8, 16, "2/E5,3/A6,3/A6",      36, 180 },
+        { 10,  8, "2/A4,3/A4,3/A4,2/A4", 43, 129 },   // n = 4096
+        { 10, 16, "2/A6,3/A5,3/A5,2/A6", 43, 185 },
+        { 11,  8, "2/A4,3/A4,3/A4,3/A4", 51, 153 },   // n = 8192
+        { 11, 16, "2/A6,3/A5,3/A5,3/A5", 51, 210 },
+    };
+    for( const auto& r : shapes ) if( r.bits==lpos+1 && r.p==p ) return &r;
+    return nullptr;
+}
+
+// [lutsched] R4-4 part two (design_presets 2.5, 2.7): p = 8 or 16 end to end under the Phase-B shape of this l_pos,
+// two keys, the key switch at the 2^28 table prime with its default gadget, sigma_e = 1 ([lut34]'s setting), the
+// build's Q and noise (fit_test_noise). Check S: the scheme runs the shape (its schedule, compared with the shape
+// string split here, and the shape's EncV / rows per coefficient). Check A: the blind rotation rms / sqrt(blind_p2)
+// in p2k::acc_band, the output rms / sqrt(E_p2) in [0.85, 1.15], wrong outputs by lut_wrong_rule; check B: a chained
+// second bootstrap, 0 wrong where the model's next-bootstrap n p_fail < 2^-10 (else a skip line). A skip line for
+// other bit counts and in P2_DERIVE_K0 builds (set_p2_schedule refuses approximate and 3-bit layers there).
+inline void test_lut_sched(uint64_t p)
+{
+    const int bits = 28;
+    const LutSchedShape* sh = lut_sched_shape(l_pos, p);
+    printf("  [lutsched] p=%lu end to end under the Phase-B P2 schedule of l_pos + 1 = %zu bits (%s): two keys, key switch at Q'=%lu "
+           "(2^%d table prime, gadget (%lu, 2, %lu)), sigma_e=1; S: the scheme's schedule, A: blind rotation and output, B: chained "
+           "bootstrap\n", static_cast<unsigned long>(p), l_pos+1, sh ? sh->spec : "none", static_cast<unsigned long>(ks_mod_for_bits(bits)),
+           bits, static_cast<unsigned long>(ks_default_base(bits)), static_cast<unsigned long>(ks_default_drop(bits)));
+    if( !sh ) {
+        printf("    [skip] p=%lu: no Phase-B shape for l_pos + 1 = %zu bits (the shapes cover 8, 10 and 11 bits: n = 2048, 4096 and "
+               "8192 at their l_pos)\n", static_cast<unsigned long>(p), l_pos+1);
+        return;
+    }
+    if( p2k::kDeriveBuild ) {
+        printf("    [skip] p=%lu, %s: a P2_DERIVE_K0 build takes exact 2-bit schedules only (set_p2_schedule refuses approximate and "
+               "3-bit layers)\n", static_cast<unsigned long>(p), sh->spec);
+        return;
+    }
+    const std::string spec = sh->spec;
+    AmortizedScheme s;
+    keygen_raised_schedule(s, p, ks_mod_for_bits(bits), ks_default_base(bits), ks_default_drop(bits), 1.0, spec);
+    char msg[1000];
+
+    // check S: the scheme runs the shape. The expected layers come from splitting the shape string here, not from
+    // p2::Schedule::parse (the code under test)
+    {
+        struct Want { uint32_t k; std::string tag; char kind; size_t L; };
+        std::vector<Want> want;
+        for( size_t pos=0; pos<=spec.size(); ) {
+            const size_t end = std::min(spec.find(',', pos), spec.size());
+            const std::string tok = spec.substr(pos, end-pos);   // k/XL
+            const size_t slash = tok.find('/');
+            Want w;
+            w.k = static_cast<uint32_t>(std::stoul(tok.substr(0, slash)));
+            w.tag = tok.substr(slash+1);
+            w.kind = w.tag[0];
+            w.L = static_cast<size_t>(std::stoul(w.tag.substr(1)));
+            want.push_back(w);
+            pos = end+1;
+        }
+        const p2::Schedule& S = s.p2_schedule();
+        bool ok = !S.is_default && S.text==spec && S.layers.size()==want.size() && S.tags.size()==want.size();
+        std::string layers;
+        for( size_t m=0; m<S.layers.size(); m++ ) {
+            const p2::LayerShape& l = S.layers[m];
+            const helper::Gadget& g = S.gadgets.at(l.gadget);
+            const std::string tag = m<S.tags.size() ? S.tags[m] : "?";
+            layers += (m ? ", " : "") + std::to_string(l.k) + "/" + tag + " " + helper::gadget_str(g);
+            if( m<want.size() && m<S.tags.size() ) {
+                const bool approx = want[m].kind=='A';
+                ok &= l.k==want[m].k && l.K==(uint32_t(1) << want[m].k) && tag==want[m].tag
+                      && g.kind==(approx ? helper::Gadget::APPROX_ACC : helper::Gadget::EXACT)
+                      && g.rows()==(approx ? want[m].L-1 : want[m].L);
+            }
+        }
+        const size_t encv = S.encv_per_coeff(false), encv_s = s.p2_encv_per_coeff(), rows = S.rows_per_coeff(false);
+        ok &= encv==sh->encv && encv_s==sh->encv && rows==sh->rows;
+        snprintf(msg, sizeof(msg), "S p=%lu, shape %s: the scheme's schedule '%s'%s, %zu layers: %s; EncV / rows per key coefficient "
+                 "%zu / %zu (scheme EncV %zu), the shape's %zu / %zu", static_cast<unsigned long>(p), sh->spec, S.text.c_str(),
+                 S.is_default ? " (today's layout)" : "", S.layers.size(), layers.c_str(), encv, rows, encv_s, sh->encv, sh->rows);
+        check(ok, msg);
+    }
+
+    // the model of the key set with its schedule (the scheme's noise); the two-key switch at sigma_e = 1 for check B
+    std::vector<noise::LayerTerm> terms;
+    noise::Budget b = p2k::schedule_model(s, terms);
+    b.V_2k = noise::two_key_variance(n, 1.0, q);
+    const double sb = std::sqrt(b.blind_p2), sigma = std::sqrt(b.E_p2);
+    const double t = static_cast<double>(q)/(4.0*static_cast<double>(p));
+    const helper::Gadget& gk = s.gadget_q;   // the external key switch's gadget at Q'
+    char ks[96];
+    snprintf(ks, sizeof(ks), "KS (B, l, drop) = (%lu, %zu, %lu) at Q'=%lu", static_cast<unsigned long>(gk.base), gk.L,
+             static_cast<unsigned long>(gk.drop), static_cast<unsigned long>(s.ks_modulus()));
+
+    const auto lut1 = s.make_lut(random_lut_table(p, false));
+    const auto lut2 = s.make_lut(random_lut_table(p, false));
+    Poly m = generate_random_message(n, q, p);
+    auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+    Poly e1(n, q), e2(n, q);
+    std::vector<uint64_t> l1(n);
+    for( size_t i=0; i<n; i++ ) { e1[i] = lut1.table[m[i]]; e2[i] = lut2.table[e1[i]]; l1[i] = e1[i]; }
+
+    // check A: the blind rotation alone (T7's measure), then the bootstrap's output
+    BootContext ctx;
+    ctx.set_threads(s.threads());
+    ctx.sched = s.schedule();
+    Poly c1 = ct;
+    const double r_acc = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c1, lut1), lut1.offset, l1, p)/sb;
+    Poly out1 = s.bootstrapping_p2(ct, lut1);
+    double mean1 = 0;
+    const auto [rms1, wrong1] = lut_output_check(s, out1, e1, p, &mean1);
+    {
+        std::string w;
+        const bool w_ok = lut_wrong_rule(wrong1, rms1, mean1, b.E_p2, t, w);
+        const double r_out = rms1/sigma;
+        snprintf(msg, sizeof(msg), "A p=%lu, shape %s, Q=%lu, s2=%g, %s: blind rotation rms / sqrt(blind_p2) %.0f: %.3f (band 0.8-1.15); "
+                 "output rms / sqrt(E_p2) %.0f: %.3f (band 0.85-1.15; mean %+.3f sigma, half box %.0f); %s", static_cast<unsigned long>(p),
+                 sh->spec, static_cast<unsigned long>(Q), s.acc_noise_variance(), ks, sb, r_acc, sigma, r_out, mean1/sigma, t, w.c_str());
+        check(p2k::acc_band(r_acc) && r_out>=0.85 && r_out<=1.15 && w_ok, msg);
+    }
+
+    // check B: a chained second bootstrap reads the first one's output (strict only, where the next-bootstrap model allows it)
+    const double lp_next = std::log2(static_cast<double>(n)) + noise::log2_pfail_lut(b, b.E_p2, q, 1.0);
+    if( lp_next < -10.0 && wrong1==0 ) {
+        Poly out2 = s.bootstrapping_p2(out1, lut2);
+        const auto [rms2, wrong2] = lut_output_check(s, out2, e2, p);
+        snprintf(msg, sizeof(msg), "B p=%lu, shape %s: chained second bootstrap of the output: %zu of %lu outputs wrong (rms %.0f; model "
+                 "next-bootstrap n p_fail = 2^%.1f < 2^-10: none allowed)", static_cast<unsigned long>(p), sh->spec, wrong2,
+                 static_cast<unsigned long>(n), rms2, lp_next);
+        check(wrong2==0, msg);
+    } else {
+        printf("    [skip] check B, p=%lu (chained second bootstrap, 0 wrong): the model's next-bootstrap n p_fail is 2^%.1f%s\n",
+               static_cast<unsigned long>(p), lp_next, lp_next < -10.0 ? " but the first bootstrap had wrong outputs" : " >= 2^-10");
+    }
+}
+
 // Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
 // those groups; without it every group runs.
 inline int run_all()
@@ -7367,6 +7542,7 @@ inline int run_all()
         { "approx", [&]{ test_approx_decomposition(scheme); test_approx_ep(scheme); } },   // R4-3, after the existing groups (their key draws stay)
         { "p2k",    [&]{ test_p2k_single_layer(scheme); test_p2k_small_m(scheme); test_p2k_dropped(scheme); test_p2k_default();
                          test_p2k_end_to_end(); test_p2k_model(); test_p2k_rejections(scheme); test_p2k_pieces(scheme); } },   // R4-3: P2 schedules (T3-T9, T11)
+        { "lutsched", [&]{ test_lut_sched(8); test_lut_sched(16); } },   // R4-4 part two, after every existing group (their key draws stay)
     };
 
     auto lower = [](std::string t) {
