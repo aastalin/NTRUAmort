@@ -240,9 +240,10 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 
 **每層的 MAC plan：`mac_plan_layers(p, backend, k0_derived=False, blocks="current")`。**
 - `blocks="current"`（S4a，`STACKA_BLOCKS = False`，和 C++ 這一步的 `AccRing::p2_blocked` 相同）：one-hot 層只有在 gadget 精確、K = 4、L ≤ L_Q（S3b 依層型規劃的 D = L_acc）時，才用 `mac_plan()` 那一型（first／middle）的 block；其他的層（K = 8、近似、L > L_Q 的精確層，例如 VAR8 L4 build 裡的 `2/E5`）走參照程式（HELPER，digit 列 CANON）。尾層在 gadget 精確且 L ≤ max(L_Q, L_aut) 時用 `odd` 的 single block，否則走參照程式。
+- 尾層的 CMux 步驟和它的 ksk_aut 步驟各自決定：C++ 的 `cmux_layer_ntt` 在兩步都能跑 block 時一次跑最多 S 列的 single block，否則逐列呼叫 `ep_ring`，每一步再各自照 `blocked_step` 跑 S = 1 的 single block 或參照程式。ksk_aut 步驟的 gadget 是 aut gadget（一律精確，critique F4），所以它照舊用 `mac_plan()["aut"]`，尾層是近似或 L > max(L_Q, L_aut) 時也一樣；S = 1 和 S 列的每個乘積成本差別不在模型裡 [A]。
 - `blocks="all"`（S4b 的 plan）：每一層用自己的形狀（K、D = R、精確與否、K_0 是否推出）照 `block_bounds_ok` 挑 block 組和 forward 模式，順序和 `plan_mac` 相同。S4b 會把 `STACKA_BLOCKS` 設成 True，"current" 就等於 "all"。
 - `block_bounds_ok(..., exact=False)`：近似 gadget 的全 digit 形式，每一個運算列都是 < A Q 的 digit 列，src = D (A Q − 1)(Q − 1)；不接受 K_0 推出。VAR8 TWO_Q：K = 8、D = 4 成立，RAW（21 Q）不成立。
-- 尾層的 ksk_aut 步驟照舊用 `mac_plan()["aut"]`。`mac_plan()` 本身不變（今天的排法、S3b 的檢查）。
+- `mac_plan()` 本身不變（今天的排法、S3b 的檢查）。
 
 **每層的成本：`cost_segments(p, "p2", unit_costs, k0_derived=False, blocks="current")`。**
 
@@ -295,7 +296,7 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064 [Mod]，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）[Exact]。
 - S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64 [Mod]。
 - EncV（3-bit 中間層 15 [Exact]），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
-- 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），全 digit 的 block 上限，K_0 推出的拒絕。
+- 每層的 MAC plan（`2/E5,2,2,2` 第 0 層 HELPER、`2,2/E3,2,2` 每層都跑 block、K = 8／近似層 HELPER、尾層 E5 HELPER；`blocks="all"` 時 VAR8 每層 IFMA52 TWO_Q），尾層近似時 CMux 步驟 HELPER、ksk_aut 步驟仍用 `mac_plan()["aut"]`（成本和精確尾層只差 CMux 那一步），全 digit 的 block 上限，K_0 推出的拒絕。
 - 每層的成本和 design_stacka 4.4 的式子相同（8 個 schedule，相對差 < 10^-12；2/A5,3/A4,3/A5 + KS(4,8,4) 是 2630.2 µs [Mod]），`"<path>/K8"` 的計價與退回，每層的 panel 大小。
 - 引擎（用凍結的設計期單位成本，之後 preset 更新不會影響這些檢查）：design_stacka 4.6 的九個點（2^-100、2^-120、NAND 2^-64）選出相同的 schedule、KS gadget 和比值（2^-100：×0.781／×0.842／×0.801 [Mod]），plan 7.1 的三個 preset（KS 在 Q′、兩把鑰匙：×0.673／×0.689／×0.759 [Mod]、p_fail、σ_e 上限，cmake 行和 S4 spec §3.M 的文件行相同），2^-100 點在對等設定 build（`ACC_WIDTHS=5,5,5,5,5`）的 cmake 行，`--uniform` 的列；兩組成本時的排序規則（依 rank 那組排序、每組的 winner 各標一次且是那組最便宜的）；均一的列也是候選（`--blocks current`、KS 在 q、KSK 上限：n=2048 的 2^-100、2^-120，n=4096 的 2^-120，n=8192 的 2^-100，每組的 winner 都不比那組今天的列貴；n=4096 2^-120 的 `kernels-vm` winner 就是今天的列，均一 E5、`ACC_WIDTHS=5,5,5,5,5`、沒有 `P2_SCHEDULE`，×1.000 [Mod]；沒有排法列兩次）。
 

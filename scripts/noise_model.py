@@ -4486,6 +4486,21 @@ def selftest_stacka(expect) -> None:
            "MAC plan per layer, n=2048 VAR8 L4, kernels-vm, blocks current: 2/E5,2,2,2 -> layer 0 HELPER CANON (L = 5 > "
            "L_Q = 4), the rest IFMA52 TWO_Q; 2,2/E3,2,2 -> every layer the type's blocked entry; K = 8 / approximate "
            "-> HELPER; a tail E3 / E4 takes the odd entry, E5 HELPER (L > max(L_Q, L_aut)); blocks all: IFMA52 TWO_Q")
+    # a tail's ksk_aut steps keep mac_plan's "aut" step whatever the tail's gadget: C++ cmux_layer_ntt runs the CMux step
+    # and its ksk_aut steps in multi-row single blocks only when both are blocked, but otherwise cmux_layer_rows calls
+    # ep_ring per step, and each ep_ring takes its own single block (blocked_step; the aut gadget is exact)
+    ka = unit_cost_set(SELFTEST_DESIGN_KERNELS)
+    odd, aut = mac_plan(p81, "ifma")["odd"], mac_plan(p81, "ifma")["aut"]
+    s_e, s_a = (cost_segments(sched(p81, x), "p2", ka) for x in ("2,2,2,2,2,1", "2,2,2,2,2,1/A4"))
+    want_mac = p81.h * (3 * ka["c_mac1"]["HELPER"] - 4 * ka["c_mac1"][odd[0]])
+    want_tr = p81.h * 4 * (ka["c_tr"]["CANON"] - ka["c_tr"][odd[1]])
+    plans = [x["plan"]["aut"] for x in eval_cost_segments(sched(p81, "2,2,2,2,2,1/A4"), [ka], False)]
+    expect(aut != _HELPER and mac_plan_layers(sched(p81, "2,2,2,2,2,1/A4"), "ifma")[-1] == _HELPER
+           and rel(s_a["MAC"] - s_e["MAC"], want_mac) < 1e-9 and rel(s_a["transforms"] - s_e["transforms"], want_tr) < 1e-9
+           and plans == [list(aut)],
+           "a tail's ksk_aut steps keep mac_plan's aut step whatever the tail's gadget (n=8192 2,2,2,2,2,1/A4: the CMux "
+           "step HELPER, the aut steps " + " ".join(aut) + ", as with an exact tail): C++ cmux_layer_rows calls ep_ring per "
+           "step, each on its own single block")
     Q = Q8
     expect(block_bounds_ok("IFMA52", Q, "scatter", 4, 2, K=8, exact=False)
            and not block_bounds_ok("IFMA52", Q, "scatter", 4, 2, K=4, derived=True, exact=False)
