@@ -1699,9 +1699,11 @@ def _lp_at(r: Noise, br: float, kappa: float, lut: bool) -> float:
 
 
 def _sigma_e_max(p: Params, target: float, kappa: float, lut: bool) -> float:
-    """The largest sigma_e of the F -> f_s switch with p_fail <= 2^target (two_key_sigma_for with kappa)."""
+    """The largest sigma_e of the F -> f_s switch with p_fail <= 2^target (two_key_sigma_for with kappa).  E_ksaut
+    once with a 1-bit tail (odd_ksaut, the C++ rule, as the rows' p_fail): a schedule counts it itself, and a uniform
+    row with a tail (n = 8192) gets the sigma_e of the C++ model (R4-4 part two, R11)."""
     def lp(sig):
-        r = noise(replace(p, tk_sigma=sig), "p2")
+        r = noise(replace(p, tk_sigma=sig), "p2", odd_ksaut=True)
         return r.log2_pfail_lut(kappa) if lut else r.log2_pfail
     if lp(0.0) > target:
         return 0.0
@@ -4617,6 +4619,7 @@ def cmd_selftest(a) -> int:
     selftest_kernels(expect)
     selftest_stacka(expect)
     selftest_r4_4(expect)
+    selftest_r4_4b(expect)
     print(f"\n{len(fails)} failure(s)")
     return 1 if fails else 0
 
@@ -4780,6 +4783,25 @@ def selftest_r4_4(expect) -> None:
             worst, detail = math.inf, f" ({e!r})"
         expect(worst < 1e-9, f"R4-4 bitid row {row}: eval {' '.join(flags)} gives the C++ BITID " + ", ".join(c)
                              + f" (max rel. diff {worst:.1e}, < 1e-9)" + detail)
+
+
+def selftest_r4_4b(expect) -> None:
+    """R4-4 part two checks of selftest (spec S5b 5.5), with the frozen design-era costs (SELFTEST_DESIGN_COSTS): the
+    engine's sigma_e max of uniform rows with a 1-bit tail (R11)."""
+    # 8. R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail, as its p_fail and the C++ model do;
+    # n=8192 Phase A 4-bit 2^-94 (E7 x5 + 1/E7, (32,4,7) at 2^27): 16.896 (17.3687 before), the sigma_e of S5a's
+    # R2c report [M-prev]; schedule rows are unchanged (the schedule path counts the tail itself)
+    p = replace(p1_params(8192, 8.0), msg_bits=4)
+    r = search_schedules(p, -96.0, cost_sets=(SELFTEST_DESIGN_COSTS,), ks_qbits=27, two_key=True, uniform=True, Ls=(7,),
+                         top=1, claim=-94)[0]
+    ps = replace(p, schedule=parse_schedule("2/E5,2,2,2,2,1", p.Q, p.l_pos, p.acc_widths), ks_qbits=27, Bq=32, drop_q=7)
+    expect(r["schedule"] == "2/E7,2/E7,2/E7,2/E7,2/E7,1/E7" and r["uniform"]
+           and (r["ks"]["B"], r["ks"]["l"], r["ks"]["drop"]) == (32, 4, 7) and f"{r['sigma_e_max']:.3f}" == "16.896"
+           and f"{r['log2_pfail']:.2f}" == "-131.81"
+           and _sigma_e_max(ps, -96.0, 1.0, True) == two_key_sigma_for(ps, "p2", -96.0, True),
+           f"R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail: n=8192 Phase A 4-bit 2^-94 "
+           f"(E7 x5 + 1/E7, (32,4,7) at 2^27, 2^{r['log2_pfail']:.2f} at sigma_e = 1): {r['sigma_e_max']:.3f} (C++ "
+           f"model 16.896, S5a's R2c report; 17.3687 without it); a schedule's sigma_e max is unchanged")
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
