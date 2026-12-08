@@ -5738,6 +5738,7 @@ inline void test_p2k_default()
     char msg[1024];
     AmortizedScheme s;
     s.set_keep_poly_keys(true);
+    fit_test_noise(s);   // R4-4: the build's noise unless wider than 2p^2 (VAR16+)
     KeygenSteps steps;
     steps.p2_keys = true;
     gen_amortized_keys(s, steps);
@@ -5911,7 +5912,7 @@ inline void test_p2k_default()
             noise::ModelInputs in;
             in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
             in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
-            in.s2 = acc_noise.variance();
+            in.s2 = s.acc_noise_variance();   // R4-4: the scheme's noise
             const double lp = noise::log2_pfail(noise::budget(in).E_p2, q);
             const bool count_wrong = std::log2(static_cast<double>(n)) + lp < -10.0;
             char note[96] = "";
@@ -5931,10 +5932,10 @@ inline void test_p2k_default()
         noise::ModelInputs in;
         in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
         in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
-        in.s2 = acc_noise.variance();
+        in.s2 = s.acc_noise_variance();   // R4-4: the scheme's noise
         in.p_msg = s.message_modulus();
         const noise::Budget b0 = noise::budget(in);
-        const noise::Budget bw = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, acc_noise.variance(),
+        const noise::Budget bw = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, s.acc_noise_variance(),
                                                0.5, 0.5, s.message_modulus());
         const double hh = static_cast<double>(hamming), units = noise::layer_units(2, der);
         const double blind = b0.E_acc0 + hh*(units*static_cast<double>(a) + (tail ? 1.0 : 0.0))*b0.dE_ep + (tail ? b0.E_ksaut : 0.0);
@@ -6019,6 +6020,7 @@ inline void test_p2k_rejections(AmortizedScheme& scheme)
         AmortizedScheme before;
         const bool no_gadget = throws_with([&]{ before.set_p2_schedule(p2k::twos(bits), 0); }, "must come after gen_gadget_matrix()");
         AmortizedScheme t;
+        fit_test_noise(t);   // R4-4
         t.gen_sk_key();
         p2k::gadget_matrix(t);
         const bool accepted = !throws_with([&]{ t.set_p2_schedule("", 0); }, "");   // today's layout again
@@ -6265,6 +6267,7 @@ inline int64_t dropped_part(const helper::Gadget& g, uint64_t mod, uint64_t Om, 
 inline void keygen_schedule(AmortizedScheme& s, const std::string& spec, double sigma_e = 0)
 {
     s.set_keep_poly_keys(true);
+    fit_test_noise(s);   // R4-4: after the caller's set_message_modulus()
     KeygenSteps steps;
     steps.p2_schedule = [spec](AmortizedScheme& t) { t.set_p2_schedule(spec, 0); };
     if( sigma_e>0 ) steps.two_key = [sigma_e](AmortizedScheme& t) { t.gen_two_key_ksk(sigma_e); };
@@ -6280,7 +6283,7 @@ inline noise::Budget schedule_model(const AmortizedScheme& s, std::vector<noise:
     noise::ModelInputs in;
     in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
     in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
-    in.s2 = acc_noise.variance();
+    in.s2 = s.acc_noise_variance();   // R4-4: the scheme's noise
     in.p_msg = s.message_modulus();
     if( s.ks_raised() ) in.q_ks = s.ks_modulus();
     const p2::Schedule& S = s.p2_schedule();
@@ -6383,6 +6386,7 @@ inline void test_p2k_single_layer(AmortizedScheme& scheme)
     char msg[1400];
     AmortizedScheme s4;   // p = 4: what the layers need (f_Q, the gadgets, ksk_aut), no other key
     s4.set_message_modulus(4);
+    fit_test_noise(s4);   // R4-4
     s4.gen_sk_key();
     p2k::gadget_matrix(s4);
     s4.gen_automorphism_ks_key();
@@ -6405,7 +6409,7 @@ inline void test_p2k_single_layer(AmortizedScheme& scheme)
         Poly scaled(n, q);
         for( size_t i=0; i<n; i++ ) scaled[i] = (i%97==3) ? 0 : gen() % (2*N);
         const double nf = p2k::fq_norm2(s), dN = static_cast<double>(N), fv = (nf - 1.0)/dN;   // 1 + N fv = |f_Q|^2 (this key's)
-        const double s2 = acc_noise.variance();
+        const double s2 = s.acc_noise_variance();   // R4-4: the scheme's noise
         const std::vector<Poly> aut_f = folded(original_form(s, s.get_ksk_aut(), s.gadget_aut), s.gadget_aut);
         const double E_ksaut = dN*s2*noise::gadget_gamma2_sum(s.gadget_aut);
         p2k::PhaseOf phase(s);

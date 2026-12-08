@@ -504,12 +504,12 @@ std::vector<noise::LayerTerm> schedule_layer_terms(const p2::Schedule& sched)
 
 // R4-3: one layer's noise per key coefficient, before (q/Q)^2: its digit part and the dropped part of an approximate
 // gadget (noise::layer_noise), with the inputs build_model gives budget(): N, the key noise s2 and fv = 4 p^2 v (v the
-// variance of f', ModelInputs' default)
+// variance of f', ModelInputs' default). R4-4: s2 is the scheme's noise, as build_model's in.s2
 void layer_noise_of(const AmortizedScheme& scheme, const noise::LayerTerm& t, double& digit, double& dropped)
 {
     const noise::ModelInputs in{};
     const double p = static_cast<double>(scheme.message_modulus());
-    noise::layer_noise(t, static_cast<double>(N), acc_noise.variance(), 4.0*p*p*in.v, digit, dropped);
+    noise::layer_noise(t, static_cast<double>(N), scheme.acc_noise_variance(), 4.0*p*p*in.v, digit, dropped);
 }
 
 // model of this build: P2 or the corrected one, with the message modulus and the two-key switch.
