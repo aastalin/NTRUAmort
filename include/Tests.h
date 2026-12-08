@@ -2697,7 +2697,7 @@ inline void test_kern_red()
 // Every word of the test buffers outside the rows (the gaps between the arena's rows, the panel copies' and single
 // keys' padding) holds a canary: after every class and single run the arena's must be unchanged (a store past or
 // before a row; the rows share one allocation, so the sanitizers do not see it), and a load of one that the block
-// uses makes its output wrong (zeros would add nothing).
+// uses makes its output wrong (zeros would add nothing). stdout is flushed before every block call.
 
 namespace kmt {
 
@@ -2938,6 +2938,9 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
                       bool unaligned, bool unaligned_panel, bool generic, bool head_inplace, uint64_t bound, RunStats& st,
                       const std::string& label, int odd = kOddNone)
 {
+    // every line printed so far reaches a redirected log before a block runs (stdout is block-buffered in a file:
+    // a block that faults would otherwise take the last check lines with it)
+    std::fflush(stdout);
     const size_t M = c.M, D = c.D, R = c.R(), S = c.S, nd = c.nd(), d0 = c.d0();
     const size_t P = cuts.size() - 1;
     const bool whole = P==1;
@@ -3090,6 +3093,7 @@ inline uint64_t case_bound(const ClassCase& c)
 inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64_t Q, size_t S, size_t D, uint64_t A,
                        kern::SingleExtra ex, int alias, bool unaligned, bool maxed, uint64_t seed, RunStats& st, const std::string& label)
 {
+    std::fflush(stdout);   // as run_class: the lines printed so far reach a redirected log before the block runs
     std::mt19937_64 gen(seed);
     Arena ar(S*D + 4*S + 4, unaligned);
     std::vector<uint64_t*> a(S*D), add(S), mx(S), my(S), outs(S);
@@ -3644,6 +3648,7 @@ inline void test_kern_mac()
             printf("        (R4-3b Q=%lu: %zu class cases)\n", static_cast<unsigned long>(Qm), cases);
         }
     }
+    std::fflush(stdout);   // [kern-mac]'s lines are in a redirected log whatever a later group does
 }
 
 
