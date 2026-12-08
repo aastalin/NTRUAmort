@@ -180,6 +180,14 @@ raised() {   # $1 = n
         *)    echo "$r -DKS_QBITS=27" ;;
     esac
 }
+# R4-3 (Stack A): the P2 schedule of the plan 7.1 preset of each n (items 1 + 3: the raised preset plus this schedule)
+stacka() {   # $1 = n
+    case $1 in
+        2048) echo "2/A4,3/A4,3/A4" ;;
+        4096) echo "2/A4,3/A4,3/A4,2/A4" ;;
+        8192) echo "2/A4,3/A4,3/A4,3/A4" ;;
+    esac
+}
 CONFIGS=()
 add_n() {   # the full matrix rows of one ring degree
     local n=$1 P="-DPARAM=CONFIG_AMORTIZED_$1" parity
@@ -197,6 +205,14 @@ add_n() {   # the full matrix rows of one ring degree
               "${n}_var8_p2_k0|$P $P2 -DP2_DERIVE_K0=ON"
               "${n}_paper_legacy|$P -DLEGACY_BOOTSTRAP=ON"
               "${n}_raised|$P $(raised $n)")
+    # R4-3 (Stack A): the preset with its schedule; n=2048 also the 2^-100 point (the parity row's flags plus a schedule)
+    # and an exact NAND schedule with K = 8 layers; n=8192 untagged layers with ACC_DROP_BITS (every layer A4)
+    CONFIGS+=("${n}_stacka|$P $(raised $n) -DP2_SCHEDULE=$(stacka $n)")
+    case $n in
+        2048) CONFIGS+=("2048_stacka_q|$P $P2 -DMSG_BITS=2 -DACC_WIDTHS=5,5,5,5,5 -DKS_BQ=4 -DKS_DROP=4 -DP2_SCHEDULE=2/A5,3/A4,3/A5"
+                        "2048_stacka_exact|$P $P2 -DP2_SCHEDULE=2,3,3") ;;
+        8192) CONFIGS+=("8192_stacka_drop|$P $P2 -DMSG_BITS=2 -DKS_BQ=8 -DKS_DROP=5 -DP2_SCHEDULE=2,3,3,3 -DACC_DROP_BITS=7") ;;
+    esac
 }
 if [ "$MATRIX" = quick ]; then
     P="-DPARAM=CONFIG_AMORTIZED_2048"
@@ -204,7 +220,8 @@ if [ "$MATRIX" = quick ]; then
              "2048_var8_p2|$P $P2"
              "2048_var8_p2_lut2|$P $P2 -DMSG_BITS=2"
              "2048_var8_p2_twokey|$P $P2 -DTWO_KEY=ON"
-             "2048_raised|$P $(raised 2048)")
+             "2048_raised|$P $(raised 2048)"
+             "2048_stacka|$P $(raised 2048) -DP2_SCHEDULE=$(stacka 2048)")
 else
     for n in 2048 4096 8192; do add_n $n; done
 fi
