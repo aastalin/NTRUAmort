@@ -2694,6 +2694,10 @@ inline void test_kern_red()
 // exactly one unaligned row (an operand row or an output row of a block's last source, a carry / tail, head or
 // row-0 copy row, the merged panel): the entry must take the unaligned body; the entries' layout, the lookups and
 // the approximate bounds (all-digit sums, derived K_0 refused) at their boundaries.
+// Every word of the test buffers outside the rows (the gaps between the arena's rows, the panel copies' and single
+// keys' padding) holds a canary: after every class and single run the arena's must be unchanged (a store past or
+// before a row; the rows share one allocation, so the sanitizers do not see it), and a load of one that the block
+// uses makes its output wrong (zeros would add nothing).
 
 namespace kmt {
 
@@ -2722,17 +2726,50 @@ inline uint64_t mm(uint64_t a, uint64_t b, uint64_t Q) {
     return static_cast<uint64_t>((u128(a % Q)*(b % Q)) % Q);
 }
 
-// rows of N words in one 64-byte aligned arena: each row on a 64-byte boundary, or one word past it
+// the value of every test-buffer word outside the rows (above every bound, low 32 bits nonzero: a block that loads it
+// and uses it gets a wrong output, where zeros would add nothing)
+constexpr uint64_t kCanary = 0xC3A5C85C97CB3127ULL;
+
+// rows of N words in one 64-byte aligned arena: each row on a 64-byte boundary, or one word past it, in a slot of
+// N + 8 words. The rows start zeroed; every other word (the gaps between the rows, the slots never handed out) holds
+// kCanary. All rows share one allocation (the sanitizers do not see a row's end) and in production the accumulator
+// rows are contiguous: a block that stores one slot vector past or before a row would overwrite its neighbour.
+// clobbered() counts the words outside the rows that lost their canary (a slot handed out again, the split blocks'
+// monomial scratch rows, is counted before it is refilled).
 struct Arena {
+    static constexpr size_t kSlot = kN + 8;
     intel::hexl::AlignedVector64<uint64_t> buf;
-    size_t next = 0;
+    std::vector<uint8_t> off;   // per slot: the word offset of its row (0, 1), 2: never handed out
+    size_t next = 0, lost = 0;
     bool unaligned;
-    Arena(size_t rows, bool una) : buf(rows*(kN + 8) + 16, 0), unaligned(una) {}
+    Arena(size_t rows, bool una) : buf(rows*kSlot + 16, kCanary), off(rows, 2), unaligned(una) {}
     uint64_t* row(bool una_one = false) {   // una_one: this row one word past the boundary (R4-3b: one unaligned row)
-        uint64_t* p = buf.data() + next + ((unaligned || una_one) ? 1 : 0);
-        next += kN + 8;
-        if( next + 8>buf.size() ) throw std::logic_error("kmt::Arena: too few rows");
+        if( next + kSlot + 8>buf.size() ) throw std::logic_error("kmt::Arena: too few rows");
+        const size_t j = next/kSlot, o = (unaligned || una_one) ? 1 : 0;
+        if( off[j]<2 ) {
+            lost += slot_clobbered(j);
+            std::fill(buf.data() + next, buf.data() + next + kSlot, kCanary);
+        }
+        off[j] = static_cast<uint8_t>(o);
+        uint64_t* p = buf.data() + next + o;
+        std::fill(p, p + kN, uint64_t(0));
+        next += kSlot;
         return p;
+    }
+    // the words of slot j outside its row (the whole slot if it has none) that do not hold kCanary
+    size_t slot_clobbered(size_t j) const {
+        const uint64_t* b = buf.data() + j*kSlot;
+        const size_t lo = off[j]<2 ? off[j] : kSlot, hi = off[j]<2 ? off[j] + kN : kSlot;
+        size_t bad = 0;
+        for( size_t w=0; w<lo; w++ ) bad += b[w]!=kCanary ? 1 : 0;
+        for( size_t w=hi; w<kSlot; w++ ) bad += b[w]!=kCanary ? 1 : 0;
+        return bad;
+    }
+    size_t clobbered() const {
+        size_t bad = lost;
+        for( size_t j=0; j<off.size(); j++ ) bad += slot_clobbered(j);
+        for( size_t i=off.size()*kSlot; i<buf.size(); i++ ) bad += buf[i]!=kCanary ? 1 : 0;
+        return bad;
     }
 };
 
@@ -2862,6 +2899,7 @@ inline ClassCase make_case(bool split, uint64_t Q, size_t M, size_t D, uint64_t 
 
 struct RunStats {
     size_t runs = 0, blocks = 0, bad_out = 0, bad_part = 0, over = 0;
+    size_t clobbered = 0;          // test-buffer words outside the rows that lost their canary (stores past or before a row)
     uint64_t max_unreduced = 0;
     std::string first_bad;
     void bad(const std::string& w) { if( first_bad.empty() ) first_bad = w; }
@@ -2894,7 +2932,8 @@ inline const char* odd_name(int o)
 // generic: the table's runtime-D entry (kDGeneric) instead of D's own. head_inplace: a whole class's
 // LAST block completes its head in place (head_out = head), the test then copies it to rows 0..R-1.
 // R4-3b: c.K = 8 (K slot 1, S = 8) and approximate cases (exactness index 1: the operand rows are the digit
-// rows only, the class rows are only written, row0 is null); odd: one unaligned row (OddRow).
+// rows only, the class rows are only written, row0 is null); odd: one unaligned row (OddRow). After the run,
+// the arena's words outside the rows must still hold kCanary (st.clobbered).
 inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const ClassCase& c, const std::vector<size_t>& cuts,
                       bool unaligned, bool unaligned_panel, bool generic, bool head_inplace, uint64_t bound, RunStats& st,
                       const std::string& label, int odd = kOddNone)
@@ -2921,17 +2960,18 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             copy[p].push_back(ar.row(odd==kOddCopy && lastrow));
         }
     }
-    // the panels as the block reads them: the KeyPanel's (64-byte aligned), or copies 4 bytes past it
+    // the panels as the block reads them: the KeyPanel's (64-byte aligned), or copies 4 bytes past it (the copy's
+    // other words: kCanary's low half)
     intel::hexl::AlignedVector64<uint32_t> pb1, pbm;
     const uint32_t* pan1 = c.p1.data();
     const uint32_t* panm = c.pm.data();
     if( unaligned_panel ) {
-        pb1.assign(c.p1.bytes()/4 + 16, 0);
+        pb1.assign(c.p1.bytes()/4 + 16, static_cast<uint32_t>(kCanary));
         std::memcpy(pb1.data() + 1, c.p1.data(), c.p1.bytes());
         pan1 = pb1.data() + 1;
     }
     if( unaligned_panel || odd==kOddMerged ) {
-        pbm.assign(c.pm.bytes()/4 + 16, 0);
+        pbm.assign(c.pm.bytes()/4 + 16, static_cast<uint32_t>(kCanary));
         std::memcpy(pbm.data() + 1, c.pm.data(), c.pm.bytes());
         panm = pbm.data() + 1;
     }
@@ -3026,6 +3066,7 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             if( acc[t][k]!=c.partial(t, 0, M, k) ) { st.bad_out++; st.bad(label + ": output " + std::to_string(t) + " differs"); break; }
         }
     }
+    if( const size_t cl = ar.clobbered() ) { st.clobbered += cl; st.bad(label + ": " + std::to_string(cl) + " words outside the rows written"); }
     st.runs++;
 }
 
@@ -3044,7 +3085,8 @@ inline uint64_t case_bound(const ClassCase& c)
 }
 
 // one single-block case: S sources of D rows, one key (RowsU64 rows, read unaligned like a Poly's), the
-// extra term, the aliasing of the outputs; the reference out[s] = extra + sum_d a[s][d] key[d] mod Q
+// extra term, the aliasing of the outputs; the reference out[s] = extra + sum_d a[s][d] key[d] mod Q;
+// the arena's words outside the rows still hold kCanary afterwards (st.clobbered)
 inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64_t Q, size_t S, size_t D, uint64_t A,
                        kern::SingleExtra ex, int alias, bool unaligned, bool maxed, uint64_t seed, RunStats& st, const std::string& label)
 {
@@ -3057,8 +3099,9 @@ inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64
         mx[s] = ar.row(); fill(mx[s], kN, Q, maxed, gen);
         my[s] = ar.row(); fill(my[s], kN, Q, maxed, gen);
     }
-    // the key: D rows of a std::vector, 8 bytes past a 64-byte boundary (as a Poly's rows may be)
-    std::vector<uint64_t> kbuf(D*(kN + 8) + 16);
+    // the key: D rows of a std::vector, 8 bytes past a 64-byte boundary (as a Poly's rows may be; the words between
+    // them: kCanary)
+    std::vector<uint64_t> kbuf(D*(kN + 8) + 16, kCanary);
     std::vector<const uint64_t*> key(D);
     for( size_t d=0; d<D; d++ ) {
         uint64_t* r = kbuf.data() + d*(kN + 8);
@@ -3094,6 +3137,7 @@ inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64
     for( size_t s=0; s<S; s++ ) {
         if( std::memcmp(outs[s], ref.data() + s*kN, kN*8)!=0 ) { st.bad_out++; st.bad(label); break; }
     }
+    if( const size_t cl = ar.clobbered() ) { st.clobbered += cl; st.bad(label + ": " + std::to_string(cl) + " words outside the rows written"); }
 }
 
 // the largest Q with pred(Q) (pred holds at lo, fails at hi), by bisection
@@ -3490,12 +3534,13 @@ inline void test_kern_mac()
         }
         for( size_t i=0; i<sets.size(); i++ ) {
             const kmt::RunStats& s = st[i];
-            const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && (s.runs>0 || !refusals[i].empty());
+            const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && s.clobbered==0 && (s.runs>0 || !refusals[i].empty());
             std::string msg = sets[i].label + " Q=" + std::to_string(Qm) + ": ";
             if( s.runs==0 ) msg += "every block refused, as the plan's check says (" + refusals[i] + ")";
             else msg += std::to_string(s.runs) + " class / single runs, " + std::to_string(s.blocks) + " blocks (digit rows " + As[i]
                       + "), outputs " + std::to_string(s.bad_out) + " wrong, unreduced rows " + std::to_string(s.bad_part) + " not the partial sum, "
-                      + std::to_string(s.over) + " above the bound (largest " + kt::pow2s(s.max_unreduced) + ")"
+                      + std::to_string(s.over) + " above the bound (largest " + kt::pow2s(s.max_unreduced) + "), "
+                      + std::to_string(s.clobbered) + " words outside the rows written"
                       + (refusals[i].empty() ? "" : "; refused: " + refusals[i]);
             if( !s.first_bad.empty() ) msg += "; FIRST FAILURE: " + s.first_bad;
             check(ok, msg.c_str());
@@ -3584,14 +3629,15 @@ inline void test_kern_mac()
             }
             for( size_t i=0; i<sets.size(); i++ ) {
                 const kmt::RunStats& s = st[i];
-                const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && (s.runs>0 || !refusals[i].empty());
+                const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && s.clobbered==0 && (s.runs>0 || !refusals[i].empty());
                 std::string msg = "R4-3b " + sets[i].label + " Q=" + std::to_string(Qm) + " (K=8 exact / approximate scatter, K=4 approximate "
                                   "scatter / split): ";
                 if( s.runs==0 ) msg += "every block refused, as the plan's check says (" + refusals[i] + ")";
                 else msg += std::to_string(s.runs) + " class runs (" + std::to_string(odd_runs[i]) + " with one unaligned row), "
                           + std::to_string(s.blocks) + " blocks (digit rows " + As[i] + "), outputs " + std::to_string(s.bad_out) + " wrong, unreduced rows "
                           + std::to_string(s.bad_part) + " not the partial sum, " + std::to_string(s.over) + " above the bound (largest "
-                          + kt::pow2s(s.max_unreduced) + ")" + (refusals[i].empty() ? "" : "; refused: " + refusals[i]);
+                          + kt::pow2s(s.max_unreduced) + "), " + std::to_string(s.clobbered) + " words outside the rows written"
+                          + (refusals[i].empty() ? "" : "; refused: " + refusals[i]);
                 if( !s.first_bad.empty() ) msg += "; FIRST FAILURE: " + s.first_bad;
                 check(ok, msg.c_str());
             }
