@@ -729,6 +729,125 @@ if(ENABLE_P2 AND ACC_PARAM STREQUAL "PAPER" AND NOT ACC_Q)
                     "the predicted p_fail misses 2^-64 (n=2048: 2^-48). P2 is meant on top of P1: use ACC_PARAM=VAR8 (or VAR4).")
 endif()
 
+# R4-3 (Stack A, include/Schedule.h). P2_SCHEDULE: the P2 layers first to last, comma-separated, each k[/(A|E)L]: the
+# first layer has 2 bits (the sign and gap bit 0: k_0 = 2), then layers of 2 or 3 bits (4 or 8 one-hot keys) and a
+# 1-bit CMux tail, only last; the bits sum to l_pos + 1. /E<L> is the balanced exact L-digit gadget, /A<L> the same
+# without its lowest digit (APPROX_ACC: the lowest bits rounded away with mean zero), L in 2..15; untagged layers take
+# the default gadget. ACC_DROP_BITS=W: the untagged layers drop the default gadget's lowest digit (W must be its width:
+# nothing is re-balanced). Unset (the default), today's layout and gadget, bit-identically, and no definition is added.
+# The key generation checks the schedule again (include/Schedule.h), which is authoritative.
+run_option(P2_SCHEDULE "")     # R4-3: P2 layers first to last, e.g. 2,3,3 or 2/A5,3/A4,3/A5 (first layer: 2 bits = sign + gap bit 0)
+run_option(ACC_DROP_BITS "")   # R4-3: untagged P2 layers drop the lowest digit of the default gadget (W = its width; mean-zero rounding)
+# the default l_pos of the parameter set SET: "static size_t l_pos = <v>;" in its block of include/Param.h ("?" if not found)
+function(param_h_set_lpos SET OUT)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/Param.h" _ph)
+    set(_v "?")
+    string(FIND "${_ph}" "defined(${SET})" _p)
+    if(_p GREATER_EQUAL 0)
+        math(EXPR _p "${_p} + 8")
+        string(SUBSTRING "${_ph}" ${_p} -1 _blk)
+        string(FIND "${_blk}" "defined(CONFIG_" _next)
+        if(_next GREATER_EQUAL 0)
+            string(SUBSTRING "${_blk}" 0 ${_next} _blk)
+        endif()
+        if(_blk MATCHES "static size_t[ \t]+l_pos = ([0-9]+);")
+            set(_v "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    set(${OUT} "${_v}" PARENT_SCOPE)
+endfunction()
+set(_p2s_k3 FALSE)
+if(NOT P2_SCHEDULE STREQUAL "" OR NOT ACC_DROP_BITS STREQUAL "")
+    if(NOT ENABLE_P2)
+        message(FATAL_ERROR "P2_SCHEDULE/ACC_DROP_BITS need ENABLE_P2=ON (P0 and the legacy path keep the exact gadget)")
+    endif()
+    if(NOT PARAM IN_LIST CONFIGS_AMORTIZED)
+        message(FATAL_ERROR "P2_SCHEDULE/ACC_DROP_BITS apply to the amortized parameter sets")
+    endif()
+endif()
+if(NOT P2_SCHEDULE STREQUAL "")
+    if(NOT P2_SCHEDULE MATCHES "^2(/[AE]([2-9]|1[0-5]))?(,[1-3](/[AE]([2-9]|1[0-5]))?)*$")
+        message(FATAL_ERROR "P2_SCHEDULE='${P2_SCHEDULE}' is not a schedule: comma-separated layers k[/(A|E)L] first to last, k in "
+                            "1..3, L in 2..15, the first layer of 2 bits (the sign and gap bit 0: k_0 = 2), e.g. 2,3,3 or 2/A5,3/A4,3/A5")
+    endif()
+    string(REPLACE "," ";" _p2s_layers "${P2_SCHEDULE}")
+    list(LENGTH _p2s_layers _p2s_n)
+    set(_p2s_sum 0)
+    set(_p2s_m 0)
+    foreach(_p2s_layer IN LISTS _p2s_layers)
+        string(SUBSTRING "${_p2s_layer}" 0 1 _p2s_k)
+        math(EXPR _p2s_sum "${_p2s_sum} + ${_p2s_k}")
+        math(EXPR _p2s_last "${_p2s_n} - 1")
+        if(_p2s_k EQUAL 1 AND _p2s_m LESS _p2s_last)
+            message(FATAL_ERROR "P2_SCHEDULE='${P2_SCHEDULE}': layer ${_p2s_m}: a 1-bit layer must be last (the CMux tail)")
+        endif()
+        if(_p2s_k EQUAL 3)
+            set(_p2s_k3 TRUE)
+        endif()
+        math(EXPR _p2s_m "${_p2s_m} + 1")
+    endforeach()
+    if(NOT L_POS STREQUAL "")
+        set(_p2s_lpos "${L_POS}")
+        set(_p2s_lpos_from "L_POS=${L_POS}")
+    else()
+        param_h_set_lpos(${PARAM} _p2s_lpos)
+        set(_p2s_lpos_from "the default of ${PARAM} in include/Param.h; L_POS changes it")
+    endif()
+    if(_p2s_lpos MATCHES "^[0-9]+$")
+        math(EXPR _p2s_bits "${_p2s_lpos} + 1")
+        if(NOT _p2s_sum EQUAL _p2s_bits)
+            message(FATAL_ERROR "P2_SCHEDULE='${P2_SCHEDULE}': the bits sum to ${_p2s_sum}, l_pos + 1 = ${_p2s_bits} (l_pos = "
+                                "${_p2s_lpos}: ${_p2s_lpos_from}); a key coefficient has the sign and l_pos gap bits")
+        endif()
+    else()
+        message(WARNING "P2_SCHEDULE: the default l_pos of ${PARAM} was not found in include/Param.h: the bit sum is checked at "
+                        "key generation only")
+    endif()
+endif()
+if(NOT ACC_DROP_BITS STREQUAL "")
+    if(NOT ACC_DROP_BITS MATCHES "^[1-9][0-9]?$" OR ACC_DROP_BITS GREATER 20)
+        message(FATAL_ERROR "ACC_DROP_BITS must be an integer in 1..20, the width of the default gadget's lowest digit (got "
+                            "'${ACC_DROP_BITS}')")
+    endif()
+    if(ACC_WIDTHS)
+        set(_adb_widths "${ACC_WIDTHS}")
+        set(_adb_from "ACC_WIDTHS=${ACC_WIDTHS}")
+    else()
+        param_h_acc_preset(${ACC_PARAM} ${PARAM} _adb_q _adb_widths _adb_aut _adb_kind _adb_param)
+        set(_adb_from "the preset widths ${_adb_widths} of ACC_PARAM=${ACC_PARAM}")
+    endif()
+    string(REGEX MATCHALL "[0-9]+" _adb_list "${_adb_widths}")
+    list(LENGTH _adb_list _adb_n)
+    if(_adb_n EQUAL 0)
+        message(WARNING "ACC_DROP_BITS: the preset gadget widths of ACC_PARAM=${ACC_PARAM} were not found in include/Param.h: "
+                        "ACC_DROP_BITS is checked at key generation only")
+    elseif(_adb_n LESS 2)
+        message(FATAL_ERROR "ACC_DROP_BITS=${ACC_DROP_BITS}: the default gadget (${_adb_from}) has one digit: dropping it would keep "
+                            "none; ACC_DROP_BITS needs a default gadget of at least 2 digits")
+    else()
+        list(GET _adb_list 0 _adb_w0)
+        if(NOT ACC_DROP_BITS EQUAL _adb_w0)
+            message(FATAL_ERROR "ACC_DROP_BITS=${ACC_DROP_BITS}: the default gadget's lowest digit is ${_adb_w0} bits (${_adb_from}); "
+                                "ACC_DROP_BITS drops exactly that digit and re-balances nothing: give -DACC_DROP_BITS=${_adb_w0}")
+        endif()
+    endif()
+endif()
+if(P2_DERIVE_K0 AND (NOT ACC_DROP_BITS STREQUAL "" OR P2_SCHEDULE MATCHES "/A" OR _p2s_k3))
+    message(FATAL_ERROR "P2_DERIVE_K0 does not go with ACC_DROP_BITS, an /A tag or a 3-bit layer (P2_SCHEDULE='${P2_SCHEDULE}' "
+                        "ACC_DROP_BITS='${ACC_DROP_BITS}'): deriving K_0 = g - K_1 - K_2 - K_3 needs <g^-1(c), g> = c, which an "
+                        "approximate gadget does not give (it gives c - eps), and a derived 3-bit layer would cost 14 noise units "
+                        "instead of 8 (design_stacka 2.4)")
+endif()
+# definitions only when set: the default build keeps today's compile flags (an empty -DACC_DROP_BITS_OVERRIDE= would not
+# compile); include/Param.h falls back to "" and 0. main.cpp's setup_p2_schedule reads them at key generation (it calls
+# AmortizedScheme::set_p2_schedule only when one of them is set).
+if(NOT P2_SCHEDULE STREQUAL "")
+    add_definitions(-DP2_SCHEDULE_SPEC="${P2_SCHEDULE}")
+endif()
+if(NOT ACC_DROP_BITS STREQUAL "")
+    add_definitions(-DACC_DROP_BITS_OVERRIDE=${ACC_DROP_BITS})
+endif()
+
 # R4-2: kernel back end of the accumulator ring (include/kernels/Kernels.h). KERNELS is the build default:
 # HEXL (default: HEXL's NTT and helper.h's MAC, the code paths of R4-5), SCALAR (HEXL's NTT, design_kernels
 # 6.1, and the portable blocked MAC: uint64_t loops), AVX512 (the U32 NTT engine and U32 blocks), IFMA (the
@@ -778,7 +897,7 @@ if(NTRU_CC_IFMA)
     string(APPEND _kern_tus " ifma")
 endif()
 
-message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING} L_POS=${L_POS} "
+message(STATUS "Blind rotation: LEGACY_BOOTSTRAP=${LEGACY_BOOTSTRAP} ENABLE_P2=${ENABLE_P2} P2_DERIVE_K0=${P2_DERIVE_K0} P2_SCHEDULE=${P2_SCHEDULE} ACC_DROP_BITS=${ACC_DROP_BITS} MSG_BITS=${MSG_BITS} TWO_KEY=${TWO_KEY} HAMMING=${HAMMING} L_POS=${L_POS} "
                "KERNELS=${KERNELS} (NTRU_KERNELS overrides it at run time; kernel TUs: ${_kern_tus}); "
                "cached: ENABLE_PROFILE=${ENABLE_PROFILE} ENABLE_MEMORY_CHECK=${ENABLE_MEMORY_CHECK}")
 

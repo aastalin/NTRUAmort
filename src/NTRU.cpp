@@ -278,14 +278,28 @@ Poly NTRUScheme::nand(Poly& a, Poly&b)
 
 std::vector<Poly> NTRUScheme::encryptVec(Poly& data, uint64_t delta)
 {
-    std::vector<Poly> vec = create_poly_vector(l_Q, N, Q);
+    return encryptVec(data, delta, gadget_Q);
+}
 
-    Poly g(N, Q);
+// R4-3: the rows of the gadget g (a P2 schedule layer's; gadget_Q above: the same loop and draws as before). noise =
+// false (TEST builds only, spec S4 3.O): e_j stays 0 and nothing is drawn.
+std::vector<Poly> NTRUScheme::encryptVec(Poly& data, uint64_t delta, const helper::Gadget& g, bool noise)
+{
+#if !defined(RUN_TESTS)
+    if( !noise ) {
+        throw std::logic_error("encryptVec: noiseless keys are for SELECTED_FUNC=TEST only (a row without noise is g_j m in the "
+                               "clear: a BSK made of such rows would publish the key's selection bits)");
+    }
+#endif
+    const size_t R = g.rows();
+    std::vector<Poly> vec = create_poly_vector(R, N, Q);
+
+    Poly e(N, Q);
     auto engine = engine_Q.get();
-    for( size_t i=0; i<l_Q; i++ ) {
-        generate_acc_noise(g, acc_noise_);
-        poly_mul(vec[i], g, finv_acc, *engine_Q, N, Q);
-        vec[i] += gadget_Q.mat[i]*data;
+    for( size_t i=0; i<R; i++ ) {
+        if( noise ) generate_acc_noise(e, acc_noise_);
+        poly_mul(vec[i], e, finv_acc, *engine_Q, N, Q);
+        vec[i] += g.mat[i]*data;
         vec[i].get_ntt_data(engine);
     }
     return vec;
@@ -671,6 +685,11 @@ AmortizedScheme::AmortizedScheme() : NTRUScheme(), f_s(n, q), f_s_inv(n, q)
     // before any key is generated; a back end the CPU lacks throws (main() prints it and exits 1)
     const kern::Request& kr = kern::process_request();
     apply_kernels(kr.backend, kr.source, kern::detect());
+
+    // R4-3: today's P2 layout from the start (gen_gadget_matrix() sets it again with gadget_Q), so that the P2 counts
+    // (p2_layers2(), p2_has_last(), p2_encv_per_coeff()) hold before the gadgets exist, as they did
+    sched_ = p2::Schedule::today(l_pos, gadget_Q);
+    plan_schedule_refs();
 }
 
 
@@ -726,18 +745,26 @@ kern::Plan AmortizedScheme::kernel_plan_for(kern::Backend b, const kern::Caps& c
 
 // R4-2b (tests): the plan of another back end over the same keys. The panels are the same u32 words for every
 // block set (KeyPanel), so a layer keeps or gets them; the Poly keys stay as they are (none is released here).
+// R4-3 (spec S4 3.C; recheck A3): per layer of the schedule, with the predicate of the dispatch, the packing and the
+// release (p2_blocked_rule under the new plan): S3b's refusal per layer (a released layer that the new plan runs on the
+// reference body, or blocked without panels), packing only the layers it runs blocked that have no panels (exact K = 4:
+// a K = 8 or approximate layer never gets a 4-key panel), no panel removed. A scheme without P2 keys has no layer to
+// check (also before gen_gadget_matrix()).
 void AmortizedScheme::rebind_kernels_for_test(kern::Backend b, const kern::Caps* caps)
 {
     const kern::Caps c = caps ? *caps : kern::detect();
     const std::string source = std::string("rebind_kernels_for_test(") + kern::name(b) + ")";
     kern::Plan plan = kern::make_plan(b, source, c, Q, N, kernel_shape());
+    auto blocked = [&](size_t m, const P2Layer& key) {
+        const p2::LayerShape& s = sched_.layers.at(m);
+        return p2_blocked_rule(&plan.mac, s, sched_.gadgets.at(s.gadget), key.k0_derived)!=nullptr;
+    };
     // every P2 layer the new plan runs on the reference body needs its Poly keys; one it runs blocked needs panels,
     // packed from the Poly keys if it has none: checked for every layer before anything changes
     for( size_t k=0; k<p2_layers.size(); k++ ) {
         for( size_t m=0; m<p2_layers[k].size(); m++ ) {
             const P2Layer& key = p2_layers[k][m];
-            const bool blocked = plan.mac.blocked(kern::MacPlan::p2(m==0, key.k0_derived));
-            if( key.poly_released && (!blocked || !key.has_panels()) ) {
+            if( key.poly_released && (!blocked(m, key) || !key.has_panels()) ) {
                 throw std::runtime_error(source + ": key coefficient " + std::to_string(k) + ", layer " + std::to_string(m)
                                          + ": its Poly keys were released at key generation; call set_keep_poly_keys(true) before it");
             }
@@ -750,7 +777,7 @@ void AmortizedScheme::rebind_kernels_for_test(kern::Backend b, const kern::Caps*
     for( size_t k=0; k<p2_layers.size(); k++ ) {
         for( size_t m=0; m<p2_layers[k].size(); m++ ) {
             P2Layer& key = p2_layers[k][m];
-            if( plan.mac.blocked(kern::MacPlan::p2(m==0, key.k0_derived)) && !key.has_panels() ) pack_p2_layer(key, m, Q);
+            if( blocked(m, key) && !key.has_panels() ) pack_p2_layer(key, sched_.layers[m].first ? 0 : 1, Q);
         }
     }
     kplan = std::move(plan);
@@ -862,6 +889,76 @@ AccRing AmortizedScheme::acc_ring() const
     return r;
 }
 
+//---------------------------
+//   R4-3 (Stack A): P2 schedules (spec S4 3.B-3.D)
+//---------------------------
+
+// the reference plan of each gadget of the schedule: the call make_plan makes for gadget_Q (dispatch.cpp: plan_reference(Q,
+// max(L_acc, 1), max(L_aut, 1), 4)), so a gadget equal to gadget_Q gets kplan.ref's values. Serial (rule R5).
+void AmortizedScheme::plan_schedule_refs()
+{
+    const size_t La = std::max<size_t>(kplan.shape.L_aut, 1);
+    sched_ref_.clear();
+    for( const helper::Gadget& g : sched_.gadgets ) sched_ref_.push_back(kern::plan_reference(Q, std::max<size_t>(g.L, 1), La, 4));
+}
+
+bool AmortizedScheme::sched_k0_derived(const p2::LayerShape& s, const helper::Gadget& g)
+{
+#if defined(P2_DERIVE_K0)
+    return !s.tail && s.K==4 && g.kind==helper::Gadget::EXACT && g.drop==0;
+#else
+    (void)s;
+    (void)g;
+    return false;
+#endif
+}
+
+void AmortizedScheme::set_p2_schedule(const std::string& spec, uint32_t drop_bits)
+{
+    const std::string at = helper::str_cat({ "set_p2_schedule('", spec, "', ", std::to_string(drop_bits), "): " });
+    if( has_p2_keys() ) throw std::runtime_error(helper::str_cat({ at, "must come before gen_bs_key_p2() (the P2 keys follow the schedule)" }));
+    if( gadget_Q.L==0 ) {
+        throw std::runtime_error(helper::str_cat({ at, "must come after gen_gadget_matrix() (the schedule's untagged layers take gadget_Q)" }));
+    }
+    p2::Schedule s = p2::Schedule::parse(spec, Q, l_pos, gadget_Q, drop_bits);
+#if defined(P2_DERIVE_K0)
+    if( s.any_approx() || s.any_k3() ) {
+        throw std::runtime_error(helper::str_cat({ at, "P2_DERIVE_K0 does not go with an approximate gadget or a 3-bit layer: deriving "
+                                 "K_0 = g - K_1 - K_2 - K_3 needs <g^-1(c), g> = c, which an approximate gadget does not give (it gives "
+                                 "c - eps), and a derived 3-bit layer would cost 14 noise units instead of 8 (design_stacka 2.4)" }));
+    }
+#endif
+    // a middle layer at shift w = 2^b needs M = n / w >= K sources per class: b + k <= l_pos and 2^l_pos <= n (the
+    // constructor) give it; checked here too, before anything changes
+    for( size_t m=0; m<s.layers.size(); m++ ) {
+        const p2::LayerShape& l = s.layers[m];
+        const size_t M = l.bit_offset<static_cast<uint32_t>(std::bit_width(n)) ? (n >> l.bit_offset) : 0;
+        if( !l.tail && M<l.K ) {
+            throw std::logic_error(helper::str_cat({ at, "layer ", std::to_string(m), ": n / w = ", std::to_string(M), " < K = ",
+                                                     std::to_string(l.K), " sources per class" }));
+        }
+    }
+    sched_ = std::move(s);
+    plan_schedule_refs();
+}
+
+AccRing AmortizedScheme::layer_ring(size_t m) const
+{
+    const p2::LayerShape& s = sched_.layers.at(m);
+    AccRing r = acc_ring();
+    r.g = &sched_.gadgets.at(s.gadget);
+    r.ref = sched_ref_.at(s.gadget);
+    return r;
+}
+
+AccRing AmortizedScheme::ring_for(const helper::Gadget& g) const
+{
+    AccRing r = acc_ring();
+    r.g = &g;
+    r.ref = kern::plan_reference(Q, std::max<size_t>(g.L, 1), std::max<size_t>(kplan.shape.L_aut, 1), 4);
+    return r;
+}
+
 // Every thread's accumulator-ring rows: N words each, and the forward digit rows (g.fwd(): rows 1..L-1
 // of an exact gadget, the rows decompose_ntt_to writes) of the longest of gadget_Q, gadget_aut (a
 // scheme before gen_gadget_matrix() has none) and, when given, the gadget `other` (a caller of the
@@ -927,15 +1024,23 @@ void AmortizedScheme::prepare_context(BootContext& ctx)
     const size_t F = std::max(gadget_Q.fwd(), gadget_aut.fwd());
 #if defined(BLIND_ROTATION_P2)
     if( has_p2_keys() ) {
-  #if defined(P2_DERIVE_K0)
-        const bool derived = true;
-  #else
-        const bool derived = false;
-  #endif
-        const bool b0 = mac.blocked(kern::MacPlan::p2(true, derived)), b2 = mac.blocked(kern::MacPlan::p2(false, derived));
-        if( !b0 || !b2 ) prepare_p2_ws(ctx, 4, gadget_Q);         // the reference bodies' rows
-        if( b0 || b2 )   prepare_p2_ws(ctx, 4, gadget_Q, true);   // the blocks' rows
-        if( p2_has_last() && mac.single(kern::SingleExtra::ADD, gadget_Q.L) ) prepare_blk(ctx, F);
+        // R4-3: every layer of the schedule as its call sizes it: a one-hot layer the reference body's rows (K, its gadget)
+        // or, where p2_blocked_rule runs it blocked, the blocks' rows; the tail its gadget's digit rows and, for an exact
+        // gadget whose CMux step the plan runs blocked, the single blocks' rows (cmux_layer_ntt). For today's layout these
+        // are the calls of before (sizes only grow, so the order does not matter).
+        for( size_t m=0; m<sched_.layers.size(); m++ ) {
+            const p2::LayerShape& s = sched_.layers[m];
+            const helper::Gadget& g = sched_.gadgets[s.gadget];
+            if( s.tail ) {
+                prepare_ws(ctx, &g);
+                if( g.kind==helper::Gadget::EXACT && !g.drop && mac.single(kern::SingleExtra::ADD, g.L) ) {
+                    prepare_blk(ctx, std::max(g.fwd(), gadget_aut.fwd()));
+                }
+                continue;
+            }
+            const bool derived = p2_layers[0].at(m).k0_derived;
+            prepare_p2_ws(ctx, s.K, g, p2_blocked_rule(&mac, s, g, derived)!=nullptr);
+        }
         p2_plans(ctx);   // sizes the seam rows of every layer
         prepare_arrays(ctx, p2_has_last());
     }
@@ -1117,6 +1222,11 @@ void AmortizedScheme::gen_gadget_matrix(uint64_t base_q, uint64_t drop_q,
     const kern::NttEngine engine_before = kplan.ntt;
     kplan = kern::make_plan(kplan.requested, kplan.source, kplan.caps, Q, N, kernel_shape());
     if( kplan.ntt!=engine_before ) throw std::logic_error("gen_gadget_matrix: the kernel plan changed its NTT engine");
+
+    // R4-3: today's P2 layout with gadget_Q (set_p2_schedule() may replace it before the P2 keys) and the reference plans
+    // of its gadgets (gadget_Q's: kplan.ref's values); no random number is drawn
+    sched_ = p2::Schedule::today(l_pos, gadget_Q);
+    plan_schedule_refs();
 
     printf("Gadget decomposition: (b_q,l_q,drop_q)=(%lu,%lu,%lu) widths_Q=%s (l_Q=%lu) widths_aut=%s (l_aut=%lu)\n",
            base_q, l_q, drop_q, helper::gadget_str(gadget_Q).c_str(), l_Q, helper::gadget_str(gadget_aut).c_str(), l_aut);
@@ -1409,11 +1519,20 @@ kern::SingleExtra single_extra(const uint64_t* add, const uint64_t* mul_a)
     return mul_a ? kern::SingleExtra::MUL : add ? kern::SingleExtra::ADD : kern::SingleExtra::NONE;
 }
 
-// the blocked single step of an external product for a gadget of L digits under the MAC plan m, or null (the reference
-// body): ep_ntt's contract allows an addend and an extra product together (no caller passes both), the blocks take one
-const kern::MacStep* blocked_step(const kern::MacPlan& m, const uint64_t* add, const uint64_t* mul_a, size_t L)
+// R4-3: the single blocks (and S3b's P2 blocks) take exact gadgets only: their operand rows start with the source (P0-A
+// folding); an approximate gadget's rows are all digit rows, which the reference path takes (mac_operands)
+bool exact_gadget(const helper::Gadget& g)
 {
-    return (add && mul_a) ? nullptr : m.single(single_extra(add, mul_a), L);
+    return g.kind==helper::Gadget::EXACT && g.drop==0;
+}
+
+// the blocked single step of an external product with the gadget g under the MAC plan m, or null (the reference body):
+// ep_ntt's contract allows an addend and an extra product together (no caller passes both), the blocks take one.
+// R4-3 (spec S4 3.E; recheck A2): exact gadgets only (an approximate one runs the reference path; S4b may add blocks)
+const kern::MacStep* blocked_step(const kern::MacPlan& m, const helper::Gadget& g, const uint64_t* add, const uint64_t* mul_a)
+{
+    if( !exact_gadget(g) ) return nullptr;
+    return (add && mul_a) ? nullptr : m.single(single_extra(add, mul_a), g.L);
 }
 
 // the entry of a blocked single step for S sources of L digits (the plan made sure it exists)
@@ -1463,8 +1582,9 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
     ++ep_count;
 #endif
     const size_t L = g.L;
-    // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode)
-    if( const kern::MacStep* st = blocked_step(kplan.mac, add, mul_a, L) ) {
+    // R4-2b: one single block where the plan runs this step blocked for g (its digit rows in the step's forward mode);
+    // R4-3: exact gadgets only
+    if( const kern::MacStep* st = blocked_step(kplan.mac, g, add, mul_a) ) {
         if( L==0 || w.dig.size()<g.fwd()*N || w.coeff.size()<N || w.t.size()<N ) {
             throw std::runtime_error("decompose_ntt: the workspace rows do not fit a gadget of " + std::to_string(L)
                                      + " digits (size them with prepare_ws())");
@@ -1481,9 +1601,10 @@ void AmortizedScheme::ep_ntt(ThreadWs& w, uint64_t* out, const uint64_t* d_hat, 
         if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
-        size_t t = 0;
-        a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
-        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        // R4-3: the operand rows of g (mac_operands: an exact gadget's d_hat and digit rows 1..L-1 with the folded key, as
+        // before; an approximate gadget's L kept digit rows with the unfolded key), then the extra product
+        size_t t = mac_operands(d_hat, g, w.dig.data(), a);
+        for( size_t j=0; j<t; j++ ) b[j] = key[j].get_ntt_data();
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, red_Q);
@@ -1501,7 +1622,7 @@ void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, Thre
 #endif
     const size_t L = g.L;
     if( ring.mac ) {
-        if( const kern::MacStep* st = blocked_step(*ring.mac, add, mul_a, L) ) {
+        if( const kern::MacStep* st = blocked_step(*ring.mac, g, add, mul_a) ) {   // R4-3: exact gadgets only
             decompose_ring(ring, g, w, d_hat, w.dig.data(), st->fwd);
             PROF_SEG(prof::SEG_MAC);
             PROF_COUNT_MAC(ring.Q, L + (mul_a ? 1 : 0));   // the extra X^a * ACC term of the sign step included
@@ -1515,9 +1636,9 @@ void AmortizedScheme::ep_ring(const AccRing& ring, const helper::Gadget& g, Thre
         if( L+1>helper::kMaxTerms ) throw std::runtime_error("ep_ntt: too many gadget digits");   // checked before any region
         const uint64_t* a[helper::kMaxTerms];
         const uint64_t* b[helper::kMaxTerms];
-        size_t t = 0;
-        a[t] = d_hat; b[t] = key[0].get_ntt_data(); t++;
-        for( size_t j=1; j<L; j++ ) { a[t] = w.dig.data()+(j-1)*N; b[t] = key[j].get_ntt_data(); t++; }
+        // R4-3: the operand rows of g (mac_operands, as ep_ntt), then the extra product
+        size_t t = mac_operands(d_hat, g, w.dig.data(), a);
+        for( size_t j=0; j<t; j++ ) b[j] = key[j].get_ntt_data();
         if( mul_a ) { a[t] = mul_a; b[t] = mul_b; t++; }
         PROF_COUNT_MAC(ring.Q, t);   // the extra X^a * ACC term of the sign step included
         helper::inner_product_lazy(out, a, b, t, add, N, ring.red);
@@ -1539,7 +1660,8 @@ void AmortizedScheme::sign_rotate_ntt(const AccRing& ring, BootContext& ctx, uin
     const std::string sign = kern::ref_refusal(ring.ref, kern::RefStage::P0_SIGN);   // R4-2: (Q-1)(2Q-1) < 2^62
     if( !sign.empty() ) throw std::runtime_error("sign_rotate_ntt: " + sign);
     prepare_ws(ctx, ring.g);
-    if( const kern::MacStep* st = ring.blocked(kern::MacLayer::SINGLE_MUL, ring.g->L) ) {
+    // R4-3: single blocks for an exact gadget only (blocked_step's rule; the P0 sign step's gadget is gadget_Q)
+    if( const kern::MacStep* st = exact_gadget(*ring.g) ? ring.blocked(kern::MacLayer::SINGLE_MUL, ring.g->L) : nullptr ) {
         if( bsk.size()<ring.g->L ) throw std::runtime_error("sign_rotate_ntt: the key has fewer rows than the gadget has digits");
         const LayerBlocks lb = single_blocks(*st, kern::SingleExtra::MUL, ring.g->L);
         prepare_blk(ctx, ring.g->fwd());
@@ -1669,6 +1791,9 @@ void AmortizedScheme::mpmul_ntt(BootContext& ctx, uint64_t*& acc, uint64_t*& buf
 // region per layer (row ranges of par::run_rows).
 // R4-2b: at a ring (the scheme's acc_ring(): exactly the checks and calls of before), with single blocks of up to S
 // rows where the ring's plan runs the CMux steps (and, for the rows j < rot, the ksk_aut steps) blocked.
+// R4-3 (spec S4 3.E; recheck A2): the P2 tail runs at its layer's ring (its gadget, possibly approximate: then the CMux
+// steps run the reference path); the blocked path needs exact gadgets (the CMux step's and the ksk_aut step's, which
+// is always the preset's gadget_aut: critique F4).
 void AmortizedScheme::cmux_layer_ntt(const AccRing& ring, BootContext& ctx, const uint64_t* acc, uint64_t* buf, size_t rot,
                                      const std::vector<Poly>& bsk, const std::vector<Poly>& ksk)
 {
@@ -1680,8 +1805,8 @@ void AmortizedScheme::cmux_layer_ntt(const AccRing& ring, BootContext& ctx, cons
     }
     prepare_ws(ctx, ring.g);
     if( rot ) prepare_ws(ctx, &ga);
-    const kern::MacStep* sa = ring.blocked(kern::MacLayer::SINGLE_ADD, ring.g->L);
-    const kern::MacStep* sn = rot ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
+    const kern::MacStep* sa = exact_gadget(*ring.g) ? ring.blocked(kern::MacLayer::SINGLE_ADD, ring.g->L) : nullptr;
+    const kern::MacStep* sn = rot && exact_gadget(ga) ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
     if( sa && (!rot || sn) ) {
         if( bsk.size()<ring.g->L || (rot && ksk.size()<ga.L) ) {
             throw std::runtime_error("cmux_layer_ntt: a key has fewer rows than its gadget has digits");
