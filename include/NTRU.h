@@ -8,6 +8,7 @@
 #include <functional>
 #include "Param.h"
 #include "helper.h"
+#include "Schedule.h"
 #include "NTTDomain.h"
 #include "Threads.h"
 #include "kernels/Kernels.h"
@@ -221,6 +222,23 @@ inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& r
 }  // namespace par
 
 
+// R4-3 (Stack A, spec S4 3.D): the one rule that decides whether a one-hot P2 layer of shape s with the gadget g (K_0
+// derived or stored) runs S3b's blocked MAC under the MAC plan `mac` (null: the reference bodies), or the reference
+// body (null result). The dispatch (AccRing::p2_blocked), the packing of a layer's keys (make_p2_layer), the release of
+// their Poly keys (gen_bs_key_p2) and rebind_kernels_for_test all ask it, so the four never disagree. S4a's rule: an
+// exact gadget, K = 4 one-hot keys, and at most the D operand rows the plan's step of the layer's type (first or
+// middle, K_0 form) checked its bounds for (they grow with D), i.e. S3b's blocked(type, L). K = 8 layers, approximate
+// gadgets and the 1-bit tail (a CMux layer) take no P2 block in S4a: they run the reference bodies under every back end.
+inline const kern::MacStep* p2_blocked_rule(const kern::MacPlan* mac, const p2::LayerShape& s, const helper::Gadget& g, bool derived)
+{
+    if( !mac || s.tail || s.K!=4 || g.kind!=helper::Gadget::EXACT || g.drop!=0 ) return nullptr;
+    const kern::MacLayer l = kern::MacPlan::p2(s.first, derived);
+    if( !mac->blocked(l) ) return nullptr;
+    const kern::MacStep& st = mac->at(l);
+    return g.L>=1 && g.L<=st.D ? &st : nullptr;
+}
+
+
 //---------------------------
 //   R4-2: the accumulator ring as the P2 layer bodies see it (design_presets 3.5)
 //---------------------------
@@ -237,6 +255,8 @@ inline void run_rows(BootContext& ctx, size_t total, bool first_touch, RowFn&& r
 // points to kplan.mac), or a test's for another back end over the same keys; null (the tests' rings at other
 // moduli) runs the reference body of every layer type. The CMux layers at a ring also take g_aut, the gadget of
 // their ksk_aut step (null: g).
+// R4-3 (Stack A): a P2 schedule's layers each run at a ring with their own gadget (AmortizedScheme::layer_ring);
+// whether a layer runs blocked is decided per layer by p2_blocked_rule.
 struct AccRing {
     uint64_t Q = 0;
     helper::LazyReducer red;
@@ -254,6 +274,11 @@ struct AccRing {
         if( !mac || !mac->blocked(l) ) return nullptr;
         const kern::MacStep& s = mac->at(l);
         return L>=1 && L<=s.D ? &s : nullptr;
+    }
+    // R4-3: the MAC step a P2 layer of shape s with the gadget g (the ring's) runs here, or null for the reference body
+    // (p2_blocked_rule)
+    const kern::MacStep* p2_blocked(const p2::LayerShape& s, const helper::Gadget& g, bool k0_derived) const {
+        return p2_blocked_rule(mac, s, g, k0_derived);
     }
 };
 
@@ -312,7 +337,12 @@ public:
     Poly nand(Poly& a, Poly&b);
 
     /* accumulator */
-    std::vector<Poly> encryptVec(Poly& data, uint64_t delta);
+    std::vector<Poly> encryptVec(Poly& data, uint64_t delta);   // the rows of gadget_Q: encryptVec(data, delta, gadget_Q)
+    // R4-3: g.rows() rows, row j = e_j / f_Q + g.mat[j] data, one noise draw e_j per row in row order (with gadget_Q
+    // exactly the rows and draws of the signature above). noise = false: e_j = 0 and no draw; for SELECTED_FUNC=TEST builds
+    // only (elsewhere it throws std::logic_error): such a row is g_j m in the clear, and a BSK made of them would publish
+    // the key's selection bits (spec S4 3.O)
+    std::vector<Poly> encryptVec(Poly& data, uint64_t delta, const helper::Gadget& g, bool noise = true);
     void external_product_ntt(Poly& cu, std::vector<Poly>& cv, std::vector<Poly>& vec);
     void external_product(Poly& cu, std::vector<Poly>& cv, std::vector<Poly>& vec);
 
@@ -406,10 +436,13 @@ public:
 class AmortizedScheme : public NTRUScheme {
 
 public:
-    /* P2: keys of one 2-bit layer of one key coefficient (all folded, NTT form) */
+    /* P2: keys of one one-hot layer of one key coefficient (NTT form; folded for an exact gadget). R4-3: a layer of a
+       schedule has K = 4 or 8 one-hot keys (entries 0..K-1 used) with its own gadget's rows; an approximate gadget's keys
+       are not folded (fold_key needs an exact gadget) */
     struct P2Layer {
-        std::array<std::vector<Poly>, 4> onehot;   // EncV([digit == v])
-        std::array<std::vector<Poly>, 4> merged;   // (e + g [digit == v] f_Q(X^-1)) / f_Q; empty where unused
+        std::array<std::vector<Poly>, 8> onehot;   // EncV([digit == v]), v < K (entry 0 empty with K_0 derived)
+        std::array<std::vector<Poly>, 8> merged;   // (e + g [digit == v] f_Q(X^-1)) / f_Q for the digits that can wrap: v >= 2
+                                                   // (first layer), v >= 1 (middle layers); empty where unused
         // R4-2b: K_0 derived (not stored: onehot[0] empty); explicit, because released Poly keys are empty too
         bool k0_derived = false;
         // R4-2b: the same keys as 32-bit panels (kern::KeyPanel, design_kernels 5.3), what the blocks read: the
@@ -422,6 +455,9 @@ public:
         bool has_panels() const { return !onehot_p.empty() && !merged_p.empty(); }
         size_t poly_bytes() const;    // the bytes of the Poly keys' NTT rows
         size_t panel_bytes() const { return onehot_p.bytes() + merged_p.bytes(); }
+        uint32_t K = 4;               // R4-3: the layer's one-hot keys (4 or 8)
+        uint32_t sched_layer = 0;     // R4-3: index of its layer in the scheme's schedule (keys made outside it: UINT32_MAX;
+                                      // the dispatch never reads it, it takes the shape and the ring from its arguments)
     };
 
     /* P3-C: test vector of a lookup table L: Z_p -> Z_p (messages with a padding bit) */
@@ -452,8 +488,19 @@ private:
     bool inverse_mod_ks(const Poly& F, std::vector<uint64_t>& workspace);
 
     /* P2: 2-bit selection with shared decomposition (src/P2.cpp) */
-    std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][2-bit layer]
-    std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of an odd last 1-bit layer
+    std::vector<std::vector<P2Layer>> p2_layers;   // [key coefficient][one-hot layer of the schedule]
+    std::vector<std::vector<Poly>> p2_last;        // [key coefficient] EncV(bit) of the 1-bit tail (an odd last layer)
+
+    /* R4-3 (Stack A): the P2 schedule (include/Schedule.h): today's layout from the constructor and gen_gadget_matrix()
+       (with gadget_Q), or what set_p2_schedule() sets; and the reference plan of each of its gadgets, computed as make_plan
+       computes kplan.ref for gadget_Q (so a gadget equal to gadget_Q gets kplan.ref's values). Both are set serially by
+       the constructor, gen_gadget_matrix() and set_p2_schedule() only, never lazily: contexts may bootstrap
+       concurrently and only read them (rule R5). */
+    p2::Schedule sched_;
+    std::vector<kern::RefPlan> sched_ref_;
+    void plan_schedule_refs();   // sched_ref_ from sched_.gadgets
+    // the K_0 form a P2_DERIVE_K0 build gives a layer of the schedule: derived only for K = 4 with an exact gadget
+    static bool sched_k0_derived(const p2::LayerShape& s, const helper::Gadget& g);
 
     std::vector<std::vector<std::vector<Poly>>> bsk_pos;
     std::vector<std::vector<Poly>> bsk_sgn;
@@ -491,9 +538,9 @@ private:
     void init_rows(uint64_t* acc, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, size_t wrap, size_t k_b, size_t k_e) const;
     // the accumulator rows from the test vectors, in one region (each thread first-touches its rows)
     void init_arrays(BootContext& ctx, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt);
-    // the plan of the first P2 layer / of 2-bit layer m >= 1, with its seam rows sized (serial)
-    const par::LayerPlan& p2_plan0(BootContext& ctx) const;
-    const par::LayerPlan& p2_plan2(BootContext& ctx, size_t layer) const;
+    // R4-3: the plan of a one-hot P2 layer of shape s (its shift w = s.shift(), alignment A = layer_align(kBlockS, K, n/w)),
+    // with its seam rows sized: K - 1 per split piece of a middle layer, U - 1 = K/2 - 1 of the first (serial)
+    const par::LayerPlan& p2_plan(BootContext& ctx, const p2::LayerShape& s) const;
     uint64_t* seam_row(BootContext& ctx, const par::Piece& pc, size_t R, bool tail, size_t u) const {
         return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*R + u)*N;
     }
@@ -527,12 +574,13 @@ private:
     };
     static LayerBlocks p2_blocks(const kern::MacStep& st, bool first, bool derived, size_t L);
     static LayerBlocks single_blocks(const kern::MacStep& st, kern::SingleExtra e, size_t L);
-    // P2 pieces as blocks of S = 4 sources (plan 3.6: FIRST ... MIDDLE ... LAST, LAST_TAIL or a MIDDLE whose carry-out is the tail)
+    // P2 pieces as blocks of S = 4 sources (plan 3.6: FIRST ... MIDDLE ... LAST, LAST_TAIL or a MIDDLE whose carry-out is the tail);
+    // R4-3: a middle layer at its shift wd (source i of class r is row r + i wd)
     template <size_t K>
     void p2_first_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
                          const par::Piece& pc, const LayerBlocks& lb);
     template <size_t K>
-    void p2_mid_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+    void p2_mid_blocks(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t wd, const P2Layer& key,
                        const par::Piece& pc, const LayerBlocks& lb);
     // the rows k_b..k_e of the sign step / j_b..j_e of a CMux layer in single blocks of up to S rows (remainders S = 1..3)
     void sign_rotate_blocks(const AccRing& ring, ThreadWs& w, uint64_t* acc, const Poly& scaled, const std::vector<Poly>& bsk,
@@ -622,8 +670,10 @@ public:
     static void pack_p2_layer(P2Layer& key, size_t layer, uint64_t mod);
     // tests only: re-plan the kernels for back end b after key generation (set_kernels() refuses then), with the CPU's
     // capabilities caps (default: kern::detect()): a new plan and NTT engine, and the panels of every P2 layer packed from
-    // its kept Poly keys where the new plan runs its type blocked (a layer whose Poly keys were released keeps its
-    // panels; one the new plan runs on the reference body needs its Poly keys: throws otherwise)
+    // its kept Poly keys where the new plan runs it blocked (a layer whose Poly keys were released keeps its panels; one
+    // the new plan runs on the reference body needs its Poly keys: throws otherwise). R4-3: decided per layer of the
+    // schedule by p2_blocked_rule (the dispatch's predicate), so K = 8 and approximate layers never get a 4-key panel;
+    // panels are never removed
     void rebind_kernels_for_test(kern::Backend b, const kern::Caps* caps = nullptr);
     // the plan of back end b on a CPU with caps for this scheme's ring (tests: one AccRing per back end over the same keys)
     kern::Plan kernel_plan_for(kern::Backend b, const kern::Caps& caps, const std::string& source) const;
@@ -687,25 +737,75 @@ public:
     void cmux_layer_rows(const AccRing& ring, ThreadWs& w, const uint64_t* acc, uint64_t* buf, size_t rot,
                          const std::vector<Poly>& bsk, const std::vector<Poly>& ksk, size_t j_b, size_t j_e);
 
-    /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys */
-    size_t p2_layers2() const { return (l_pos+1)/2; }    // number of 2-bit layers (first one carries the sign)
-    bool   p2_has_last() const { return (l_pos+1)%2; }   // odd number of bits: last layer is a 1-bit CMux
+    /* P2: 2-bit selection, shared decomposition, automorphism merged into the keys. R4-3: over the schedule's layers
+       (today's layout 2,2,...[,1] unless set_p2_schedule() set another): the counts below are the schedule's */
+    size_t p2_layers2() const { return sched_.onehot_layers(); }   // one-hot layers (k >= 2; the first carries the sign)
+    bool   p2_has_last() const { return sched_.has_tail(); }       // the schedule ends with a 1-bit CMux tail (today: odd bits)
     size_t p2_encv_per_coeff() const {   // stored EncV per key coefficient
 #ifdef P2_DERIVE_K0
-        return 5 + 6*(p2_layers2()-1) + (p2_has_last() ? 1 : 0);   // K_0 of every 2-bit layer derived
+        return sched_.encv_per_coeff(true);    // K_0 of every exact K = 4 layer derived (today: every 2-bit layer)
 #else
-        return 6 + 7*(p2_layers2()-1) + (p2_has_last() ? 1 : 0);
+        return sched_.encv_per_coeff(false);
 #endif
     }
+    // today's keys: EncV / merged keys with the rows of gadget_Q (wrappers of the gadget forms below)
     std::vector<Poly> encrypt_onehot(bool bit, uint64_t delta);
     std::vector<Poly> encrypt_merged(bool bit);
-    P2Layer make_p2_layer(size_t layer, size_t digit, uint64_t delta);   // keys of one 2-bit layer, folded
-    static double p2_layer_noise_units();                                // 4, or 6 with K_0 derived
+    // R4-3: the same with the rows of a gadget g (g.rows() rows, values g.mat[j]); noise = false only in TEST builds (encryptVec)
+    std::vector<Poly> encrypt_onehot(bool bit, uint64_t delta, const helper::Gadget& g, bool noise = true);
+    std::vector<Poly> encrypt_merged(bool bit, const helper::Gadget& g, bool noise = true);
+    // today's layout: the keys of 2-bit layer `layer` (0 = the first) with gadget_Q, folded, K_0 derived in P2_DERIVE_K0
+    // builds (the shape of that layer through the general form below)
+    P2Layer make_p2_layer(size_t layer, size_t digit, uint64_t delta);
+    // R4-3 (spec S4 3.C), the general form: the keys of one one-hot layer of shape s with the gadget g (at Q) for the digit
+    // `digit` < K: one-hot v = (derived ? 1 : 0)..K-1, then merged v = (s.first ? 2 : 1)..K-1 (today's order for K = 4: the
+    // default RNG stream is unchanged); folded for an exact g, not for an approximate one; derived (K_0 not stored) only
+    // for K = 4 with an exact g (else it throws: <g^-1(c), g> = c fails for an approximate gadget, design_stacka 2.4);
+    // packed as panels where the scheme's plan runs such a layer blocked (p2_blocked_rule); K = s.K, sched_layer =
+    // UINT32_MAX. Any build (the tests make keys of gadgets outside the schedule with it); noise = false: TEST builds only
+    P2Layer make_p2_layer(const p2::LayerShape& s, const helper::Gadget& g, size_t digit, uint64_t delta, bool derived,
+                          bool noise = true);
+    // the schedule form: s is one-hot layer m of p2_schedule() (equal shape), g its gadget, derived as the build derives
+    // (P2_DERIVE_K0, K = 4, exact g); sched_layer = m
+    P2Layer make_p2_layer(const p2::LayerShape& s, size_t digit, uint64_t delta, bool noise = true);
+    static double p2_layer_noise_units();                                // 4, or 6 with K_0 derived (noise::layer_units(2, .))
     void gen_bs_key_p2(uint64_t delta);
     bool has_p2_keys() const { return !p2_layers.empty(); }
     const std::vector<std::vector<P2Layer>>& get_p2_layers() const { return p2_layers; }
     const std::vector<std::vector<Poly>>& get_p2_last() const { return p2_last; }
-    static size_t p2_digit(size_t layer, size_t gap, size_t sign_bit);   // digit of a key coefficient in a 2-bit layer
+    static size_t p2_digit(size_t layer, size_t gap, size_t sign_bit);   // digit of a key coefficient in a 2-bit layer of today's layout
+
+    /* R4-3 (Stack A): P2 schedules (include/Schedule.h; spec S4 3.B-3.G) */
+    // the schedule of the P2 layers: spec as P2_SCHEDULE takes it (e.g. "2/A5,3/A4,3/A5"; "" = today's layout) and
+    // drop_bits as ACC_DROP_BITS (the untagged layers take gadget_Q without its lowest digit, which must be drop_bits
+    // wide; 0 = gadget_Q). After gen_gadget_matrix() (which sets today's layout), before gen_bs_key_p2(); it throws
+    // otherwise, for a schedule Schedule::parse refuses, and in P2_DERIVE_K0 builds for an approximate or 3-bit layer. An
+    // empty spec with drop_bits = 0 keeps today's schedule. Recomputes the reference plans of the schedule's gadgets;
+    // draws no random number.
+    void set_p2_schedule(const std::string& spec, uint32_t drop_bits);
+    const p2::Schedule& p2_schedule() const { return sched_; }
+    // the scheme's ring for layer m of the schedule: acc_ring() with the layer's gadget and that gadget's reference plan
+    // (cached by gen_gadget_matrix() / set_p2_schedule(); for today's layout exactly acc_ring()'s values). The ring
+    // points into the schedule: valid until set_p2_schedule() or gen_gadget_matrix() changes it. Read-only: any thread.
+    AccRing layer_ring(size_t m) const;
+    // the same ring for any gadget g of the accumulator ring (tests: gadgets outside the schedule): its reference plan is
+    // computed here (serially, by the caller), nothing is cached; g must outlive the ring
+    AccRing ring_for(const helper::Gadget& g) const;
+    // one one-hot P2 layer of shape s (first: K = 4 at shift 1; middle: K = 4 or 8 at w = s.shift()) with the keys `key`
+    // at a ring (its gadget g = *ring.g is the layer's); scaled: the exponents of the first layer (nullptr for a middle
+    // layer). Every check comes before any row is computed (rule R6): the shape, check_ring, the keys' K_0 form, K and
+    // rows (g.rows() each, unless released). Then the blocks where ring.p2_blocked(s, g, derived) says so (S3b's, exact
+    // K = 4 only: their panels checked), else the reference body (K-templated, K = 4 or 8) with the ring's plan's
+    // refusal and in-place reductions (in_place(derived, K): the body's K)
+    void p2_layer(const AccRing& ring, BootContext& ctx, uint64_t* acc, const p2::LayerShape& s, const P2Layer& key, const Poly* scaled);
+    // R4-3 (spec S4 3.G): the blind rotation of bootstrapping_p2 up to the accumulators (the same calls in the same order):
+    // returns the array that holds the result (ctx.acc, or ctx.buf after an odd number of tail swaps); the two-key input
+    // switch happens inside (bs_input). The binary form starts every accumulator from T; the LUT form keeps
+    // bootstrapping_lut's check of the table (its message) and starts from the LUT's test vectors.
+    const uint64_t* blind_rotate_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt);
+    const uint64_t* blind_rotate_p2(BootContext& ctx, Poly& ct) { return blind_rotate_p2(ctx, ct, T_ntt.data(), T_ntt.data()); }
+    const uint64_t* blind_rotate_p2(BootContext& ctx, Poly& ct, const Lut& lut);
+    uint64_t nand_offset() const { return Q_div_8; }   // the binary finalize offset (Q/8)
     // R4-5: a layer runs as the pieces of its plan (src/P2.cpp), then the seam fix-ups. With one owner
     // (the serial build) every piece is a whole class and runs the loop of the class unchanged.
     static constexpr size_t kBlockS = 4;   // sources per kernel block (alignment A = min(max(S, K), M))
@@ -714,21 +814,24 @@ public:
     void p2_layer2(uint64_t* acc, size_t layer, const P2Layer& key) { p2_layer2(ctx0, acc, layer, key); }
     void p2_layer2(BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key) { p2_layer2(acc_ring(), ctx, acc, layer, key); }
     // R4-2: the layers at a ring (the scheme's acc_ring(), or a test's ring at another modulus and gadget);
-    // they throw, before any row is computed, where the ring's plan refuses them (kern::ref_refusal)
+    // they throw, before any row is computed, where the ring's plan refuses them (kern::ref_refusal).
+    // R4-3: today's first layer / 2-bit layer m >= 1 (w = 2^(2m-1)) as wrappers: p2_layer with that layer's shape
     AccRing acc_ring() const;
     void p2_layer0(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key);
     void p2_layer2(const AccRing& ring, BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key);
     // first layer, K one-hot keys (U = K/2 output offsets): sources [pc.i0, pc.i1) of the single class;
-    // a split piece leaves U-1 head and U-1 tail rows in its seam slot
+    // a split piece leaves U-1 head and U-1 tail rows in its seam slot. R4-3: K = 4 only (k_0 = 2); the operand rows of
+    // the ring's gadget (mac_operands: exact or approximate)
     template <size_t K>
     void p2_first_piece(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, const Poly& scaled, const P2Layer& key,
                         const par::Piece& pc);
-    // middle layer m >= 1 (shift w = 2^(2m-1)), K one-hot keys: sources [pc.i0, pc.i1) of class pc.r;
-    // a split piece leaves K-1 head and K-1 tail rows in its seam slot. R4-2: where the ring's plan
-    // has fewer than K sources per reduction (stored K_0, or derived and reduced), every row is reduced
-    // in place after each src_per_reduce contributions (design_presets 3.5 item 2)
+    // middle layer at shift wd (R4-3: any one-hot layer m >= 1 of a schedule; today's layer m: wd = 2^(2m-1)), K = 4 or 8
+    // one-hot keys: sources [pc.i0, pc.i1) of class pc.r; a split piece leaves K-1 head and K-1 tail rows in its seam
+    // slot. R4-2: where the ring's plan has fewer than K sources per reduction (stored K_0, or derived and reduced),
+    // every row is reduced in place after each src_per_reduce contributions (design_presets 3.5 item 2; the body's K,
+    // critique F12(c))
     template <size_t K>
-    void p2_mid_piece(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+    void p2_mid_piece(const AccRing& ring, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t wd, const P2Layer& key,
                       const par::Piece& pc);
     // after every piece of the plan: rows i0 .. i0+R-1 of split piece pc = reduce(head + tail of its
     // predecessor); split_reduce (the in-place reductions of a middle layer): reduce(reduce(head) +
@@ -736,7 +839,8 @@ public:
     void p2_fixup(const AccRing& ring, BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R, const par::Piece& pc,
                   bool split_reduce);
     // accumulators j < first_wrapping_acc() start from tv, the others (they wrap) from tv_wrap;
-    // the NAND test vector is even, so the binary scheme uses T for both
+    // the NAND test vector is even, so the binary scheme uses T for both.
+    // R4-3: = finalize_ntt(ctx, blind_rotate_p2(ctx, ct, tv_ntt, tv_wrap_ntt), offset): the same calls as before
     Poly bootstrapping_p2(Poly& ct) { return bootstrapping_p2(ctx0, ct, T_ntt.data(), T_ntt.data(), Q_div_8); }
     Poly bootstrapping_p2(Poly& ct, const Lut& lut) { return bootstrapping_p2(ctx0, ct, lut); }
     Poly bootstrapping_p2(Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset) {
@@ -843,10 +947,14 @@ public:
 // the tests. The steps that draw random numbers keep the order they have always had, so a
 // FIXED_SEED build draws the same keys; later additions must only insert steps that draw none.
 // set_message_modulus() and set_two_key() come first (they shape gen_sk_key()).
+// R4-3: the P2 schedule is set right after gen_gadget_matrix() and before the two-key step (no RNG; setup_two_key's
+// model then follows the schedule), and with P2 keys ksk_aut is made iff the schedule has a 1-bit tail (decided after
+// the schedule is set; for today's layout iff l_pos + 1 is odd, as before).
 struct KeygenSteps {
     std::function<void(AmortizedScheme&)> two_key;   // after gen_gadget_matrix(): the F -> f_s switching key
     bool p2_keys = false;                            // gen_bs_key_p2() instead of gen_bs_key()
-    bool ksk_aut = true;                             // gen_automorphism_ks_key()
+    bool ksk_aut = true;                             // gen_automorphism_ks_key() (without P2 keys; with them: the schedule's tail)
+    std::function<void(AmortizedScheme&)> p2_schedule;   // R4-3: after gen_gadget_matrix(), before two_key: set_p2_schedule()
 };
 
 inline void gen_amortized_keys(AmortizedScheme& scheme, const KeygenSteps& steps)
@@ -858,11 +966,13 @@ inline void gen_amortized_keys(AmortizedScheme& scheme, const KeygenSteps& steps
     const bool at_q = ks_qbits!=0 && !scheme.ks_raised();
     scheme.gen_gadget_matrix(at_q ? paper_ks_bq : amortized_bq, at_q ? paper_ks_dropq : amortized_dropq,
                              acc_gadget_widths, aut_gadget_widths);
+    if( steps.p2_schedule ) steps.p2_schedule(scheme);   // R4-3: draws no random number
     if( steps.two_key ) steps.two_key(scheme);
     if( steps.p2_keys ) scheme.gen_bs_key_p2((Q+2) / 4);
     else                scheme.gen_bs_key((Q+2) / 4);
     scheme.gen_ks_key();
-    if( steps.ksk_aut ) scheme.gen_automorphism_ks_key();
+    // R4-3: P2 keys need ksk_aut only for the schedule's 1-bit tail (the merged keys replace it everywhere else)
+    if( steps.p2_keys ? scheme.p2_has_last() : steps.ksk_aut ) scheme.gen_automorphism_ks_key();
 }
 
 

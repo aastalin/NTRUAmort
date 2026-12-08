@@ -4710,6 +4710,411 @@ inline void test_approx_ep(AmortizedScheme& scheme)
 }
 
 
+//---------------------------
+//   R4-3 (Stack A): P2 schedules and their layers ([p2k]; spec S4 4.1)
+//---------------------------
+
+namespace p2k {
+
+// every field of two reference plans equal
+inline bool same_ref(const kern::RefPlan& a, const kern::RefPlan& b)
+{
+    return a.Q==b.Q && a.L==b.L && a.L_aut==b.L_aut && a.K==b.K && a.reducer==b.reducer && a.ip_chunk==b.ip_chunk
+        && a.ip_once_acc==b.ip_once_acc && a.ip_once_sign==b.ip_once_sign && a.ip_once_aut==b.ip_once_aut && a.spr==b.spr
+        && a.derived_unreduced==b.derived_unreduced && a.k3==b.k3 && a.layer0==b.layer0 && a.sign==b.sign;
+}
+
+// the 7010691 oracles (p2_layer0_ref / p2_layer2_ref) are exact where 7010691 ran ([threads] T2's rule): layer 0 while
+// 4 (Q-1)^2 < 2^62, a derived K_0 below Q = 2^26, a stored one while four sources' L products fit 2^62
+inline bool oracle_ok(size_t layer, bool derived, size_t L)
+{
+    return layer==0 ? kern::bounds::layer0_ok(4, Q) : (derived ? Q<(uint64_t(1) << 26) : kern::bounds::src_per_reduce(L, Q)>=4);
+}
+
+// gen_gadget_matrix() as gen_amortized_keys() calls it for a scheme whose key switch stays at q (the gadget at q in a
+// KS_QBITS build)
+inline void gadget_matrix(AmortizedScheme& t)
+{
+    const bool at_q = ks_qbits!=0 && !t.ks_raised();
+    t.gen_gadget_matrix(at_q ? paper_ks_bq : amortized_bq, at_q ? paper_ks_dropq : amortized_dropq, acc_gadget_widths, aut_gadget_widths);
+}
+
+// today's layout as a P2_SCHEDULE text for these bits: 2,2,...[,1]
+inline std::string twos(size_t bits)
+{
+    std::string s;
+    for( size_t i=0; i<bits/2; i++ ) { s += s.empty() ? "" : ","; s += "2"; }
+    if( bits % 2 ) { s += s.empty() ? "" : ","; s += "1"; }
+    return s;
+}
+
+}  // namespace p2k
+
+// T6 [p2k] (spec S4 4.1, 3.P items 2-4 and 6): today's schedule through the generalised code is today's. A key
+// generation without P2_SCHEDULE / ACC_DROP_BITS (set_keep_poly_keys(true): the oracles read the Poly keys) has
+// Schedule::today() with gadget_Q (layers, shifts, digits, EncV, rows); layer_ring(m) is acc_ring() (gadget values,
+// reference plan, MAC plan, engines); every layer and digit through p2_layer at layer_ring(m) and through the wrappers
+// p2_layer0 / p2_layer2 is memcmp-equal to the _ref oracle (or, where the oracle does not take the build's Q, the
+// term-by-term model), K_0 as the build stores it (and stored too in P2_DERIVE_K0 builds); the P2 bootstrap's output
+// equals a bootstrap composed of the _ref layers, cmux_layer_ntt_ref and finalize_ntt_ref; and the model: budget()
+// without layers equals today's P2 formula, and today's schedule as per-layer terms gives the same E_p2 within 1e-12
+// (critique F12(g)).
+inline void test_p2k_default()
+{
+    printf("  [p2k] T6: today's schedule through the generalised code == today's (schedule, rings, layers vs the _ref oracles, "
+           "bootstrap, model)\n");
+#ifdef P2_DERIVE_K0
+    const bool der = true;
+#else
+    const bool der = false;
+#endif
+    char msg[1024];
+    AmortizedScheme s;
+    s.set_keep_poly_keys(true);
+    KeygenSteps steps;
+    steps.p2_keys = true;
+    gen_amortized_keys(s, steps);
+    const p2::Schedule& S = s.p2_schedule();
+    const size_t a = (l_pos+1)/2;
+    const bool tail = (l_pos+1)%2!=0;
+    const size_t L = s.gadget_Q.L;
+
+    // (a) the schedule: today's layout 2,2,...[,1] with one gadget, gadget_Q
+    {
+        bool ok = S.is_default && S.text.empty() && S.gadgets.size()==1 && approx::same_gadget(S.gadgets[0], s.gadget_Q)
+               && S.layers.size()==a + (tail ? 1 : 0) && S.onehot_layers()==a && S.has_tail()==tail && !S.any_approx() && !S.any_k3()
+               && s.p2_layers2()==a && s.p2_has_last()==tail && s.get_p2_layers().size()==hamming && s.get_p2_layers()[0].size()==a
+               && s.get_p2_last().size()==hamming && (s.get_ksk_aut().size()==(tail ? s.l_aut : 0));
+        std::string shifts;
+        for( size_t m=0; ok && m<S.layers.size(); m++ ) {
+            const p2::LayerShape& l = S.layers[m];
+            const bool is_tail = tail && m+1==S.layers.size();
+            const uint32_t b = m==0 ? 0 : is_tail ? static_cast<uint32_t>(l_pos-1) : static_cast<uint32_t>(2*m-1);
+            ok &= l.k==(is_tail ? 1u : 2u) && l.K==(is_tail ? 1u : 4u) && l.bit_offset==b && l.gadget==0 && l.first==(m==0)
+                && l.tail==is_tail && l.shift()==(m==0 ? size_t(1) : size_t(1) << b);
+            shifts += shifts.empty() ? "" : ",";
+            shifts += std::to_string(l.shift());
+        }
+        // EncV: 6 + 7 (a-1) + tail (K_0 derived: 5 + 6 (a-1) + tail), each of l_Q rows; the keys hold them
+        const size_t encv = (der ? 5 + 6*(a-1) : 6 + 7*(a-1)) + (tail ? 1 : 0);
+        ok &= s.p2_encv_per_coeff()==encv && S.encv_per_coeff(der)==encv && S.rows_per_coeff(der)==encv*s.l_Q;
+        size_t stored = 0;
+        for( const auto& key : s.get_p2_layers()[0] ) {
+            for( const auto& v : key.onehot ) stored += v.empty() ? 0 : 1;
+            for( const auto& v : key.merged ) stored += v.empty() ? 0 : 1;
+            ok &= key.K==4 && key.k0_derived==der && !key.poly_released;
+        }
+        ok &= stored + (s.get_p2_last()[0].empty() ? 0 : 1)==encv;
+        // the digits of every gap < 2^l_pos and both signs: p2::digit of the schedule's layers == p2_digit of today's
+        bool dig = true;
+        for( size_t gap=0; gap<(size_t(1) << l_pos); gap++ ) {
+            for( size_t sb=0; sb<2; sb++ ) {
+                for( size_t m=0; m<a; m++ ) dig &= p2::digit(S.layers[m], l_pos, gap, sb)==AmortizedScheme::p2_digit(m, gap, sb);
+                if( tail ) dig &= p2::digit(S.layers.back(), l_pos, gap, sb)==((gap >> (l_pos-1)) & 1);
+            }
+        }
+        snprintf(msg, sizeof(msg), "a key generation without P2_SCHEDULE / ACC_DROP_BITS: today's layout (%zu two-bit layers%s, shifts %s, "
+                 "one gadget = gadget_Q %s), EncV %zu / rows %zu per key coefficient (today's formula%s; the keys hold them), ksk_aut %s; "
+                 "the digits of all %zu gaps x 2 signs = p2_digit's", a, tail ? " + a 1-bit tail" : "", shifts.c_str(),
+                 helper::gadget_str(s.gadget_Q).c_str(), encv, encv*s.l_Q, der ? ", K_0 derived" : "", tail ? "made (a tail)" : "not made (no tail)",
+                 size_t(1) << l_pos);
+        check(ok && dig, msg);
+    }
+
+    // (b) the rings: layer_ring(m) of every layer and ring_for(gadget_Q) are acc_ring()
+    {
+        const AccRing base = s.acc_ring();
+        bool ok = true;
+        for( size_t m=0; m<S.layers.size(); m++ ) {
+            const AccRing r = s.layer_ring(m);
+            ok &= r.Q==base.Q && r.red.mod==base.red.mod && r.red.inv==base.red.inv && approx::same_gadget(*r.g, *base.g)
+               && r.tab==base.tab && r.hexl==base.hexl && r.eng==base.eng && p2k::same_ref(r.ref, base.ref)
+               && p2k::same_ref(r.ref, s.kernel_plan().ref) && r.mac==base.mac && r.g_aut==base.g_aut;
+        }
+        const AccRing rf = s.ring_for(s.gadget_Q);
+        ok &= rf.g==&s.gadget_Q && p2k::same_ref(rf.ref, base.ref) && rf.mac==base.mac;
+        snprintf(msg, sizeof(msg), "layer_ring(m) of all %zu layers and ring_for(gadget_Q) = acc_ring(): gadget values, reference plan "
+                 "(every field = kplan.ref), MAC plan, engines, tables, ksk_aut gadget", S.layers.size());
+        check(ok, msg);
+    }
+
+    // (c) every one-hot layer and digit, whole classes: p2_layer at layer_ring(m) and the wrapper, against the oracle
+    {
+        std::mt19937_64 gen(0x7006a);
+        intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+        for( auto& x : src ) x = gen() % Q;
+        Poly scaled(n, q);
+        for( size_t i=0; i<n; i++ ) scaled[i] = (i%97==3) ? 0 : gen() % (2*N);
+        std::vector<bool> forms = { der };
+        if( der ) forms.push_back(false);   // P2_DERIVE_K0 builds: the stored form too (the general make_p2_layer)
+        bool ok = true;
+        size_t runs = 0;
+        std::string bad, refs;
+        for( size_t m=0; m<a; m++ ) {
+            const p2::LayerShape& sh = S.layers[m];
+            const AccRing R = s.layer_ring(m);
+            for( bool d : forms ) {
+                const bool oracle = p2k::oracle_ok(m, d, L);
+                if( !oracle ) {
+                    refs += refs.empty() ? "" : ", ";
+                    refs += "layer ";
+                    refs += std::to_string(m);
+                    refs += d ? " derived" : " stored";
+                }
+                for( size_t digit=0; digit<4; digit++ ) {
+                    const AmortizedScheme::P2Layer key = d==der ? s.make_p2_layer(sh, digit, (Q+2)/4)
+                                                                : s.make_p2_layer(sh, s.gadget_Q, digit, (Q+2)/4, d);
+                    ok &= key.K==4 && key.k0_derived==d && key.sched_layer==(d==der ? m : UINT32_MAX);
+                    std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+                    if( oracle ) {
+                        if( m==0 ) s.p2_layer0_ref(ref.data(), scaled, key);
+                        else       s.p2_layer2_ref(ref.data(), m, key);
+                    } else {
+                        if( m==0 ) lm::layer0(R, src.data(), ref.data(), scaled, key);
+                        else       lm::layer2(R, src.data(), ref.data(), m, key);
+                    }
+                    // p2_layer at layer_ring(m) on a context of one thread; the wrapper on the scheme's ctx0 (THREADS builds: its
+                    // team, e.g. OMP_NUM_THREADS = 4)
+                    for( int path=0; path<2; path++ ) {
+                        BootContext ctx;
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        if( path==0 )    s.p2_layer(R, ctx, work.data(), sh, key, m==0 ? &scaled : nullptr);
+                        else if( m==0 )  s.p2_layer0(work.data(), scaled, key);
+                        else             s.p2_layer2(work.data(), m, key);
+                        runs++;
+                        if( std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))!=0 ) {
+                            ok = false;
+                            if( bad.empty() ) {
+                                char where[160];
+                                snprintf(where, sizeof(where), " (first difference: layer %zu, K_0 %s, digit %zu, %s)", m, d ? "derived" : "stored",
+                                         digit, path==0 ? "p2_layer at layer_ring" : "the wrapper");
+                                bad = where;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snprintf(msg, sizeof(msg), "every one-hot layer x 4 digits (keys of the schedule form%s), %zu runs: p2_layer at layer_ring(m) "
+                 "(one thread) and p2_layer0 / p2_layer2 on ctx0 (%d thread%s) memcmp-equal to p2_layer0_ref / p2_layer2_ref%s%s (plan: %s)%s",
+                 der ? ", K_0 derived, and the general form with K_0 stored" : ", K_0 stored", runs, s.context().team(),
+                 s.context().team()==1 ? "" : "s",
+                 refs.empty() ? "" : "; the term-by-term model where the oracle does not take this Q: ", refs.c_str(),
+                 kern::name(s.kernel_plan().resolved), bad.c_str());
+        check(ok, msg);
+    }
+
+    // (d) the bootstrap: bootstrapping_p2 (blind_rotate_p2 + finalize_ntt) == a bootstrap composed of the oracles
+    {
+        bool oracles = true;
+        for( size_t m=0; m<a; m++ ) oracles &= p2k::oracle_ok(m, der, L);
+        if( !oracles ) {
+            printf("    skip: the bootstrap composed of the _ref oracles (they do not take Q = %lu with this build's K_0 form; the layers "
+                   "above use the term-by-term model there)\n", static_cast<unsigned long>(Q));
+        } else {
+            const uint64_t dq = (q+2)/4;
+            Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+            auto ct_a = s.encrypt(pt_a, dq), ct_b = s.encrypt(pt_b, dq);
+            const Poly ct = s.nand(ct_a, ct_b);
+            Poly c1 = ct;
+            Poly bs = s.bootstrapping_p2(c1);
+            // composed: the keys as bootstrapping_p2 left them (ksk_aut folded), today's layer order, the NAND test vector
+            s.prepare_ntt_keys();
+            const Poly scaled = s.scale_to_exponent(ct);   // one key: bs_input(ct) = ct
+            intel::hexl::AlignedVector64<uint64_t> A(n*N), B(n*N);
+            for( size_t k=0; k<n; k++ ) std::memcpy(A.data() + k*N, s.get_test_vector_ntt().data(), N*sizeof(uint64_t));
+            uint64_t* acc = A.data();
+            uint64_t* buf = B.data();
+            const auto& P = s.get_p2_layers();
+            const auto& last = s.get_p2_last();
+            for( size_t k=0; k<hamming; k++ ) {
+                s.p2_layer0_ref(acc, scaled, P[k][0]);
+                for( size_t m=1; m<a; m++ ) s.p2_layer2_ref(acc, m, P[k][m]);
+                if( tail ) {
+                    s.cmux_layer_ntt_ref(acc, buf, size_t(1) << (l_pos-1), last[k], s.get_ksk_aut());
+                    std::swap(acc, buf);
+                }
+            }
+            const Poly bs_ref = s.finalize_ntt_ref(acc, s.nand_offset());
+            Poly f = s.get_sk();
+            auto ph = poly_mul(bs, f, n, q);
+            size_t wrong = 0;
+            for( size_t i=0; i<n; i++ ) wrong += (((4*ph[i] + q/2)/q) % 2)!=((pt_a[i] + pt_b[i])<2 ? 1u : 0u) ? 1 : 0;
+            // "0 wrong" is required only where the model's n p_fail < 2^-10 (spec S4 4: a weak build cannot fail by chance)
+            noise::ModelInputs in;
+            in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
+            in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
+            in.s2 = acc_noise.variance();
+            const double lp = noise::log2_pfail(noise::budget(in).E_p2, q);
+            const bool count_wrong = std::log2(static_cast<double>(n)) + lp < -10.0;
+            char note[96] = "";
+            if( !count_wrong ) snprintf(note, sizeof(note), " (not checked: the model's n p_fail = 2^%.1f >= 2^-10)", std::log2(static_cast<double>(n)) + lp);
+            snprintf(msg, sizeof(msg), "bootstrapping_p2 (blind_rotate_p2 + finalize_ntt) == a bootstrap composed of p2_layer0_ref, "
+                     "p2_layer2_ref%s and finalize_ntt_ref (h = %lu key coefficients): output hash %016llx vs %016llx; NAND, %zu of %lu slots wrong%s",
+                     tail ? ", cmux_layer_ntt_ref" : "", static_cast<unsigned long>(hamming),
+                     static_cast<unsigned long long>(hash_words(static_cast<const Poly&>(bs).data(), n)),
+                     static_cast<unsigned long long>(hash_words(bs_ref.data(), n)),
+                     wrong, static_cast<unsigned long>(n), note);
+            check(equal(bs, bs_ref) && (wrong==0 || !count_wrong), msg);
+        }
+    }
+
+    // (e) the model: without layers today's arithmetic; today's schedule as per-layer terms: the same E_p2 within 1e-12
+    {
+        noise::ModelInputs in;
+        in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
+        in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
+        in.s2 = acc_noise.variance();
+        in.p_msg = s.message_modulus();
+        const noise::Budget b0 = noise::budget(in);
+        const noise::Budget bw = noise::budget(n, q, N, Q, hamming, l_pos, s.gadget_Q, s.gadget_aut, s.gadget_q, acc_noise.variance(),
+                                               0.5, 0.5, s.message_modulus());
+        const double hh = static_cast<double>(hamming), units = noise::layer_units(2, der);
+        const double blind = b0.E_acc0 + hh*(units*static_cast<double>(a) + (tail ? 1.0 : 0.0))*b0.dE_ep + (tail ? b0.E_ksaut : 0.0);
+        const double E = b0.scale*blind + b0.E_ms + b0.E_ks;
+        std::vector<noise::LayerTerm> terms;
+        for( const p2::LayerShape& l : S.layers ) {
+            noise::LayerTerm t;
+            t.k = l.k;
+            t.units = noise::layer_units(l.k, der && l.k==2);
+            t.gsum = noise::gadget_gamma2_sum(S.gadgets[l.gadget]);
+            t.drop = 0;
+            terms.push_back(t);
+        }
+        in.layers = &terms;
+        in.layers_tail = S.has_tail();
+        const noise::Budget b1 = noise::budget(in);
+        const double rel = std::fabs(b1.E_p2 - b0.E_p2)/b0.E_p2, relb = std::fabs(b1.blind_p2 - b0.blind_p2)/b0.blind_p2;
+        const double relf = std::fabs(E - b0.E_p2)/b0.E_p2;
+        const bool same_rest = b1.E_paper==b0.E_paper && b1.E_corrected==b0.E_corrected && b1.dE_ep==b0.dE_ep && b1.E_ksaut==b0.E_ksaut
+                            && b1.E_ms==b0.E_ms && b1.E_ks==b0.E_ks && b1.E_acc0==b0.E_acc0;
+        snprintf(msg, sizeof(msg), "model: budget() without layers == the positional wrapper (E_p2 %.17g), E_layers = E_dropped = 0, today's "
+                 "P2 formula within %.1e (FMA contraction aside); today's schedule as %zu per-layer terms (units %g, gamma2 sum of gadget_Q): "
+                 "E_p2 relative difference %.2e, bracket %.2e (<= 1e-12), E_dropped 0, every other term identical",
+                 b0.E_p2, relf, terms.size(), units, rel, relb);
+        check(b0.E_p2==bw.E_p2 && b0.blind_p2==bw.blind_p2 && b0.E_layers==0 && b0.E_dropped==0 && relf<=1e-13 && rel<=1e-12 && relb<=1e-12
+              && b1.E_dropped==0 && b1.E_layers>0 && same_rest, msg);
+    }
+}
+
+// T9 [p2k] (spec S4 4.1): rejections, each with its message checked: the schedule parser (bit sum, a 1-bit layer not last,
+// a first layer of 3 or 1 bits, k > 3, L > 15, A1, ACC_DROP_BITS other than the default gadget's lowest width) directly and
+// through set_p2_schedule; set_p2_schedule after the P2 keys and before gen_gadget_matrix(); in P2_DERIVE_K0 builds
+// set_p2_schedule with an approximate or a 3-bit layer (elsewhere a skip line); the general make_p2_layer with a derived
+// K_0 for an approximate or a K = 8 layer; fold_key on APPROX_ACC; p2_layer with keys of the wrong K and with a shape that
+// is no one-hot layer. (That noise = false throws outside TEST builds is the reviewer's item: a TEST build cannot see it.)
+inline void test_p2k_rejections(AmortizedScheme& scheme)
+{
+    printf("  [p2k] T9: rejections (parser, set_p2_schedule order and P2_DERIVE_K0, derived approximate / K = 8 keys, fold_key, "
+           "wrong-K keys)\n");
+    const helper::Gadget& gQ = scheme.gadget_Q;
+    const size_t bits = l_pos + 1;
+    char msg[700];
+    auto parse = [&](const std::string& spec, uint32_t drop) { return p2::Schedule::parse(spec, Q, l_pos, gQ, drop); };
+    // the rules of include/Schedule.h, each on a schedule that breaks only it (the other layers of 2 bits)
+    {
+        struct Case { std::string spec; uint32_t drop; std::string needle; };
+        // (messages built with helper::str_cat: no "literal" + std::string under LTO, recheck A8)
+        using helper::str_cat;
+        const size_t sum = 2*(bits/2 + 1);   // 2-bit layers only, one more than fits: no other rule is broken
+        std::vector<Case> cases = {
+            { p2k::twos(sum), 0, str_cat({ "the bits sum to ", std::to_string(sum), ", l_pos + 1 = ", std::to_string(bits) }) },
+            { str_cat({ "2,1,", p2k::twos(bits-3) }), 0, "layer 1: a 1-bit layer must be last" },
+            { str_cat({ "3,", p2k::twos(bits-3) }), 0, "layer 0: a 3-bit first layer is not supported" },
+            { str_cat({ "1,", p2k::twos(bits-1) }), 0, "layer 0: a 1-bit first layer is not supported" },
+            { str_cat({ "2,4,", p2k::twos(bits-6) }), 0, "layer 1: '4': k must be 1, 2 or 3" },
+            { str_cat({ "2/E16,", p2k::twos(bits-2) }), 0, "layer 0: E16: L must be in 2..15" },
+            { str_cat({ "2/A1,", p2k::twos(bits-2) }), 0, "layer 0: A1: an approximate gadget needs L >= 2" },
+        };
+        if( gQ.L>=2 ) {
+            cases.push_back({ "", static_cast<uint32_t>(gQ.width[0] + 1),
+                              str_cat({ "the default gadget's lowest digit is ", std::to_string(gQ.width[0]), " bits" }) });
+        } else {
+            cases.push_back({ "", 1, "has one digit" });
+        }
+        bool ok = true;
+        std::string bad;
+        AmortizedScheme t;   // gadgets only: set_p2_schedule parses against gadget_Q and throws before it changes anything
+        p2k::gadget_matrix(t);
+        for( const Case& c : cases ) {
+            const bool direct = throws_with([&]{ parse(c.spec, c.drop); }, c.needle.c_str());
+            const bool via = throws_with([&]{ t.set_p2_schedule(c.spec, c.drop); }, c.needle.c_str());
+            if( !(direct && via) && bad.empty() ) bad = str_cat({ " (NOT refused as expected: '", c.spec, "', drop ", std::to_string(c.drop), ")" });
+            ok &= direct && via;
+        }
+        snprintf(msg, sizeof(msg), "Schedule::parse and set_p2_schedule refuse, naming the layer and the rule: the bit sum (l_pos + 1 = %zu), "
+                 "a 1-bit layer not last, a first layer of 3 or of 1 bit, k = 4, E16, A1, %s%s", bits,
+                 gQ.L>=2 ? "ACC_DROP_BITS other than gadget_Q's lowest width" : "ACC_DROP_BITS with a one-digit gadget_Q", bad.c_str());
+        check(ok, msg);
+    }
+    // the order: before gen_gadget_matrix() (the default gadget does not exist) and after the P2 keys
+    {
+        AmortizedScheme before;
+        const bool no_gadget = throws_with([&]{ before.set_p2_schedule(p2k::twos(bits), 0); }, "must come after gen_gadget_matrix()");
+        AmortizedScheme t;
+        t.gen_sk_key();
+        p2k::gadget_matrix(t);
+        const bool accepted = !throws_with([&]{ t.set_p2_schedule("", 0); }, "");   // today's layout again
+        t.gen_bs_key_p2((Q+2)/4);
+        const bool after = throws_with([&]{ t.set_p2_schedule(p2k::twos(bits), 0); }, "must come before gen_bs_key_p2()");
+        check(no_gadget && accepted && after && t.p2_schedule().is_default,
+              "set_p2_schedule before gen_gadget_matrix() and after gen_bs_key_p2() refused, naming the order; between them an empty "
+              "schedule keeps today's layout");
+    }
+    // P2_DERIVE_K0: an approximate gadget or a 3-bit layer cannot have its K_0 derived (design_stacka 2.4)
+#ifdef P2_DERIVE_K0
+    {
+        AmortizedScheme t;
+        p2k::gadget_matrix(t);
+        const bool approx = throws_with([&]{ t.set_p2_schedule(helper::str_cat({ "2/A4,", p2k::twos(bits-2) }), 0); }, "P2_DERIVE_K0 does not go with");
+        const bool k3 = throws_with([&]{ t.set_p2_schedule(helper::str_cat({ "2,3,", p2k::twos(bits-5) }), 0); }, "P2_DERIVE_K0 does not go with");
+        const bool drop = gQ.L<2 || throws_with([&]{ t.set_p2_schedule("", static_cast<uint32_t>(gQ.width[0])); }, "P2_DERIVE_K0 does not go with");
+        const bool exact = !throws_with([&]{ t.set_p2_schedule(helper::str_cat({ "2/E5,", p2k::twos(bits-2) }), 0); }, "");
+        check(approx && k3 && drop && exact, "P2_DERIVE_K0 build: set_p2_schedule refuses an /A4 layer, a 3-bit layer and ACC_DROP_BITS "
+              "(the derivation needs <g^-1(c), g> = c), and takes an exact 2-bit schedule (2/E5,...)");
+    }
+#else
+    printf("    skip: set_p2_schedule's P2_DERIVE_K0 refusal (approximate and 3-bit layers) needs a P2_DERIVE_K0 build\n");
+#endif
+    // the general make_p2_layer: a derived K_0 only for K = 4 with an exact gadget (every build); fold_key on APPROX_ACC
+    {
+        p2::LayerShape mid4, mid8;
+        mid4.bit_offset = 1;
+        mid8.k = 3; mid8.K = 8; mid8.bit_offset = 1;
+        const helper::Gadget a4 = helper::gadget_tag('A', 4, Q);
+        const char* needle = "a derived K_0 needs K = 4 one-hot keys and an exact gadget";
+        const bool approx4 = throws_with([&]{ scheme.make_p2_layer(mid4, a4, 0, (Q+2)/4, true); }, needle);
+        const bool exact8 = throws_with([&]{ scheme.make_p2_layer(mid8, gQ, 0, (Q+2)/4, true); }, needle);
+        std::vector<Poly> rows = create_poly_vector(a4.L, N, Q);
+        const bool fold = throws_with([&]{ AmortizedScheme::fold_key(rows, a4, Q, true); }, "fold_key: APPROX_ACC gadget");
+        check(approx4 && exact8 && fold, "make_p2_layer(shape, g, ..., derived = true) refuses an approximate K = 4 layer and an exact "
+              "K = 8 layer (K_0 = g - K_1 - K_2 - K_3 needs <g^-1(c), g> = c and K = 4); fold_key refuses APPROX_ACC");
+    }
+    // p2_layer: keys of the wrong K, a 3-bit first layer, a middle layer with fewer than K sources per class (checked before
+    // any row is computed: the accumulators stay as they are)
+    {
+        std::mt19937_64 gen(0x7009);
+        const auto key4 = random_p2_layer(1, gQ.L, false, gen);
+        intel::hexl::AlignedVector64<uint64_t> acc(n*N);
+        for( auto& x : acc ) x = gen() % Q;
+        const uint64_t h0 = hash_words(acc.data(), n*N);
+        const AccRing ring = scheme.acc_ring();
+        Poly scaled(n, q);
+        p2::LayerShape mid8, first8, deep;
+        mid8.k = 3; mid8.K = 8; mid8.bit_offset = 1;
+        first8.k = 3; first8.K = 8; first8.first = true;
+        deep.bit_offset = static_cast<uint32_t>(std::bit_width(n) - 2);   // w = n/2: M = 2 < K = 4
+        BootContext ctx;
+        const bool wrong_k = throws_with([&]{ scheme.p2_layer(ring, ctx, acc.data(), mid8, key4, nullptr); },
+                                         "p2_layer2: the layer's keys have K = 4 one-hot keys, its shape K = 8");
+        const bool first = throws_with([&]{ scheme.p2_layer(ring, ctx, acc.data(), first8, key4, &scaled); }, "p2_layer0: invalid layer");
+        const bool small = throws_with([&]{ scheme.p2_layer(ring, ctx, acc.data(), deep, key4, nullptr); }, "p2_layer2: invalid layer");
+        check(wrong_k && first && small && hash_words(acc.data(), n*N)==h0,
+              "p2_layer refuses keys of K = 4 for a K = 8 shape, a 3-bit first layer and a layer with M = n/w < K, before any row "
+              "is computed (the accumulators unchanged)");
+    }
+}
+
 // Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
 // those groups; without it every group runs.
 inline int run_all()
@@ -4747,6 +5152,7 @@ inline int run_all()
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
         { "approx", [&]{ test_approx_decomposition(scheme); test_approx_ep(scheme); } },   // R4-3, after the existing groups (their key draws stay)
+        { "p2k",    [&]{ test_p2k_default(); test_p2k_rejections(scheme); } },             // R4-3: P2 schedules (T6, T9; phase 2 adds the rest)
     };
 
     auto lower = [](std::string t) {

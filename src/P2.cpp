@@ -25,6 +25,16 @@
 //   final four sources after its first contribution and can be written back
 //   in place of the source it replaces: no second accumulator array.
 //   All keys are folded (P0-A) and inner products are reduced lazily (P0-B).
+//
+//   R4-3 (Stack A, spec S4 3.B-3.G; design_stacka 3): the layers follow a
+//   schedule (include/Schedule.h): the first layer (2 bits, K = 4), middle
+//   layers of k = 2 or 3 bits (K = 2^k one-hot keys, K - 1 merged keys) at
+//   their shift w = 2^b, and an optional 1-bit CMux tail, each with its own
+//   gadget: exact (folded keys, operand rows the source and digits 1..L-1)
+//   or approximate (APPROX_ACC: the L kept digit rows, keys not folded). The
+//   bodies take the operand rows from mac_operands and K as a template
+//   argument (4 or 8); today's layout (2,2,...[,1] with gadget_Q) runs the
+//   same calls as before.
 //---------------------------------------------------------------------------
 
 size_t AmortizedScheme::p2_digit(size_t layer, size_t gap, size_t sign_bit)
@@ -35,30 +45,55 @@ size_t AmortizedScheme::p2_digit(size_t layer, size_t gap, size_t sign_bit)
 
 std::vector<Poly> AmortizedScheme::encrypt_onehot(bool bit, uint64_t delta)
 {
+    return encrypt_onehot(bit, delta, gadget_Q);
+}
+
+// R4-3: EncV([bit]) with the rows of the gadget g (encryptVec: one noise draw per row, none with noise = false)
+std::vector<Poly> AmortizedScheme::encrypt_onehot(bool bit, uint64_t delta, const helper::Gadget& g, bool noise)
+{
     Poly m(N, Q);
     m[0] = bit ? 1 : 0;
-    std::vector<Poly> key = encryptVec(m, delta);
+    std::vector<Poly> key = encryptVec(m, delta, g, noise);
     for( auto& p : key ) { p.mark_ntt_only(); p.release_coeff(); }
     return key;
 }
 
-// K'_j = (e_j + g_j * bit * f_Q(X^-1)) * f_Q^-1: ksk_aut with gadget_Q, message multiplied by bit
 std::vector<Poly> AmortizedScheme::encrypt_merged(bool bit)
 {
+    return encrypt_merged(bit, gadget_Q);
+}
+
+// K'_j = (e_j + g_j * bit * f_Q(X^-1)) * f_Q^-1: ksk_aut with the gadget g (R4-3: g.rows() rows of values g.mat[j]; with
+// gadget_Q the rows and draws of before), message multiplied by bit. noise = false (TEST builds only, as encryptVec):
+// e_j = 0 and no draw.
+std::vector<Poly> AmortizedScheme::encrypt_merged(bool bit, const helper::Gadget& g, bool noise)
+{
+#if !defined(RUN_TESTS)
+    if( !noise ) {
+        throw std::logic_error("encrypt_merged: noiseless keys are for SELECTED_FUNC=TEST only (a row without noise is g_j m "
+                               "f_Q(X^-1) / f_Q in the clear)");
+    }
+#endif
     const Poly f_conj = helper::automorphism(f_acc, -1);
-    std::vector<Poly> key = create_poly_vector(l_Q, N, Q);
+    const size_t R = g.rows();
+    std::vector<Poly> key = create_poly_vector(R, N, Q);
 
     Poly r(N, Q);
     auto engine = engine_Q.get();
     const uint64_t* finv_ntt = finv_acc.get_ntt_data(engine);
 
-    for( size_t j=0; j<l_Q; j++ ) {
-        generate_acc_noise(r, acc_noise);
+    for( size_t j=0; j<R; j++ ) {
+        if( noise ) {
+            generate_acc_noise(r, acc_noise);
+        } else {
+            uint64_t* rp = r.data();
+            std::fill(rp, rp + N, uint64_t(0));
+        }
         if( bit ) {
-            const uint64_t g = gadget_Q.mat[j] % Q;
+            const uint64_t gj = g.mat[j] % Q;
             uint64_t* rp = r.data();
             for( size_t i=0; i<N; i++ ) {
-                uint64_t v = rp[i] + mul_mod_u64(g, f_conj[i], Q);
+                uint64_t v = rp[i] + mul_mod_u64(gj, f_conj[i], Q);
                 rp[i] = (v>=Q) ? v-Q : v;
             }
         }
@@ -80,29 +115,80 @@ double AmortizedScheme::p2_layer_noise_units()
 #endif
 }
 
+// today's layout: layer `layer` of 2 bits (first: sign and gap bit 0; m >= 1: gap bits 2m-1, 2m at w = 2^(2m-1)) with
+// gadget_Q, K_0 derived in P2_DERIVE_K0 builds: exactly the keys (and RNG draws) of before
 AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(size_t layer, size_t digit, uint64_t delta)
 {
-    P2Layer key;
-#ifdef P2_DERIVE_K0
-    // K_0 is not stored: K_0 = g - K_1 - K_2 - K_3 (the one-hot keys sum to the noiseless
-    // encryption g of 1), so <g^-1(c), K_0> = c - P_1 - P_2 - P_3 is derived where it is used
-    for( size_t v=1; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
-#else
-    for( size_t v=0; v<4; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta);
-#endif
-    // only candidates with v*w >= 1 can wrap (first layer: v0 = 1, i.e. digits 2, 3)
-    for( size_t v=(layer==0 ? 2 : 1); v<4; v++ ) key.merged[v] = encrypt_merged(v==digit);
+    p2::LayerShape s;   // k = 2, K = 4
+    s.first = (layer==0);
+    s.bit_offset = layer==0 ? 0 : static_cast<uint32_t>(2*layer-1);
+    return make_p2_layer(s, gadget_Q, digit, delta, sched_k0_derived(s, gadget_Q));
+}
 
-    for( size_t v=0; v<4; v++ ) {
-        if( !key.onehot[v].empty() ) fold_key(key.onehot[v], gadget_Q, Q, true);
-        if( !key.merged[v].empty() ) fold_key(key.merged[v], gadget_Q, Q, true);
+// R4-3 (spec S4 3.C), the general form. With K_0 derived it is not stored: K_0 = g - K_1 - K_2 - K_3 (the one-hot keys
+// sum to the noiseless encryption g of 1), so <g^-1(c), K_0> = c - P_1 - P_2 - P_3 is derived where it is used: that
+// needs <g^-1(c), g> = c (an exact gadget; an approximate one gives c - eps) and is written for K = 4 only.
+AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(const p2::LayerShape& s, const helper::Gadget& g, size_t digit, uint64_t delta,
+                                                        bool derived, bool noise)
+{
+    const size_t K = s.K;
+    if( s.tail || (K!=4 && K!=8) || K!=(size_t(1) << s.k) || (s.first && K!=4) ) {
+        throw std::invalid_argument(helper::str_cat({ "make_p2_layer: a one-hot layer has K = 2^k = 4 or 8 keys (the first layer 4), got k = ",
+                                                      std::to_string(s.k), ", K = ", std::to_string(K),
+                                                      s.tail ? " (the 1-bit tail is a CMux layer)" : "" }));
+    }
+    if( digit>=K ) {
+        throw std::invalid_argument(helper::str_cat({ "make_p2_layer: digit ", std::to_string(digit), " of a layer of K = ", std::to_string(K),
+                                                      " keys" }));
+    }
+    helper::gadget_decompose_raw_check(g);   // exact, or approximate as init_gadget_widths builds it
+    const bool exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+    if( derived && (K!=4 || !exact) ) {
+        throw std::invalid_argument(helper::str_cat({ "make_p2_layer: a derived K_0 needs K = 4 one-hot keys and an exact gadget (K_0 = g - "
+                                                      "K_1 - K_2 - K_3 needs <g^-1(c), g> = c, which an approximate gadget does not give; "
+                                                      "design_stacka 2.4), got K = ", std::to_string(K), " and ", helper::gadget_name(g) }));
+    }
+    if( g.rows()==0 || g.rows()+1>helper::kMaxTerms ) {
+        throw std::invalid_argument(helper::str_cat({ "make_p2_layer: ", helper::gadget_name(g), " has ", std::to_string(g.rows()),
+                                                      " rows (1..15)" }));
+    }
+    P2Layer key;
+    key.K = static_cast<uint32_t>(K);
+    key.sched_layer = UINT32_MAX;
+    for( size_t v=(derived ? 1 : 0); v<K; v++ ) key.onehot[v] = encrypt_onehot(v==digit, delta, g, noise);
+    // only candidates with v*w >= 1 can wrap (first layer: offset v/2 >= 1, i.e. digits 2..K-1)
+    for( size_t v=(s.first ? 2 : 1); v<K; v++ ) key.merged[v] = encrypt_merged(v==digit, g, noise);
+
+    // P0-A folding for an exact gadget; an approximate gadget's keys stay as they are (every operand row is a digit row)
+    if( exact ) {
+        for( size_t v=0; v<K; v++ ) {
+            if( !key.onehot[v].empty() ) fold_key(key.onehot[v], g, Q, true);
+            if( !key.merged[v].empty() ) fold_key(key.merged[v], g, Q, true);
+        }
     }
     // R4-2b: the K_0 form, explicit (released Poly keys are empty too), and the u32 panels the blocks read, packed after
-    // folding where the plan runs this layer's type blocked (design_kernels 5.3)
-#ifdef P2_DERIVE_K0
-    key.k0_derived = true;
-#endif
-    if( kplan.mac.blocked(kern::MacPlan::p2(layer==0, key.k0_derived)) ) pack_p2_layer(key, layer, Q);
+    // folding where the plan runs such a layer blocked (design_kernels 5.3; R4-3: p2_blocked_rule, exact K = 4 only)
+    key.k0_derived = derived;
+    if( p2_blocked_rule(&kplan.mac, s, g, derived) ) pack_p2_layer(key, s.first ? 0 : 1, Q);
+    return key;
+}
+
+// the schedule form: layer m of the schedule (the shape compared field by field), its gadget, the build's K_0 form
+AmortizedScheme::P2Layer AmortizedScheme::make_p2_layer(const p2::LayerShape& s, size_t digit, uint64_t delta, bool noise)
+{
+    size_t m = 0;
+    while( m<sched_.layers.size() ) {
+        const p2::LayerShape& l = sched_.layers[m];
+        if( l.k==s.k && l.K==s.K && l.bit_offset==s.bit_offset && l.gadget==s.gadget && l.first==s.first && l.tail==s.tail ) break;
+        m++;
+    }
+    if( m==sched_.layers.size() || s.tail ) {
+        throw std::invalid_argument(helper::str_cat({ "make_p2_layer: the shape (k = ", std::to_string(s.k), ", gap bits from ",
+                                                      std::to_string(s.bit_offset), ") is not a one-hot layer of the scheme's schedule" }));
+    }
+    const helper::Gadget& g = sched_.gadgets.at(s.gadget);
+    P2Layer key = make_p2_layer(s, g, digit, delta, sched_k0_derived(s, g), noise);
+    key.sched_layer = static_cast<uint32_t>(m);
     return key;
 }
 
@@ -157,36 +243,40 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
     const std::vector<size_t> gaps = sparse_key_gaps(pos);
     assert(static_cast<size_t>(hamming)==pos.size());
 
-    const size_t a = p2_layers2();
-    printf("P2 keys: h=%lu, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", hamming, a,
-           p2_has_last() ? " + one 1-bit layer" : "", p2_encv_per_coeff(),
+    // R4-3: the layers of the schedule (today's layout unless set_p2_schedule() set another)
+    const p2::Schedule& S = sched_;
+    const size_t a = S.onehot_layers();
 #ifdef P2_DERIVE_K0
-           " (K_0 not stored: derived as c - P_1 - P_2 - P_3)"
+    const bool derived_build = true;
+    const char* derived_note = " (K_0 not stored: derived as c - P_1 - P_2 - P_3)";
 #else
-           ""
+    const bool derived_build = false;
+    const char* derived_note = "";
 #endif
-           );
+    if( S.is_default ) {
+        printf("P2 keys: h=%lu, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", hamming, a,
+               p2_has_last() ? " + one 1-bit layer" : "", p2_encv_per_coeff(), derived_note);
+    } else {
+        printf("P2 keys: h=%lu, schedule %s, %zu EncV / %zu rows per key coefficient%s\n", hamming, S.text.c_str(),
+               S.encv_per_coeff(derived_build), S.rows_per_coeff(derived_build), derived_note);
+    }
 
     p2_layers.assign(hamming, std::vector<P2Layer>(a));
     p2_last.assign(hamming, std::vector<Poly>());
 
-    // R4-2b: where the plan runs every P2 layer type of this build blocked (with panels), each layer's Poly keys are
-    // released right after the layer is packed (so the peak memory falls with the BSK), unless keep_poly_keys is set
-    // (tests); under hexl, or when any layer type runs on the reference body, they stay
-#ifdef P2_DERIVE_K0
-    const bool derived = true;
-#else
-    const bool derived = false;
-#endif
-    const bool release = !keep_poly_keys_ && kplan.mac.blocked(kern::MacPlan::p2(true, derived))
-                       && kplan.mac.blocked(kern::MacPlan::p2(false, derived));
-
+    // R4-2b: a layer that runs blocked (with panels) has its Poly keys released right after it is packed (so the peak
+    // memory falls with the BSK), unless keep_poly_keys is set (tests); a layer the reference body runs keeps them.
+    // R4-3: decided per layer, with the dispatch's predicate (p2_blocked_rule): on every plan that blocks all P2 layer
+    // types or none (every plan of the bitid matrix and of the TEST builds, recheck R12) the rule of before.
     for( size_t k=0; k<hamming; k++ ) {
         const size_t sign_bit = (sk[pos[k]]==1) ? 0 : 1;   // as bsk_sgn
         for( size_t m=0; m<a; m++ ) {
-            p2_layers[k][m] = make_p2_layer(m, p2_digit(m, gaps[k], sign_bit), delta);
-            if( release ) {
-                P2Layer& key = p2_layers[k][m];
+            const p2::LayerShape& s = S.layers[m];
+            const helper::Gadget& g = S.gadgets[s.gadget];
+            P2Layer& key = p2_layers[k][m];
+            key = make_p2_layer(s, g, p2::digit(s, l_pos, gaps[k], sign_bit), delta, sched_k0_derived(s, g));
+            key.sched_layer = static_cast<uint32_t>(m);
+            if( !keep_poly_keys_ && p2_blocked_rule(&kplan.mac, s, g, key.k0_derived) ) {
                 if( !key.has_panels() ) throw std::logic_error("gen_bs_key_p2: a layer to release has no panels");
                 for( auto& v : key.onehot ) std::vector<Poly>().swap(v);
                 for( auto& v : key.merged ) std::vector<Poly>().swap(v);
@@ -194,10 +284,12 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
             }
         }
 
-        if( p2_has_last() ) {
-            const bool bit = (gaps[k] >> (l_pos-1)) & 1;
-            p2_last[k] = encrypt_onehot(bit, delta);
-            fold_key(p2_last[k], gadget_Q, Q, true);
+        // the 1-bit tail: EncV(gap bit l_pos-1) with its layer's gadget (folded if exact), today's call last
+        if( S.has_tail() ) {
+            const p2::LayerShape& t = S.layers.back();
+            const helper::Gadget& g = S.gadgets[t.gadget];
+            p2_last[k] = encrypt_onehot(p2::digit(t, l_pos, gaps[k], sign_bit)==1, delta, g);
+            if( g.kind==helper::Gadget::EXACT && !g.drop ) fold_key(p2_last[k], g, Q, true);
         }
     }
 }
@@ -239,7 +331,8 @@ void AmortizedScheme::gen_bs_key_p2(uint64_t delta)
 
 // P2 rows of every thread: (3K + L) N words. First layer: K products, K-2 wrapped products, two
 // monomial rows, U-1 ring rows, U-1 head rows, L rev rows (3K - 2 + L); middle layers: K-1 head
-// rows, K ring rows, L rev rows, K product rows (3K - 1 + L). L: the digits of the ring's gadget g.
+// rows, K ring rows, L rev rows, K product rows (3K - 1 + L). L: the digits of the ring's gadget g
+// (R4-3: its operand rows g.rows(); K = 8, L = 4: 28 rows = 224 KiB).
 // R4-2b: blocked: the blocks' rows instead (BlkRows: carry, head and row-0 rows, monomials, S x g.fwd() digit rows)
 void AmortizedScheme::prepare_p2_ws(BootContext& ctx, size_t K, const helper::Gadget& g, bool blocked) const
 {
@@ -279,7 +372,7 @@ void AmortizedScheme::p2_fixup(const AccRing& ring, BootContext& ctx, uint64_t* 
 // fix-ups (owners dealt statically: a fix-up reads only seam rows, complete after the barrier, and
 // writes rows no piece writes). One thread (and every build without OpenMP) runs every owner in
 // order: with one owner that is the serial loop of every class. The checks and the sizing of the
-// layer happen before, in p2_layer0 / p2_layer2 (serial).
+// layer happen before, in p2_layer (serial; R4-3: p2_layer0 / p2_layer2 are its wrappers).
 template <class PieceFn>
 void AmortizedScheme::run_layer(const AccRing& ring, BootContext& ctx, uint64_t* acc, const par::LayerPlan& plan, size_t R,
                                 bool split_reduce, PieceFn&& piece)
@@ -314,6 +407,7 @@ void AmortizedScheme::p2_first_piece(const AccRing& ring_Q, BootContext& ctx, Th
 {
     static_assert(K>=4 && (K & (K-1))==0, "the first layer has K = 2^k one-hot keys, k >= 2");
     static_assert(K<=std::tuple_size<decltype(P2Layer::onehot)>::value, "P2Layer holds fewer one-hot keys than K");
+    static_assert(K==4, "R4-3: the first layer has 2 bits, K = 4 (k_0 = 2; critique_feasibility 9 item 5)");
     constexpr size_t U  = K/2;   // output offsets
     constexpr size_t U1 = U-1;   // ring, head and seam rows
     PROF_CAT(prof::CAT_SIGN);
@@ -353,8 +447,8 @@ void AmortizedScheme::p2_first_piece(const AccRing& ring_Q, BootContext& ctx, Th
         ++ep_count; ++ep_count_sign;   // P2: one shared decomposition = one "external product"
 #endif
         decompose_ring(ring_Q, w, src, w.dig.data(), kern::FwdMode::CANON);
-        a[0] = src;
-        for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
+        // R4-3: exact gadget: the source and the digit rows 1..L-1 (folded keys); approximate: the L kept digit rows
+        mac_operands(src, g, w.dig.data(), a);
 
         {
             PROF_SEG(prof::SEG_MAC);
@@ -419,16 +513,17 @@ void AmortizedScheme::p2_first_piece(const AccRing& ring_Q, BootContext& ctx, Th
     }
 }
 
-// Middle layer m >= 1 (K one-hot keys): output t of class r selects c_{t - v w}, w = 2^(2m-1), v the
-// layer's digit; source i of the class feeds outputs i .. i+K-1. Output t >= K-1 is complete after
-// source t and replaces it; the class's head outputs 0 .. K-2 also take the wrapped terms of the last
-// K-1 sources (merged keys on the automorphism) and are complete after the class.
+// Middle layer (K one-hot keys) at shift wd (today's layer m: wd = 2^(2m-1); R4-3: any middle layer of a schedule,
+// K = 4 or 8): output t of class r selects c_{t - v wd}, v the layer's digit; source i of the class feeds outputs
+// i .. i+K-1. Output t >= K-1 is complete after source t and replaces it; the class's head outputs 0 .. K-2 also take
+// the wrapped terms of the last K-1 sources (merged keys on the automorphism) and are complete after the class.
 template <size_t K>
-void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t wd, const P2Layer& key,
                                    const par::Piece& pc)
 {
     static_assert(K>=4 && (K & (K-1))==0, "a middle layer has K = 2^k one-hot keys, k >= 2");
     static_assert(K<=std::tuple_size<decltype(P2Layer::onehot)>::value, "P2Layer holds fewer one-hot keys than K");
+    static_assert(K==4 || K==8, "R4-3: middle layers of 2 or 3 bits (K = 16 is not written: critique_feasibility 9 item 5)");
     constexpr size_t K1 = K-1;   // head, tail and seam rows
     PROF_CAT(prof::CAT_CMUX);
     const helper::Gadget& g = *ring_Q.g;
@@ -437,7 +532,6 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
     const uint64_t Qr = ring_Q.Q;   // the profile's counts (by modulus)
     (void)Qr;
     const size_t L = g.L;
-    const size_t wd = size_t(1) << (2*layer-1);
     const size_t M = n / wd;   // sources per residue class
     const size_t r = pc.r, i0 = pc.i0, i1 = pc.i1;
 
@@ -478,8 +572,8 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
         ++ep_count; ++ep_count_mpmul;
 #endif
         decompose_ring(ring_Q, w, src, w.dig.data(), kern::FwdMode::CANON);
-        a[0] = src;
-        for( size_t j=1; j<L; j++ ) a[j] = w.dig.data() + (j-1)*N;
+        // R4-3: exact gadget: the source and the digit rows 1..L-1 (folded keys); approximate: the L kept digit rows
+        mac_operands(src, g, w.dig.data(), a);
 
         if( i+K1>=M ) {
             PROF_SEG(prof::SEG_MOVE);
@@ -545,41 +639,35 @@ void AmortizedScheme::p2_mid_piece(const AccRing& ring_Q, BootContext& ctx, Thre
     }
 }
 
-// The plan of the first layer (one class of n sources, K = 4, U-1 = 1 seam row of each kind) and of
-// 2-bit layer m >= 1 (w = 2^(2m-1) classes of M = n/w sources, K - 1 = 3 seam rows of each kind), with
-// the seam rows of their split pieces sized. Serial: called before the layer's region.
-const par::LayerPlan& AmortizedScheme::p2_plan0(BootContext& ctx) const
+// The plan of a one-hot layer of shape s, with the seam rows of its split pieces sized. Serial: called before the
+// layer's region. The first layer: one class of n sources (w = 1), K = 4, U-1 = 1 seam row of each kind; a middle
+// layer at w = s.shift(): w classes of M = n/w sources, K-1 seam rows of each kind (3 for K = 4, 7 for K = 8). The
+// alignment A = layer_align(kBlockS, K, M) = min(max(S, K), M) (R4-3: K = 8 gives A = min(8, M) whatever S).
+const par::LayerPlan& AmortizedScheme::p2_plan(BootContext& ctx, const p2::LayerShape& s) const
 {
-    constexpr size_t K = 4, R = K/2 - 1;
-    const par::LayerPlan& plan = ctx.plan(1, par::layer_align(kBlockS, K, n));
-    if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
-    return plan;
-}
-
-const par::LayerPlan& AmortizedScheme::p2_plan2(BootContext& ctx, size_t layer) const
-{
-    constexpr size_t K = 4, R = K-1;
-    const size_t w = size_t(1) << (2*layer-1);
+    const size_t K = s.K, w = s.shift();
+    const size_t R = s.first ? K/2 - 1 : K - 1;
     const par::LayerPlan& plan = ctx.plan(w, par::layer_align(kBlockS, K, n/w));
     if( plan.seams ) prepare_seams(ctx, plan.seams*2*R);
     return plan;
 }
 
+// R4-3: the plans of the schedule's one-hot layers, in schedule order (today's layout: the first layer, then the 2-bit
+// layers m >= 1, as before)
 std::vector<const par::LayerPlan*> AmortizedScheme::p2_plans(BootContext& ctx)
 {
-    std::vector<std::pair<size_t, size_t>> keys;   // (w, A) of every layer, as p2_plan0 / p2_plan2 make them
-    keys.push_back({ 1, par::layer_align(kBlockS, 4, n) });
-    for( size_t m=1; m<p2_layers2(); m++ ) {
-        const size_t w = size_t(1) << (2*m-1);
-        keys.push_back({ w, par::layer_align(kBlockS, 4, n/w) });
+    std::vector<std::pair<size_t, size_t>> keys;   // (w, A) of every layer, as p2_plan makes them
+    std::vector<const p2::LayerShape*> shapes;
+    for( const p2::LayerShape& s : sched_.layers ) {
+        if( s.tail ) continue;
+        const size_t w = s.shift();
+        keys.push_back({ w, par::layer_align(kBlockS, s.K, n/w) });
+        shapes.push_back(&s);
     }
     // the plan cache is cleared when it reaches 64 plans: make room first, so that no plan made here
     // is dropped (deque references stay valid as long as the cache is not cleared)
     if( ctx.plans.size()+keys.size()>=64 ) ctx.plans.clear();
-    for( size_t m=0; m<keys.size(); m++ ) {
-        if( m==0 ) p2_plan0(ctx);
-        else       p2_plan2(ctx, m);
-    }
+    for( const p2::LayerShape* s : shapes ) p2_plan(ctx, *s);
     std::vector<const par::LayerPlan*> out;
     for( const auto& [w, A] : keys ) out.push_back(&ctx.plan(w, A));   // cached now: nothing is added or cleared
     return out;
@@ -759,12 +847,13 @@ void AmortizedScheme::p2_first_blocks(const AccRing& ring_Q, BootContext& ctx, T
     }
 }
 
-// Middle layer m >= 1 (scatter blocks): per block, the S sources' digit rows, then one call
+// Middle layer at shift wd (scatter blocks; R4-3: any exact K = 4 middle layer of a schedule, the wrapped sources of a
+// class read lane-reversed whatever wd is): per block, the S sources' digit rows, then one call
 template <size_t K>
-void AmortizedScheme::p2_mid_blocks(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t layer, const P2Layer& key,
+void AmortizedScheme::p2_mid_blocks(const AccRing& ring_Q, BootContext& ctx, ThreadWs& w, uint64_t* acc, size_t wd, const P2Layer& key,
                                     const par::Piece& pc, const LayerBlocks& lb)
 {
-    static_assert(K==4, "the scatter blocks of R4-2b: K = 4 one-hot keys (K = 8: Stack A)");
+    static_assert(K==4, "the scatter blocks of R4-2b: K = 4 one-hot keys (K = 8: Stack A, S4b)");
     constexpr size_t S = BlkRows::kS, K1 = K-1;
     PROF_CAT(prof::CAT_CMUX);
     const helper::Gadget& g = *ring_Q.g;
@@ -772,7 +861,6 @@ void AmortizedScheme::p2_mid_blocks(const AccRing& ring_Q, BootContext& ctx, Thr
     const uint64_t Qr = ring_Q.Q;   // the profile's counts (by modulus)
     (void)Qr;
     const size_t L = g.L;
-    const size_t wd = size_t(1) << (2*layer-1);
     const size_t M = n / wd;   // sources per residue class
     const size_t r = pc.r, i0 = pc.i0, i1 = pc.i1;
     uint64_t* head[K1];    // outputs i0 .. i0+K-2 (unreduced, FIRST): own rows if whole, else the seam rows
@@ -822,91 +910,150 @@ void AmortizedScheme::p2_mid_blocks(const AccRing& ring_Q, BootContext& ctx, Thr
     }
 }
 
-// First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1).
+// First layer: sign and the lowest gap bit, outputs t <- sources t (v0=0) and t-1 (v0=1). R4-3: today's first layer
+// (k = 2, K = 4, shift 1) through p2_layer.
 void AmortizedScheme::p2_layer0(const AccRing& ring, BootContext& ctx, uint64_t* acc, const Poly& scaled, const P2Layer& key)
 {
-    constexpr size_t K = 4;
-    check_ring(ring, "p2_layer0");
-    check_p2_key(key, "p2_layer0");
-    constexpr size_t R = K/2 - 1;   // seam rows: U-1
-    // R4-2b: the split blocks where the ring's MAC plan runs this layer type blocked (it checked their bounds)
-    if( const kern::MacStep* st = ring.blocked(kern::MacPlan::p2(true, key.k0_derived), ring.g->L) ) {
-        check_p2_panels(key, true, ring.g->L, "p2_layer0");
-        const LayerBlocks lb = p2_blocks(*st, true, key.k0_derived, ring.g->L);
-        prepare_p2_ws(ctx, K, *ring.g, true);
-        const par::LayerPlan& plan = p2_plan0(ctx);
-        run_layer(ring, ctx, acc, plan, R, false,
-                  [&](ThreadWs& w, const par::Piece& pc) { p2_first_blocks<K>(ring, ctx, w, acc, scaled, key, pc, lb); });
-        return;
-    }
-    check_p2_poly(key, "p2_layer0");
-    // R4-2: an output sums K products of reduced values: K (Q-1)^2 < 2^62 (fails from Q = 2^30 on)
-    const std::string why = kern::ref_refusal(ring.ref, kern::RefStage::P2_LAYER0);
-    if( !why.empty() ) throw std::runtime_error("p2_layer0: " + why);
-    prepare_p2_ws(ctx, K, *ring.g);
-    const par::LayerPlan& plan = p2_plan0(ctx);
-    run_layer(ring, ctx, acc, plan, R, false, [&](ThreadWs& w, const par::Piece& pc) { p2_first_piece<K>(ring, ctx, w, acc, scaled, key, pc); });
+    p2::LayerShape s;   // k = 2, K = 4, gap bit 0
+    s.first = true;
+    p2_layer(ring, ctx, acc, s, key, &scaled);
 }
 
-// 2-bit layer m >= 1: output t selects c_{t - v w}, w = 2^(2m-1), v = 2 gap bits.
+// 2-bit layer m >= 1: output t selects c_{t - v w}, w = 2^(2m-1), v = 2 gap bits. R4-3: today's layer m (k = 2, K = 4,
+// gap bits 2m-1 and 2m) through p2_layer.
 void AmortizedScheme::p2_layer2(const AccRing& ring, BootContext& ctx, uint64_t* acc, size_t layer, const P2Layer& key)
 {
-    constexpr size_t K = 4;
     if( layer==0 || 2*layer-1>=static_cast<size_t>(std::bit_width(n)) ) throw std::runtime_error("p2_layer2: invalid layer");
-    const size_t w = size_t(1) << (2*layer-1);
-    const size_t M = n / w;   // sources per residue class
-    if( M<K ) throw std::runtime_error("p2_layer2: invalid layer");
-    check_ring(ring, "p2_layer2");
-    check_p2_key(key, "p2_layer2");
-    const bool k0_derived = key.k0_derived;
-    constexpr size_t R = K-1;   // seam rows
-    // R4-2b: the scatter blocks where the ring's MAC plan runs this layer type blocked: its bounds hold for every sum,
-    // the seam rows' too (head + tail < 2^62), so p2_fixup adds them without reducing them first
-    if( const kern::MacStep* st = ring.blocked(kern::MacPlan::p2(false, k0_derived), ring.g->L) ) {
-        check_p2_panels(key, false, ring.g->L, "p2_layer2");
-        const LayerBlocks lb = p2_blocks(*st, false, k0_derived, ring.g->L);
-        prepare_p2_ws(ctx, K, *ring.g, true);
-        const par::LayerPlan& plan = p2_plan2(ctx, layer);
-        run_layer(ring, ctx, acc, plan, R, false,
-                  [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_blocks<K>(ring, ctx, tw, acc, layer, key, pc, lb); });
-        return;
-    }
-    check_p2_poly(key, "p2_layer2");
-    // R4-2 (design_presets 3.5 items 2, 3; replaces 40678cc's refusal of a derived K_0 for Q >= 2^26 or
-    // L > 15): the ring's plan picks the in-place reductions and the reduced derivation; the layer is
-    // refused only where not even one source's L products fit before a reduction
-    const std::string why = kern::ref_refusal(ring.ref, k0_derived ? kern::RefStage::P2_MIDDLE_DERIVED : kern::RefStage::P2_MIDDLE_STORED);
-    if( !why.empty() ) throw std::runtime_error("p2_layer2: " + why);
-    prepare_p2_ws(ctx, K, *ring.g);
-    const par::LayerPlan& plan = p2_plan2(ctx, layer);
-    run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(k0_derived, K),
-              [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<K>(ring, ctx, tw, acc, layer, key, pc); });
+    p2::LayerShape s;   // k = 2, K = 4
+    s.bit_offset = static_cast<uint32_t>(2*layer-1);
+    p2_layer(ring, ctx, acc, s, key, nullptr);
 }
 
-// R4-5: acc (and buf, for an odd last layer) are the context's, allocated once; the rows are set from
-// the test vectors here, and buf is written in full by the 1-bit layer before it is read.
-Poly AmortizedScheme::bootstrapping_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
+// R4-3 (spec S4 3.D): one one-hot layer of any shape at a ring. The messages keep today's prefixes ("p2_layer0: " for
+// the first layer, "p2_layer2: " for the others).
+void AmortizedScheme::p2_layer(const AccRing& ring, BootContext& ctx, uint64_t* acc, const p2::LayerShape& s, const P2Layer& key,
+                               const Poly* scaled)
+{
+    const char* who = s.first ? "p2_layer0" : "p2_layer2";
+    const size_t K = s.K;
+    // the shape: K = 2^k = 4 or 8 one-hot keys; the first layer K = 4 at gap bit 0 (shift 1); a middle layer at w = 2^b,
+    // b >= 1, with M = n / w >= K sources per class; the 1-bit tail is a CMux layer (cmux_layer_ntt), not one of these
+    const bool b_ok = s.first ? s.bit_offset==0 : (s.bit_offset>=1 && s.bit_offset<static_cast<uint32_t>(std::bit_width(n)));
+    const size_t M = b_ok ? n / s.shift() : 0;
+    if( s.tail || (K!=4 && K!=8) || K!=(size_t(1) << s.k) || (s.first && K!=4) || !b_ok || M<K ) {
+        throw std::runtime_error(helper::str_cat({ who, ": invalid layer (k = ", std::to_string(s.k), ", K = ", std::to_string(K),
+                                                   ", gap bits from ", std::to_string(s.bit_offset), s.first ? ", first" : "",
+                                                   s.tail ? ", tail" : "", ": a one-hot layer has K = 2^k = 4 or 8 keys, the first K = 4 "
+                                                   "at gap bit 0, a middle one M = n/w >= K sources per class)" }));
+    }
+    if( s.first && !scaled ) throw std::logic_error(helper::str_cat({ who, ": the first layer needs the scaled exponents" }));
+    check_ring(ring, who);
+    check_p2_key(key, who);
+    const helper::Gadget& g = *ring.g;
+    const size_t L = g.rows();
+    const bool derived = key.k0_derived;
+    if( key.K!=K ) {
+        throw std::runtime_error(helper::str_cat({ who, ": the layer's keys have K = ", std::to_string(key.K), " one-hot keys, its shape K = ",
+                                                   std::to_string(K) }));
+    }
+    if( derived && (K!=4 || g.kind!=helper::Gadget::EXACT || g.drop) ) {
+        throw std::runtime_error(helper::str_cat({ who, ": a derived K_0 needs K = 4 one-hot keys and an exact gadget (<g^-1(c), g> = c; "
+                                                   "design_stacka 2.4), got K = ", std::to_string(K), " and ", helper::gadget_name(g) }));
+    }
+    // the Poly keys of an unreleased layer: one-hot v0..K-1, merged (first: 2..K-1, else 1..K-1), L rows each (a released
+    // layer has none: its panels' D is checked against L on the blocked path, and the reference path refuses it)
+    if( !key.poly_released ) {
+        const size_t v0 = derived ? 1 : 0, vm = s.first ? 2 : 1;
+        for( size_t v=v0; v<K; v++ ) {
+            if( key.onehot[v].size()!=L || (v>=vm && key.merged[v].size()!=L) ) {
+                throw std::runtime_error(helper::str_cat({ who, ": key ", std::to_string(v), " has ", std::to_string(key.onehot[v].size()),
+                                                           " one-hot and ", std::to_string(key.merged[v].size()), " merged rows; the ring's ",
+                                                           helper::gadget_name(g), " has ", std::to_string(L), " rows" }));
+            }
+        }
+    }
+    const size_t w = s.shift();
+    const size_t R = s.first ? K/2 - 1 : K - 1;   // seam rows: U-1 (first), K-1 (middle)
+    // R4-2b: the blocks where the ring's MAC plan runs this layer blocked (R4-3: p2_blocked_rule, exact K = 4 with L <= the
+    // step's D; it checked their bounds for every sum, the seam rows' too: head + tail < 2^62, so p2_fixup adds them
+    // without reducing them first)
+    if( const kern::MacStep* st = ring.p2_blocked(s, g, derived) ) {
+        check_p2_panels(key, s.first, L, who);
+        const LayerBlocks lb = p2_blocks(*st, s.first, derived, L);
+        prepare_p2_ws(ctx, K, g, true);
+        const par::LayerPlan& plan = p2_plan(ctx, s);
+        if( s.first ) {
+            run_layer(ring, ctx, acc, plan, R, false,
+                      [&](ThreadWs& tw, const par::Piece& pc) { p2_first_blocks<4>(ring, ctx, tw, acc, *scaled, key, pc, lb); });
+        } else {
+            run_layer(ring, ctx, acc, plan, R, false,
+                      [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_blocks<4>(ring, ctx, tw, acc, w, key, pc, lb); });
+        }
+        return;
+    }
+    check_p2_poly(key, who);
+    // R4-2: layer 0: an output sums K products of reduced values: K (Q-1)^2 < 2^62 (fails from Q = 2^30 on); middle layers
+    // (design_presets 3.5 items 2, 3; replaces 40678cc's refusal of a derived K_0 for Q >= 2^26 or L > 15): the ring's
+    // plan picks the in-place reductions and the reduced derivation; the layer is refused only where not even one
+    // source's L products fit before a reduction
+    const std::string why = kern::ref_refusal(ring.ref, s.first ? kern::RefStage::P2_LAYER0
+                                                        : derived ? kern::RefStage::P2_MIDDLE_DERIVED : kern::RefStage::P2_MIDDLE_STORED);
+    if( !why.empty() ) throw std::runtime_error(helper::str_cat({ who, ": ", why }));
+    prepare_p2_ws(ctx, K, g);
+    const par::LayerPlan& plan = p2_plan(ctx, s);
+    if( s.first ) {
+        run_layer(ring, ctx, acc, plan, R, false, [&](ThreadWs& tw, const par::Piece& pc) { p2_first_piece<4>(ring, ctx, tw, acc, *scaled, key, pc); });
+    } else if( K==4 ) {
+        run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(derived, 4),
+                  [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<4>(ring, ctx, tw, acc, w, key, pc); });
+    } else {
+        // K = 8: the in-place reductions follow this body's K (critique F12(c): an output sums 8 contributions)
+        run_layer(ring, ctx, acc, plan, R, ring.ref.in_place(derived, 8),
+                  [&](ThreadWs& tw, const par::Piece& pc) { p2_mid_piece<8>(ring, ctx, tw, acc, w, key, pc); });
+    }
+}
+
+// R4-5: acc (and buf, for a 1-bit tail) are the context's, allocated once; the rows are set from the test vectors
+// here, and buf is written in full by the 1-bit layer before it is read. R4-3: the layers of the schedule, each at its
+// ring (layer_ring: its gadget), the tail's CMux with ksk_aut (gadget_aut: critique F4).
+const uint64_t* AmortizedScheme::blind_rotate_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt)
 {
     if( !has_p2_keys() ) throw std::runtime_error("P2 keys missing: call gen_bs_key_p2()");
-    // ksk_aut is used only by an odd last 1-bit layer; the merged keys replace it everywhere else
-    if( p2_has_last() && ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
-    prepare_ntt_keys();   // folds ksk_aut if present; P2 keys are folded when generated
+    // ksk_aut is used only by the 1-bit tail; the merged keys replace it everywhere else
+    const bool tail = p2_has_last();
+    if( tail && ksk_aut.size()!=l_aut ) throw std::runtime_error("ksk_aut missing: call gen_automorphism_ks_key()");
+    prepare_ntt_keys();   // folds ksk_aut if present; P2 keys are folded when generated (an approximate gadget's: never)
 
     Poly scaled = scale_to_exponent(bs_input(ct));
 
-    prepare_arrays(ctx, p2_has_last());
+    prepare_arrays(ctx, tail);
     uint64_t* acc = ctx.acc.data();
     uint64_t* buf = ctx.buf.data();
     init_arrays(ctx, tv_ntt, tv_wrap_ntt);
 
-    const size_t a = p2_layers2();
+    const size_t a = sched_.onehot_layers();
     for( size_t k=0; k<hamming; k++ ) {
-        p2_layer0(ctx, acc, scaled, p2_layers[k][0]);
-        for( size_t m=1; m<a; m++ ) p2_layer2(ctx, acc, m, p2_layers[k][m]);
-        if( p2_has_last() ) {
-            cmux_layer_ntt(ctx, acc, buf, size_t(1) << (l_pos-1), p2_last[k], ksk_aut);
+        for( size_t m=0; m<a; m++ ) p2_layer(layer_ring(m), ctx, acc, sched_.layers[m], p2_layers[k][m], m==0 ? &scaled : nullptr);
+        if( tail ) {
+            const size_t t = sched_.layers.size() - 1;
+            cmux_layer_ntt(layer_ring(t), ctx, acc, buf, sched_.layers[t].shift(), p2_last[k], ksk_aut);
             std::swap(acc, buf);
         }
     }
+    return acc;
+}
+
+// keeps bootstrapping_lut's check (and its message)
+const uint64_t* AmortizedScheme::blind_rotate_p2(BootContext& ctx, Poly& ct, const Lut& lut)
+{
+    if( lut.p!=msg_p || lut.tv_ntt.size()!=N ) {
+        throw std::runtime_error("bootstrapping_lut: the LUT was made for another message modulus");
+    }
+    return blind_rotate_p2(ctx, ct, lut.tv_ntt.data(), lut.tv_wrap_ntt.data());
+}
+
+Poly AmortizedScheme::bootstrapping_p2(BootContext& ctx, Poly& ct, const uint64_t* tv_ntt, const uint64_t* tv_wrap_ntt, uint64_t offset)
+{
+    const uint64_t* acc = blind_rotate_p2(ctx, ct, tv_ntt, tv_wrap_ntt);
     return finalize_ntt(ctx, acc, offset);
 }

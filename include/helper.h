@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include "Util.h"
 #include "kernels/Bounds.h"
 
@@ -423,6 +425,17 @@ inline Gadget gadget_tag(char kind, size_t L, uint64_t mod) {
         return init_gadget_widths(std::vector<uint32_t>(b.begin()+1, b.end()), mod, b[0]);
     }
     throw std::runtime_error(std::string("gadget_tag: unknown gadget kind '") + kind + "' (E: exact, A: approximate)");
+}
+
+// R4-3: a message from its parts, appended one by one: GCC 13 under LTO (the sanitizer builds) reports a false
+// -Wstringop-overflow for "literal" + std::string (an insert at position 0) where it inlines it (recheck A8)
+inline std::string str_cat(std::initializer_list<std::string_view> parts) {
+    size_t len = 0;
+    for( std::string_view p : parts ) len += p.size();
+    std::string s;
+    s.reserve(len);
+    for( std::string_view p : parts ) s.append(p.data(), p.size());
+    return s;
 }
 
 // "{7,6,6,6}"; R4-3: an APPROX_ACC gadget prints its dropped bits first, "{~7|6,6,6}"

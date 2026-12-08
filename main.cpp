@@ -338,7 +338,9 @@ void benchmark_native_bootstrapping()
 }
 
 
-// ksk_aut is needed by the 1-bit blind rotation, and by P2 only for an odd last 1-bit layer
+// ksk_aut is needed by the 1-bit blind rotation, and by P2 only for an odd last 1-bit layer. R4-3: with P2 keys,
+// gen_amortized_keys() decides after the schedule is set (p2_has_last(): the schedule's 1-bit tail), so this value
+// matters only without them (P0, LEGACY)
 bool needs_ksk_aut(const AmortizedScheme& scheme) {
 #if defined(BLIND_ROTATION_P2)
     return scheme.p2_has_last();
@@ -450,6 +452,13 @@ void setup_two_key(AmortizedScheme& scheme)
 #endif
 }
 
+// R4-3 (spec S4 3.I): the P2 schedule of this build (cmake -DP2_SCHEDULE / -DACC_DROP_BITS; include/Param.h), right after
+// gen_gadget_matrix(): draws no random number; without either option nothing is called (today's layout, bit-identical)
+void setup_p2_schedule(AmortizedScheme& scheme)
+{
+    if( *p2_schedule_spec || acc_drop_bits ) scheme.set_p2_schedule(p2_schedule_spec, acc_drop_bits);
+}
+
 // R4-0: the canonical key generation of the amortized experiments (BOOTSTRAP, FAILURE_PROBABILITY,
 // MEMORY_CHECK): pre_keygen(), then the shared sequence gen_amortized_keys() (include/NTRU.h). The
 // steps that draw random numbers keep their order, so a FIXED_SEED build reproduces the same keys.
@@ -460,8 +469,9 @@ void keygen_amortized(AmortizedScheme& scheme)
     steps.two_key = setup_two_key;
 #ifdef BLIND_ROTATION_P2
     steps.p2_keys = true;
+    steps.p2_schedule = setup_p2_schedule;   // R4-3: before two_key (its sigma_e follows the schedule's model)
 #endif
-    steps.ksk_aut = needs_ksk_aut(scheme);
+    steps.ksk_aut = needs_ksk_aut(scheme);   // R4-3: with P2 keys the schedule's tail decides instead (gen_amortized_keys)
     gen_amortized_keys(scheme, steps);
 }
 
