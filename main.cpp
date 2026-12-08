@@ -524,19 +524,25 @@ void print_rejection_delta()
            "(the record needs lambda0 - delta >= 128)\n", hamming, l_pos, std::exp2(-delta), delta);
 }
 
-// R4-4: the tag of an accumulator noise wider than 8, instance S5 (design_presets 3.2, 3.7): the preset Q of
-// VAR16-VAR128 is extrapolated from the DvW fit; any other (Q, variance) pair is not covered by an estimate either.
-// Empty up to variance 8. Never a security claim.
+// R4-4: the tag of an accumulator noise wider than 8, instance S5 (design_presets 3.2, 3.7). The preset pair of
+// VAR16-VAR128 (its Q, no ACC_Q, with its own noise variance) is extrapolated from the DvW fit for that variance;
+// any other (Q, variance) pair (ACC_Q, or an ACC_NOISE of another variance at the preset Q) is not covered by any
+// estimate (R4-4 review: as CMake's S5 warning and noise_model.py's eval). VAR128's preset Q also carries its
+// experimental clause. Empty up to variance 8. Never a security claim.
 std::string acc_s5_tag(double variance)
 {
     if( !(variance>8.0) ) return "";
-#if !defined(ACC_Q_OVERRIDE) && defined(ACC_PARAM_VAR128)
-    return " [S5: extrapolated, not estimated; VAR128 experimental: the LWE view of f' is at the edge (design_presets 3.2)]";
-#elif !defined(ACC_Q_OVERRIDE) && (defined(ACC_PARAM_VAR16) || defined(ACC_PARAM_VAR32) || defined(ACC_PARAM_VAR64))
-    return " [S5: extrapolated, not estimated]";
+#if !defined(ACC_Q_OVERRIDE) && (defined(ACC_PARAM_VAR16) || defined(ACC_PARAM_VAR32) || defined(ACC_PARAM_VAR64) \
+                                 || defined(ACC_PARAM_VAR128))
+    const bool preset_pair = variance==NoiseDist{ ACC_PRESET_NOISE }.variance();
 #else
-    return " [S5: not estimated]";
+    const bool preset_pair = false;
 #endif
+    std::string tag = preset_pair ? " [S5: extrapolated, not estimated" : " [S5: not estimated";
+#if !defined(ACC_Q_OVERRIDE) && defined(ACC_PARAM_VAR128)
+    tag += "; VAR128 experimental: the LWE view of f' is at the edge (design_presets 3.2)";
+#endif
+    return tag + "]";
 }
 
 void print_parameter_report(AmortizedScheme& scheme)
