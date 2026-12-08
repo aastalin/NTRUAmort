@@ -1963,24 +1963,26 @@ def params_from_args(a) -> Params:
         c = acc_candidate(a.acc)
         p = replace(p, Q=c.Q, s2=c.s2, acc_widths=c.widths)
         mods.append(f"acc s2={c.s2:g}")
+    for field, val in (("n", a.n), ("q", a.q), ("h", a.h), ("l_pos", a.lpos), ("N", a.N), ("v", a.v),
+                       ("sigma2", a.sigma2), ("s2", a.s2), ("Q", a.Q)):
+        if val is not None and val != getattr(p, field):
+            p = replace(p, **{field: val})
+            mods.append(f"{field}={val:g}" if isinstance(val, float) else f"{field}={val}")
     if getattr(a, "acc_q", None):    # R4-4: the estimator's Q for this s2 replaces the candidate's (or the preset's)
+        # after the explicit overrides (R4-4 review): the s2 looked up is the configuration's own, also when --s2 sets
+        # it (the counterpart of a CMake build whose ACC_NOISE sets the variance)
         if a.Q is not None:
             raise InputError("--acc-q and --Q both set Q: give one of them")
         table = parse_acc_q(a.acc_q)
         if p.s2 not in table:
             raise InputError(f"--acc-q gives Q for s2 = {', '.join(f'{s:g}' for s in table)}, not for this configuration's "
                              f"s2 = {p.s2:g}")
-        Q, N = table[p.s2], a.N or p.N
+        Q, N = table[p.s2], p.N
         if not ntt_friendly(Q, N):
             raise InputError(f"--acc-q {p.s2:g}={Q}: Q is not a prime = 1 mod 2N = {2 * N}")
         widths = p.acc_widths if sum(p.acc_widths) >= (Q - 1).bit_length() else balanced_widths(Q, len(p.acc_widths))
         p = replace(p, Q=Q, acc_widths=widths)
         mods.append(f"Q={Q:,} for s2={p.s2:g} (--acc-q)")
-    for field, val in (("n", a.n), ("q", a.q), ("h", a.h), ("l_pos", a.lpos), ("N", a.N), ("v", a.v),
-                       ("sigma2", a.sigma2), ("s2", a.s2), ("Q", a.Q)):
-        if val is not None and val != getattr(p, field):
-            p = replace(p, **{field: val})
-            mods.append(f"{field}={val:g}" if isinstance(val, float) else f"{field}={val}")
     if p.Q < 2:
         raise InputError(f"need Q >= 2 (got {p.Q})")
     if a.widths is not None:
