@@ -390,6 +390,30 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
     in.s2 = acc_noise.variance();
     in.p_msg = scheme.message_modulus();
     if( scheme.ks_raised() ) in.q_ks = scheme.ks_modulus();   // R4-1: the key switch at Q'
+    // R4-3 (spec S4 3.H, 3.I): a P2 schedule's bracket per layer (P2_SCHEDULE / ACC_DROP_BITS builds; include/NoiseModel.h):
+    // units 2^k (6 for a 2-bit layer with K_0 derived, 1 for the tail), gamma2 summed over the gadget's kept widths, the
+    // dropped bits W of an approximate gadget. Today's layout keeps layers = nullptr: today's arithmetic, so every default
+    // model line stays as it was.
+    std::vector<noise::LayerTerm> layers;
+    const p2::Schedule& sched = scheme.p2_schedule();
+    if( !sched.is_default ) {
+#ifdef P2_DERIVE_K0
+        const bool derived = true;
+#else
+        const bool derived = false;
+#endif
+        for( const p2::LayerShape& s : sched.layers ) {
+            const helper::Gadget& g = sched.gadgets.at(s.gadget);
+            noise::LayerTerm t;
+            t.k = s.k;
+            t.units = noise::layer_units(s.k, derived && s.k==2);
+            t.gsum = noise::gadget_gamma2_sum(g);
+            t.drop = g.kind==helper::Gadget::APPROX_ACC ? static_cast<uint32_t>(g.drop) : 0;
+            layers.push_back(t);
+        }
+        in.layers = &layers;
+        in.layers_tail = sched.has_tail();
+    }
     auto b = noise::budget(in);
     if( scheme.two_key() && scheme.two_key_sigma()>0 ) {
         b.V_2k = noise::two_key_variance(n, scheme.two_key_sigma(), q);

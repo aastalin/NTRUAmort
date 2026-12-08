@@ -1,5 +1,6 @@
 #include <cstring>
 #include "NTRU.h"
+#include "NoiseModel.h"
 
 //---------------------------------------------------------------------------
 //   P2: 2-bit selection with a shared decomposition
@@ -106,12 +107,13 @@ std::vector<Poly> AmortizedScheme::encrypt_merged(bool bit, const helper::Gadget
     return key;
 }
 
+// R4-3: the noise units of a 2-bit layer (include/NoiseModel.h: 2^k one-hot keys, 6 for a derived K_0)
 double AmortizedScheme::p2_layer_noise_units()
 {
 #ifdef P2_DERIVE_K0
-    return 6.0;   // K_0 = g - K_1 - K_2 - K_3 carries three noises
+    return noise::layer_units(2, true);    // K_0 = g - K_1 - K_2 - K_3 carries three noises: 6
 #else
-    return 4.0;
+    return noise::layer_units(2, false);   // 4
 #endif
 }
 
