@@ -79,15 +79,18 @@ typedef void (*RedRowFn)(const RedData* r, uint64_t* out, const uint64_t* in, st
 //
 //   A block computes, slot by slot (8 slots per vector), the products of S sources of one residue
 //   class with the keys of a layer and adds them into the outputs the sources feed:
-//     scatter (2-bit layers m >= 1, K one-hot keys of D rows):  o[s + v] += sum_d a[s][d] key[v][d]
+//     scatter (layers m >= 1, K one-hot keys of D rows; K = 4: 2-bit layers, K = 8: Stack A's 3-bit layers,
+//             R4-3b):  o[s + v] += sum_d a[s][d] key[v][d]
 //     split   (layer 0, K = 2U keys): P_v = <a[s], key_v> reduced, then o[s + u] += m+_s P_2u + m-_s P_2u+1
 //     single  (K = 1: the P0 sign and CMux steps, the odd 1-bit layer, the ksk_aut step):
 //             out[s] = (addend | x_s y_s | 0) + sum_d a[s][d] key[d], reduced
-//   Operand rows: a[s*D + d], d = 0 the source row itself (exact gadgets: canonical), d >= 1 its
+//   Operand rows: a[s*D + d]. Exact gadgets: d = 0 the source row itself (canonical), d >= 1 its
 //   digit rows (below A Q for the forward mode the plan chose: A = 1 CANON, 2 TWO_Q, 21 the engines'
-//   RAW, 4 HEXL's lazy output). Keys are canonical. Outputs 0..S-1 of a block leave complete and
-//   reduced (in place over the sources' rows: outs[s] may be a[s*D]); the outputs the next block
-//   completes leave as unreduced partial sums (carry). Modes (a K-key block; plan 3.6):
+//   RAW, 4 HEXL's lazy output). Approximate gadgets (APPROX_ACC, Stack A; R4-3b): no source row, every
+//   a[s*D + d] (d = 0..D-1) a digit row below A Q. Keys are canonical. Outputs 0..S-1 of a block leave
+//   complete and reduced (in place over the sources' rows: outs[s] may be a[s*D] for an exact gadget;
+//   for an approximate one outs[s] is the source row, which no operand row is); the outputs the next
+//   block completes leave as unreduced partial sums (carry). Modes (a K-key block; plan 3.6):
 //     FIRST      the block's first K-1 outputs are the class's (or the piece's) head: assigned
 //                unreduced into head[] (no carry comes in);
 //     MIDDLE     carry in (K-1 rows, not with FIRST), carry out: outputs S..S+K-2;
@@ -101,8 +104,9 @@ typedef void (*RedRowFn)(const RedData* r, uint64_t* out, const uint64_t* in, st
 //   that ends inside the class ends with a MIDDLE block whose carry_out rows are its tail.
 //   In-place rule: within a slot vector every load precedes every store (outs may alias the
 //   sources' row 0, carry_out may be carry_in, head_out may be head); the lane-reversed reads of a
-//   LAST / LAST_TAIL block read the digit rows (never written by a block) and copies of row 0 that
-//   the block makes into row0[] before its first store. No pointer is __restrict.
+//   LAST / LAST_TAIL block read the digit rows (never written by a block) and, for an exact gadget,
+//   copies of row 0 that the block makes into row0[] before its first store (an approximate gadget
+//   has no source row: no copy). No pointer is __restrict.
 //   Bounds (the caller's plan checks them, include/kernels/Bounds.h): every product exact for the
 //   MAC arithmetic (IFMA52: below 2^52; U32 and scalar: operands below 2^32) and every reduced sum
 //   below 2^sum_bits of the BlockSet.
@@ -114,6 +118,7 @@ typedef void (*RedRowFn)(const RedData* r, uint64_t* out, const uint64_t* in, st
 //---------------------------
 
 constexpr unsigned kBlockS = 4;          // sources per block of the K = 4 layers (critique F5: S = min(max(S_pref, K), M))
+constexpr unsigned kBlockS8 = 8;         // R4-3b: sources per block of the K = 8 layers (S >= K - 1, critique F5)
 constexpr unsigned kMaxBlockS = 4;       // single blocks: S = 1..4 (remainders)
 
 // one bit each; a block's mode is FIRST combined with one of MIDDLE, LAST, LAST_TAIL
@@ -129,29 +134,43 @@ constexpr unsigned kKeyAccesses = 2;
 enum class MacArith : int { SCALAR = 0, U32 = 1, IFMA52 = 2 };
 constexpr unsigned kMacAriths = 3;
 
-// digit counts with their own instantiation; every other D (1, 9..15) runs the generic runtime-D one
+// the D slots of the tables: D = 2..8 a slot each, every other D (1, 9..16) the generic slot kDGeneric (the runtime-D
+// entry). Own-D bodies behind the slots: S3b's K = 4 exact scatter / split entries and the S = 4 single entries for
+// every D = 2..8; R4-3b's Stack A scatter / split entries (K = 8, approximate K = 4) for D = 3 and 4 only, their other
+// D slots hold the generic slot's entry (impl.h entry_d); a wrap shape (LAST, LAST_TAIL) runs the runtime-D body in
+// every entry (impl.h body_d), and so do the single remainders S = 1..3
 constexpr unsigned kMinD = 2, kMaxD = 8;
 constexpr unsigned kDGeneric = kMaxD - kMinD + 1;   // the table slot of the generic entry
 constexpr unsigned kDSlots = kDGeneric + 1;
 constexpr unsigned kMaxGenericD = 16;               // the generic entry takes 1 <= D <= 16
 
-// K slots of the scatter and split tables: slot 0 is K = 4 with S = kBlockS = 4 sources per block (K = 8,
-// Stack A, will be slot 1 with S = 8: S >= K - 1, critique F5)
-constexpr unsigned kKSlots = 1;
+// K slots of the scatter and split tables: slot 0 is K = 4 with S = kBlockS = 4 sources per block; slot 1
+// (R4-3b, Stack A's 3-bit middle layers) is K = 8 with S = kBlockS8 = 8 (S >= K - 1, critique F5: every
+// wrapped pair falls in the class's last block). Split slot 1 is null: the first layer has K = 4 (k_0 = 2,
+// critique_feasibility 9 item 5).
+constexpr unsigned kKSlots = 2;
+
+// R4-3b: the exactness index of the scatter and split tables: 0 an exact gadget (row 0 of a source is the
+// source itself, P0-A folding), 1 an approximate gadget (APPROX_ACC: digit rows only). Derived K_0 needs an
+// exact gadget (<g^-1(c), g> = c): the approximate derived entries are null, and so are the K = 8 derived
+// ones (no DERIVED blocks for K = 8 layers, S4_spec 0.3).
+constexpr unsigned kExactSlots = 2;
 
 // single blocks: what the D products are added to
 enum class SingleExtra : int { NONE = 0, ADD = 1, MUL = 2 };   // nothing (ksk_aut step), an addend row, x_s y_s (sign step)
 constexpr unsigned kSingleExtras = 3;
 
-// Scatter block: S = kBlockS sources of one class, K one-hot keys of D rows (K - 1 with DERIVED,
-// key 0 derived: p_0 = a[s][0] + kc - sum_{v >= 1} p_v, kc a multiple of Q above the subtrahends)
+// Scatter block: S sources of one class (kBlockS for K = 4, kBlockS8 for K = 8), K one-hot keys of D rows
+// (K - 1 with DERIVED, key 0 derived: p_0 = a[s][0] + kc - sum_{v >= 1} p_v, kc a multiple of Q above the
+// subtrahends; exact gadgets only)
 struct ScatterArgs {
-    const uint64_t* const* a;        // S*D operand rows, a[s*D + d]
+    const uint64_t* const* a;        // S*D operand rows, a[s*D + d] (approximate gadgets: every row a digit row)
     const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8 lanes], v' = v (stored) or v - 1 (derived)
     const uint32_t* merged;          // PanelU32 merged panel [g][v-1][d][8], v = 1..K-1 (LAST, LAST_TAIL)
-    const uint64_t* const* keys;     // RowsU64 one-hot key rows [v'*D + d] (not instantiated for K = 4)
+    const uint64_t* const* keys;     // RowsU64 one-hot key rows [v'*D + d] (not instantiated: every RowsU64 scatter entry is null)
     const uint64_t* const* mkeys;    // RowsU64 merged key rows [(v-1)*D + d]
-    uint64_t* const* row0;           // LAST, LAST_TAIL: K-1 rows; the block copies row 0 of the wrapped sources s >= S-K+1 into row0[s-(S-K+1)]
+    uint64_t* const* row0;           // LAST, LAST_TAIL of an exact gadget: K-1 rows; the block copies row 0 of the wrapped sources
+                                     // s >= S-K+1 into row0[s-(S-K+1)]. Unused (may be null) for an approximate gadget
     uint64_t* const* outs;           // S output rows (the complete outputs 0..S-1; FIRST: K-1..S-1)
     const uint64_t* const* carry_in; // K-1 rows (not FIRST)
     uint64_t* const* carry_out;      // K-1 rows (MIDDLE), may be carry_in
@@ -165,14 +184,15 @@ struct ScatterArgs {
 // Split block (layer 0): S sources, K = 2U one-hot keys (K - 1 with DERIVED: P_0 = c + (K-1) Q - sum P_v,
 // reduced), U output offsets, U - 1 carry / head / tail rows; merged keys v = 2..K-1 for the wrapped sources
 struct SplitArgs {
-    const uint64_t* const* a;        // S*D operand rows
+    const uint64_t* const* a;        // S*D operand rows (approximate gadgets: every row a digit row)
     const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8]
     const uint32_t* merged;          // PanelU32 merged panel [g][v-2][d][8], v = 2..K-1 (LAST, LAST_TAIL)
-    const uint64_t* const* keys;     // RowsU64 (not instantiated for K = 4)
+    const uint64_t* const* keys;     // RowsU64 (not instantiated: every RowsU64 split entry is null)
     const uint64_t* const* mkeys;
     const uint64_t* const* mono_pos; // S rows NTT(X^{a_s}), canonical
     const uint64_t* const* mono_neg; // S rows NTT(X^{-a_s}), canonical
-    uint64_t* const* row0;           // LAST, LAST_TAIL: U-1 rows (row 0 copies of the sources s >= S-U+1)
+    uint64_t* const* row0;           // LAST, LAST_TAIL of an exact gadget: U-1 rows (row 0 copies of the sources s >= S-U+1);
+                                     // unused (may be null) for an approximate gadget
     uint64_t* const* outs;           // S output rows
     const uint64_t* const* carry_in; // U-1 rows
     uint64_t* const* carry_out;      // U-1 rows
@@ -204,8 +224,9 @@ struct BlockSet {
     MacArith arith;
     const char* name;                // e.g. "IFMA52 + Split52"
     unsigned sum_bits;               // the reduction's input bound: every reduced sum below 2^sum_bits (62 or 63)
-    ScatterFn scatter[kKSlots][kKeyAccesses][2][kBlockModes][kDSlots];   // [K][key access][derived][mode][D]
-    SplitFn   split[kKSlots][kKeyAccesses][2][kBlockModes][kDSlots];
+    // [K slot][exactness: exact, approximate][key access][derived][mode][D]
+    ScatterFn scatter[kKSlots][kExactSlots][kKeyAccesses][2][kBlockModes][kDSlots];
+    SplitFn   split[kKSlots][kExactSlots][kKeyAccesses][2][kBlockModes][kDSlots];
     SingleFn  single[kKeyAccesses][kSingleExtras][kMaxBlockS][kDSlots];  // [key access][extra][S-1][D]
 };
 

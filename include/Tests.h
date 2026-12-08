@@ -3289,6 +3289,19 @@ inline void test_kern_red()
 // another source's row (maximal rows at every S, D, A and extra term).
 // Unreduced rows (head, tail, carry) are checked congruent to the reference partial sums and below the
 // plan's bound; the bounds (Kernels.h block_verdicts) at their boundaries, in independent u128 arithmetic.
+// R4-3b (Stack A): the K = 8 scatter blocks (S = 8) of exact and approximate gadgets and the K = 4 scatter and
+// split blocks of approximate gadgets (every operand row a digit row, the class rows only written), at the paper
+// Q, VAR8, 108,986,369, 203,274,241 and the build's Q: M = 32 whole classes (FIRST|MIDDLE, MIDDLE, LAST, carries
+// over three blocks), pieces 8 + 16 + 8 and 16 + 16 (MIDDLE into the tail, FIRST|LAST_TAIL, LAST_TAIL), M = 8
+// (FIRST|LAST); K = 4 as above; D = 1..9 (own bodies D = 3, 4, every other D the runtime-D entry), digit rows
+// at the bound A of every forward mode for every row, all-maximal rows, aligned rows, all rows unaligned, and
+// exactly one unaligned row (an operand row or an output row of a block's last source, a carry / tail, head or
+// row-0 copy row, the merged panel): the entry must take the unaligned body; the entries' layout, the lookups and
+// the approximate bounds (all-digit sums, derived K_0 refused) at their boundaries.
+// Every word of the test buffers outside the rows (the gaps between the arena's rows, the panel copies' and single
+// keys' padding) holds a canary: after every class and single run the arena's must be unchanged (a store past or
+// before a row; the rows share one allocation, so the sanitizers do not see it), and a load of one that the block
+// uses makes its output wrong (zeros would add nothing). stdout is flushed before every block call.
 
 namespace kmt {
 
@@ -3312,19 +3325,55 @@ inline std::vector<MacSet> mac_sets(const kern::Caps& caps)
     return v;
 }
 
-inline uint64_t mm(uint64_t a, uint64_t b, uint64_t Q) { return static_cast<uint64_t>((u128(a % Q)*(b % Q)) % Q); }
+inline uint64_t mm(uint64_t a, uint64_t b, uint64_t Q) {
+    if( Q<=(uint64_t(1) << 32) ) return ((a % Q)*(b % Q)) % Q;   // (Q-1)^2 < 2^64: exact in 64 bits
+    return static_cast<uint64_t>((u128(a % Q)*(b % Q)) % Q);
+}
 
-// rows of N words in one 64-byte aligned arena: each row on a 64-byte boundary, or one word past it
+// the value of every test-buffer word outside the rows (above every bound, low 32 bits nonzero: a block that loads it
+// and uses it gets a wrong output, where zeros would add nothing)
+constexpr uint64_t kCanary = 0xC3A5C85C97CB3127ULL;
+
+// rows of N words in one 64-byte aligned arena: each row on a 64-byte boundary, or one word past it, in a slot of
+// N + 8 words. The rows start zeroed; every other word (the gaps between the rows, the slots never handed out) holds
+// kCanary. All rows share one allocation (the sanitizers do not see a row's end) and in production the accumulator
+// rows are contiguous: a block that stores one slot vector past or before a row would overwrite its neighbour.
+// clobbered() counts the words outside the rows that lost their canary (a slot handed out again, the split blocks'
+// monomial scratch rows, is counted before it is refilled).
 struct Arena {
+    static constexpr size_t kSlot = kN + 8;
     intel::hexl::AlignedVector64<uint64_t> buf;
-    size_t next = 0;
+    std::vector<uint8_t> off;   // per slot: the word offset of its row (0, 1), 2: never handed out
+    size_t next = 0, lost = 0;
     bool unaligned;
-    Arena(size_t rows, bool una) : buf(rows*(kN + 8) + 16, 0), unaligned(una) {}
-    uint64_t* row() {
-        uint64_t* p = buf.data() + next + (unaligned ? 1 : 0);
-        next += kN + 8;
-        if( next + 8>buf.size() ) throw std::logic_error("kmt::Arena: too few rows");
+    Arena(size_t rows, bool una) : buf(rows*kSlot + 16, kCanary), off(rows, 2), unaligned(una) {}
+    uint64_t* row(bool una_one = false) {   // una_one: this row one word past the boundary (R4-3b: one unaligned row)
+        if( next + kSlot + 8>buf.size() ) throw std::logic_error("kmt::Arena: too few rows");
+        const size_t j = next/kSlot, o = (unaligned || una_one) ? 1 : 0;
+        if( off[j]<2 ) {
+            lost += slot_clobbered(j);
+            std::fill(buf.data() + next, buf.data() + next + kSlot, kCanary);
+        }
+        off[j] = static_cast<uint8_t>(o);
+        uint64_t* p = buf.data() + next + o;
+        std::fill(p, p + kN, uint64_t(0));
+        next += kSlot;
         return p;
+    }
+    // the words of slot j outside its row (the whole slot if it has none) that do not hold kCanary
+    size_t slot_clobbered(size_t j) const {
+        const uint64_t* b = buf.data() + j*kSlot;
+        const size_t lo = off[j]<2 ? off[j] : kSlot, hi = off[j]<2 ? off[j] + kN : kSlot;
+        size_t bad = 0;
+        for( size_t w=0; w<lo; w++ ) bad += b[w]!=kCanary ? 1 : 0;
+        for( size_t w=hi; w<kSlot; w++ ) bad += b[w]!=kCanary ? 1 : 0;
+        return bad;
+    }
+    size_t clobbered() const {
+        size_t bad = lost;
+        for( size_t j=0; j<off.size(); j++ ) bad += slot_clobbered(j);
+        for( size_t i=off.size()*kSlot; i<buf.size(); i++ ) bad += buf[i]!=kCanary ? 1 : 0;
+        return bad;
     }
 };
 
@@ -3334,8 +3383,10 @@ struct Arena {
 // source s to output t (mod Q, slot by slot), from which every output and every partial sum follows.
 struct ClassCase {
     bool split = false;            // layer 0 (split blocks) or a middle layer (scatter blocks)
+    bool exact = true;             // R4-3b: false: an approximate gadget (D digit rows per source, no source row)
     uint64_t Q = 0;
     size_t M = 0, D = 0, K = 4;
+    size_t S = 4;                  // sources per block: 4 (K = 4), 8 (K = 8)
     uint64_t A = 1;
     bool derived = false;
     std::vector<uint64_t> src, dig, key1h, keym, mp, mn;
@@ -3347,8 +3398,13 @@ struct ClassCase {
     std::vector<uint64_t> cp, cw;
     size_t R() const { return split ? K/2 - 1 : K - 1; }   // carry / head / tail rows
     size_t U() const { return split ? K/2 : K; }           // outputs a source feeds
+    size_t nd() const { return exact ? D - 1 : D; }         // digit rows per source
+    size_t d0() const { return exact ? 1 : 0; }             // the operand index of the first digit row
+    // the class row of source s: an exact gadget's operand row 0 (the source itself); an approximate gadget's
+    // accumulator row, which only receives the output (the reference never reads it)
     const uint64_t* row0(size_t s) const { return src.data() + s*kN; }
-    const uint64_t* digit(size_t s, size_t d) const { return dig.data() + (s*(D - 1) + d - 1)*kN; }   // d >= 1
+    const uint64_t* digit(size_t s, size_t d) const { return dig.data() + (s*nd() + d - d0())*kN; }   // d >= d0()
+    const uint64_t* opnd(size_t s, size_t d) const { return d<d0() ? row0(s) : digit(s, d); }          // operand row d
 
     // contribution of source s to output t (mod Q) at slot k
     uint64_t contrib(size_t t, size_t s, size_t k) const {
@@ -3360,10 +3416,14 @@ struct ClassCase {
         if( !wrap ) return (mm(a, cp[(s*K + 2*u)*kN + k], Q) + mm(b, cp[(s*K + 2*u + 1)*kN + k], Q)) % Q;
         return (mm(b, cw[(s*K + 2*u)*kN + k], Q) + mm(a, cw[(s*K + 2*u + 1)*kN + k], Q)) % Q;   // the monomials swap
     }
-    // sum over the sources [lo, hi) of their contributions to output t, mod Q
+    // sum over the sources [lo, hi) of their contributions to output t, mod Q: only the U sources t - u (mod M),
+    // u < U, feed output t (distinct, U <= M), so only they are visited
     uint64_t partial(size_t t, size_t lo, size_t hi, size_t k) const {
         uint64_t r = 0;
-        for( size_t s=lo; s<hi; s++ ) r = (r + contrib(t, s, k)) % Q;
+        for( size_t u=0; u<U(); u++ ) {
+            const size_t s = (t + M - u) % M;
+            if( s>=lo && s<hi ) r = (r + contrib(t, s, k)) % Q;
+        }
         return r;
     }
 };
@@ -3374,18 +3434,22 @@ inline void fill(uint64_t* p, size_t len, uint64_t bound, bool maxed, std::mt199
     for( size_t k=0; k<len; k++ ) p[k] = maxed ? bound - 1 : gen() % bound;
 }
 
-inline ClassCase make_case(bool split, uint64_t Q, size_t M, size_t D, uint64_t A, bool derived, bool maxed, uint64_t seed)
+// (R4-3b: K = 8 for a middle layer, blocks of S = 8; exact = false: an approximate gadget, no derived K_0)
+inline ClassCase make_case(bool split, uint64_t Q, size_t M, size_t D, uint64_t A, bool derived, bool maxed, uint64_t seed,
+                           size_t Kc = 4, bool exact = true)
 {
     ClassCase c;
     c.split = split; c.Q = Q; c.M = M; c.D = D; c.A = A; c.derived = derived;
+    c.K = Kc; c.S = Kc==8 ? kern::kBlockS8 : kern::kBlockS; c.exact = exact;
+    if( (Kc!=4 && (split || Kc!=8)) || (derived && !exact) ) throw std::logic_error("kmt::make_case: no such block shape");
     const size_t K = c.K;
     std::mt19937_64 gen(seed);
     c.src.resize(M*kN);
-    c.dig.resize(M*(D - 1)*kN + 1);
+    c.dig.resize(M*c.nd()*kN + 1);
     c.key1h.assign(K*D*kN, 0);
     c.keym.assign(K*D*kN, 0);
     fill(c.src.data(), M*kN, Q, maxed, gen);
-    fill(c.dig.data(), M*(D - 1)*kN, A*Q, maxed, gen);
+    fill(c.dig.data(), M*c.nd()*kN, A*Q, maxed, gen);
     const size_t v0 = derived ? 1 : 0, vm = split ? 2 : 1;
     for( size_t v=v0; v<K; v++ ) fill(c.key1h.data() + v*D*kN, D*kN, Q, maxed, gen);
     for( size_t v=vm; v<K; v++ ) fill(c.keym.data() + v*D*kN, D*kN, Q, maxed, gen);
@@ -3405,7 +3469,7 @@ inline ClassCase make_case(bool split, uint64_t Q, size_t M, size_t D, uint64_t 
     sh.kind = kern::BlockKind::SCATTER; sh.K = K; sh.D = D; sh.A = A; sh.derived = derived;
     c.kc = (!split && derived) ? kern::block_kc(Q, sh) : 0;
     // the reference: term by term
-    auto opnd = [&](size_t s, size_t d, size_t k) { return d==0 ? c.row0(s)[k] : c.digit(s, d)[k]; };
+    auto opnd = [&](size_t s, size_t d, size_t k) { return c.opnd(s, d)[k]; };
     c.cp.assign(M*K*kN, 0);
     c.cw.assign(M*K*kN, 0);
     for( size_t s=0; s<M; s++ ) {
@@ -3439,10 +3503,30 @@ inline ClassCase make_case(bool split, uint64_t Q, size_t M, size_t D, uint64_t 
 
 struct RunStats {
     size_t runs = 0, blocks = 0, bad_out = 0, bad_part = 0, over = 0;
+    size_t clobbered = 0;          // test-buffer words outside the rows that lost their canary (stores past or before a row)
     uint64_t max_unreduced = 0;
     std::string first_bad;
     void bad(const std::string& w) { if( first_bad.empty() ) first_bad = w; }
 };
+
+// R4-3b: the one row a run_class call places one word past a 64-byte boundary (all other rows aligned), so that
+// an entry must notice it and run its unaligned body: kOddOperand the last digit row of the last source of every
+// block (an exact gadget with D = 1 has none), kOddOut the class row of the last source of every block (its
+// output; an exact gadget's operand row 0 too), kOddCarry carry and tail row R-1 of every piece, kOddHead head
+// row R-1, kOddCopy row-0 copy R-1 (exact gadgets), kOddMerged the merged panel (4 bytes past its boundary)
+enum OddRow : int { kOddNone = 0, kOddOperand, kOddOut, kOddCarry, kOddHead, kOddCopy, kOddMerged };
+inline const char* odd_name(int o)
+{
+    switch( o ) {
+        case kOddOperand: return "one unaligned operand row";
+        case kOddOut:     return "one unaligned output row";
+        case kOddCarry:   return "one unaligned carry / tail row";
+        case kOddHead:    return "one unaligned head row";
+        case kOddCopy:    return "one unaligned row-0 copy";
+        case kOddMerged:  return "unaligned merged panel";
+        default:          return "aligned";
+    }
+}
 
 // Runs one class with the block set's entries: cuts = the piece boundaries 0 = c_0 < c_1 < ... = M (one
 // piece: a whole class), as the threads' planner cuts a class (pieces of a multiple of S sources). The
@@ -3451,31 +3535,51 @@ struct RunStats {
 // block leaves (head, tail, carry) is checked against the reference partial sum mod Q and the bound.
 // generic: the table's runtime-D entry (kDGeneric) instead of D's own. head_inplace: a whole class's
 // LAST block completes its head in place (head_out = head), the test then copies it to rows 0..R-1.
+// R4-3b: c.K = 8 (K slot 1, S = 8) and approximate cases (exactness index 1: the operand rows are the digit
+// rows only, the class rows are only written, row0 is null); odd: one unaligned row (OddRow). After the run,
+// the arena's words outside the rows must still hold kCanary (st.clobbered).
 inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const ClassCase& c, const std::vector<size_t>& cuts,
                       bool unaligned, bool unaligned_panel, bool generic, bool head_inplace, uint64_t bound, RunStats& st,
-                      const std::string& label)
+                      const std::string& label, int odd = kOddNone)
 {
-    const size_t M = c.M, D = c.D, R = c.R(), S = kern::kBlockS;
+    // every line printed so far reaches a redirected log before a block runs (stdout is block-buffered in a file:
+    // a block that faults would otherwise take the last check lines with it)
+    std::fflush(stdout);
+    const size_t M = c.M, D = c.D, R = c.R(), S = c.S, nd = c.nd(), d0 = c.d0();
     const size_t P = cuts.size() - 1;
     const bool whole = P==1;
-    Arena ar(M + M*(D - 1) + P*4*R + 8, unaligned);
-    std::vector<uint64_t*> acc(M), dig(M*(D - 1) + 1);
-    for( size_t s=0; s<M; s++ ) { acc[s] = ar.row(); std::memcpy(acc[s], c.row0(s), kN*8); }
-    for( size_t s=0; s<M; s++ ) for( size_t d=1; d<D; d++ ) { dig[s*(D - 1) + d - 1] = ar.row(); std::memcpy(dig[s*(D - 1) + d - 1], c.digit(s, d), kN*8); }
+    Arena ar(M + M*nd + P*4*R + 2*S + 8, unaligned);
+    std::vector<uint64_t*> acc(M), dig(M*nd + 1);
+    for( size_t s=0; s<M; s++ ) { acc[s] = ar.row(odd==kOddOut && s % S==S - 1); std::memcpy(acc[s], c.row0(s), kN*8); }
+    for( size_t s=0; s<M; s++ ) {
+        for( size_t j=0; j<nd; j++ ) {
+            dig[s*nd + j] = ar.row(odd==kOddOperand && s % S==S - 1 && j + 1==nd);
+            std::memcpy(dig[s*nd + j], c.digit(s, j + d0), kN*8);
+        }
+    }
     std::vector<std::vector<uint64_t*>> head(P), tail(P), carry(P), copy(P);
     for( size_t p=0; p<P; p++ ) {
-        for( size_t u=0; u<R; u++ ) { head[p].push_back(ar.row()); tail[p].push_back(ar.row()); carry[p].push_back(ar.row()); copy[p].push_back(ar.row()); }
+        for( size_t u=0; u<R; u++ ) {
+            const bool lastrow = u + 1==R;
+            head[p].push_back(ar.row(odd==kOddHead && lastrow));
+            tail[p].push_back(ar.row(odd==kOddCarry && lastrow));
+            carry[p].push_back(ar.row(odd==kOddCarry && lastrow));
+            copy[p].push_back(ar.row(odd==kOddCopy && lastrow));
+        }
     }
-    // the panels as the block reads them: the KeyPanel's (64-byte aligned), or copies 4 bytes past it
+    // the panels as the block reads them: the KeyPanel's (64-byte aligned), or copies 4 bytes past it (the copy's
+    // other words: kCanary's low half)
     intel::hexl::AlignedVector64<uint32_t> pb1, pbm;
     const uint32_t* pan1 = c.p1.data();
     const uint32_t* panm = c.pm.data();
     if( unaligned_panel ) {
-        pb1.assign(c.p1.bytes()/4 + 16, 0);
-        pbm.assign(c.pm.bytes()/4 + 16, 0);
+        pb1.assign(c.p1.bytes()/4 + 16, static_cast<uint32_t>(kCanary));
         std::memcpy(pb1.data() + 1, c.p1.data(), c.p1.bytes());
-        std::memcpy(pbm.data() + 1, c.pm.data(), c.pm.bytes());
         pan1 = pb1.data() + 1;
+    }
+    if( unaligned_panel || odd==kOddMerged ) {
+        pbm.assign(c.pm.bytes()/4 + 16, static_cast<uint32_t>(kCanary));
+        std::memcpy(pbm.data() + 1, c.pm.data(), c.pm.bytes());
         panm = pbm.data() + 1;
     }
     auto bad_row = [&](const uint64_t* row, size_t t, size_t lo, size_t hi, const char* what) {
@@ -3485,8 +3589,10 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             if( row[k] % c.Q!=c.partial(t, lo, hi, k) ) { st.bad_part++; st.bad(label + ": " + what + " row not the partial sum mod Q"); return; }
         }
     };
-    const uint64_t* a[kern::kBlockS*kern::kMaxGenericD];
-    uint64_t* outs[kern::kBlockS];
+    const uint64_t* a[kern::kBlockS8*kern::kMaxGenericD];
+    uint64_t* outs[kern::kBlockS8];
+    // the table slot of the case: K slot (K = 4: 0, K = 8: 1) and exactness (exact 0, approximate 1)
+    const unsigned kslot = c.K==8 ? 1 : 0, exs = c.exact ? 0 : 1;
     for( size_t p=0; p<P; p++ ) {
         const size_t i0 = cuts[p], i1 = cuts[p+1];
         const size_t nb = (i1 - i0)/S;
@@ -3497,8 +3603,7 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             if( lastb && i1==M ) mode |= whole ? kern::LAST : kern::LAST_TAIL;
             else                 mode |= kern::MIDDLE;
             for( size_t s=0; s<S; s++ ) {
-                a[s*D] = acc[j0 + s];
-                for( size_t d=1; d<D; d++ ) a[s*D + d] = dig[(j0 + s)*(D - 1) + d - 1];
+                for( size_t d=0; d<D; d++ ) a[s*D + d] = d<d0 ? acc[j0 + s] : dig[(j0 + s)*nd + d - d0];
                 outs[s] = acc[j0 + s];
             }
             uint64_t* hout[8];
@@ -3509,27 +3614,27 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             const int der = c.derived ? 1 : 0, pa = static_cast<int>(kern::KeyAccess::PanelU32);
             if( !c.split ) {
                 kern::ScatterArgs A{};
-                A.a = a; A.panel = pan1; A.merged = panm; A.row0 = copy[p].data(); A.outs = outs;
+                A.a = a; A.panel = pan1; A.merged = panm; A.row0 = c.exact ? copy[p].data() : nullptr; A.outs = outs;
                 A.carry_in = carry[p].data(); A.carry_out = cout; A.head = head[p].data(); A.head_out = hout; A.tail = tail[p].data();
                 A.kc = c.kc; A.D = static_cast<uint32_t>(D);
-                kern::ScatterFn f = bs.scatter[0][pa][der][kern::mode_index(mode)][slot];
+                kern::ScatterFn f = bs.scatter[kslot][exs][pa][der][kern::mode_index(mode)][slot];
                 if( !f ) { st.bad_out++; st.bad(label + ": no entry for " + kern::mode_name(mode)); return; }
                 f(&A, &rd);
             } else {
                 kern::SplitArgs A{};
-                const uint64_t* mps[kern::kBlockS];
-                const uint64_t* mns[kern::kBlockS];
+                const uint64_t* mps[kern::kBlockS8];
+                const uint64_t* mns[kern::kBlockS8];
                 for( size_t s=0; s<S; s++ ) { mps[s] = c.mp.data() + (j0 + s)*kN; mns[s] = c.mn.data() + (j0 + s)*kN; }
                 // layer 0's monomial rows live in the workspace: copy them into the arena (aligned or not)
-                uint64_t* mrow[2*kern::kBlockS];
+                uint64_t* mrow[2*kern::kBlockS8];
                 for( size_t s=0; s<S; s++ ) {
                     mrow[2*s] = ar.row(); std::memcpy(mrow[2*s], mps[s], kN*8); mps[s] = mrow[2*s];
                     mrow[2*s + 1] = ar.row(); std::memcpy(mrow[2*s + 1], mns[s], kN*8); mns[s] = mrow[2*s + 1];
                 }
-                A.a = a; A.panel = pan1; A.merged = panm; A.mono_pos = mps; A.mono_neg = mns; A.row0 = copy[p].data(); A.outs = outs;
-                A.carry_in = carry[p].data(); A.carry_out = cout; A.head = head[p].data(); A.head_out = hout; A.tail = tail[p].data();
-                A.D = static_cast<uint32_t>(D);
-                kern::SplitFn f = bs.split[0][pa][der][kern::mode_index(mode)][slot];
+                A.a = a; A.panel = pan1; A.merged = panm; A.mono_pos = mps; A.mono_neg = mns; A.row0 = c.exact ? copy[p].data() : nullptr;
+                A.outs = outs; A.carry_in = carry[p].data(); A.carry_out = cout; A.head = head[p].data(); A.head_out = hout;
+                A.tail = tail[p].data(); A.D = static_cast<uint32_t>(D);
+                kern::SplitFn f = bs.split[kslot][exs][pa][der][kern::mode_index(mode)][slot];
                 if( !f ) { st.bad_out++; st.bad(label + ": no entry for " + kern::mode_name(mode)); return; }
                 f(&A, &rd);
                 ar.next -= 2*S*(kN + 8);   // the monomial rows are scratch
@@ -3568,24 +3673,31 @@ inline void run_class(const kern::BlockSet& bs, const kern::RedData& rd, const C
             if( acc[t][k]!=c.partial(t, 0, M, k) ) { st.bad_out++; st.bad(label + ": output " + std::to_string(t) + " differs"); break; }
         }
     }
+    if( const size_t cl = ar.clobbered() ) { st.clobbered += cl; st.bad(label + ": " + std::to_string(cl) + " words outside the rows written"); }
     st.runs++;
 }
 
-// the bound of the unreduced rows of a class case: the plan's output bound (Kernels.h block_verdicts)
+// the bound of the unreduced rows of a class case: the plan's output bound (Kernels.h block_verdicts); R4-3b:
+// an approximate case's scatter output sums D digit products per source, computed here (the stored scatter
+// bound of Bounds.h for exact cases, as before)
 inline uint64_t case_bound(const ClassCase& c)
 {
     namespace kb = kern::bounds;
+    const u128 dig = (u128(c.A)*c.Q - 1)*(c.Q - 1);
     const u128 b = c.split ? kb::split_out_sum(c.K, c.Q) + 1
                  : c.derived ? kb::scatter_derived_sum(c.K, c.Q, c.D, c.A, c.kc) + 1
-                             : kb::scatter_sum(c.K, c.Q, c.D, c.A) + 1;
+                 : !c.exact ? u128(c.K)*c.D*dig + 1
+                            : kb::scatter_sum(c.K, c.Q, c.D, c.A) + 1;
     return b>~uint64_t(0) ? ~uint64_t(0) : static_cast<uint64_t>(b);
 }
 
 // one single-block case: S sources of D rows, one key (RowsU64 rows, read unaligned like a Poly's), the
-// extra term, the aliasing of the outputs; the reference out[s] = extra + sum_d a[s][d] key[d] mod Q
+// extra term, the aliasing of the outputs; the reference out[s] = extra + sum_d a[s][d] key[d] mod Q;
+// the arena's words outside the rows still hold kCanary afterwards (st.clobbered)
 inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64_t Q, size_t S, size_t D, uint64_t A,
                        kern::SingleExtra ex, int alias, bool unaligned, bool maxed, uint64_t seed, RunStats& st, const std::string& label)
 {
+    std::fflush(stdout);   // as run_class: the lines printed so far reach a redirected log before the block runs
     std::mt19937_64 gen(seed);
     Arena ar(S*D + 4*S + 4, unaligned);
     std::vector<uint64_t*> a(S*D), add(S), mx(S), my(S), outs(S);
@@ -3595,8 +3707,9 @@ inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64
         mx[s] = ar.row(); fill(mx[s], kN, Q, maxed, gen);
         my[s] = ar.row(); fill(my[s], kN, Q, maxed, gen);
     }
-    // the key: D rows of a std::vector, 8 bytes past a 64-byte boundary (as a Poly's rows may be)
-    std::vector<uint64_t> kbuf(D*(kN + 8) + 16);
+    // the key: D rows of a std::vector, 8 bytes past a 64-byte boundary (as a Poly's rows may be; the words between
+    // them: kCanary)
+    std::vector<uint64_t> kbuf(D*(kN + 8) + 16, kCanary);
     std::vector<const uint64_t*> key(D);
     for( size_t d=0; d<D; d++ ) {
         uint64_t* r = kbuf.data() + d*(kN + 8);
@@ -3632,6 +3745,7 @@ inline void run_single(const kern::BlockSet& bs, const kern::RedData& rd, uint64
     for( size_t s=0; s<S; s++ ) {
         if( std::memcmp(outs[s], ref.data() + s*kN, kN*8)!=0 ) { st.bad_out++; st.bad(label); break; }
     }
+    if( const size_t cl = ar.clobbered() ) { st.clobbered += cl; st.bad(label + ": " + std::to_string(cl) + " words outside the rows written"); }
 }
 
 // the largest Q with pred(Q) (pred holds at lo, fails at hi), by bisection
@@ -3657,25 +3771,53 @@ inline void test_kern_mac()
     using u128 = unsigned __int128;
     const size_t kN = kern::kNttN;
 
-    // the table: every K = 4 PanelU32 scatter / split entry and every RowsU64 single entry is there, the
-    // other key accesses are null; the dispatcher's lookups refuse shapes outside the table
+    // the table: every K = 4 PanelU32 scatter / split entry of an exact gadget and every RowsU64 single entry is there,
+    // the other key accesses are null; R4-3b: K slot 1 (K = 8) holds the stored scatter entries of exact and approximate
+    // gadgets, the approximate K = 4 slot the stored scatter and split entries; derived K_0 at K = 8 or with an
+    // approximate gadget, and the K = 8 split, are null; in the Stack A slots the D slots other than 3 and 4 hold the
+    // runtime-D entry (the generic slot's); the dispatcher's lookups refuse shapes outside the table
     {
         bool ok = !sets.empty();
-        size_t entries = 0;
+        size_t entries = 0, stacka = 0;
+        std::string why;
+        auto need = [&](bool c, const std::string& w) { if( !c && why.empty() ) why = w; ok &= c; };
         for( const auto& m : sets ) {
             const kern::BlockSet& b = *m.set;
             const int P = static_cast<int>(kern::KeyAccess::PanelU32), R = static_cast<int>(kern::KeyAccess::RowsU64);
             for( int der=0; der<2; der++ ) for( unsigned mi=0; mi<kern::kBlockModes; mi++ ) for( unsigned ds=0; ds<kern::kDSlots; ds++ ) {
-                ok &= b.scatter[0][P][der][mi][ds]!=nullptr && b.split[0][P][der][mi][ds]!=nullptr;
-                ok &= b.scatter[0][R][der][mi][ds]==nullptr && b.split[0][R][der][mi][ds]==nullptr;
+                ok &= b.scatter[0][0][P][der][mi][ds]!=nullptr && b.split[0][0][P][der][mi][ds]!=nullptr;
+                ok &= b.scatter[0][0][R][der][mi][ds]==nullptr && b.split[0][0][R][der][mi][ds]==nullptr;
                 entries += 2;
+                // R4-3b: (K slot, exactness) = (0, approximate), (1, exact), (1, approximate)
+                for( unsigned ks=0; ks<kern::kKSlots; ks++ ) for( unsigned ex=0; ex<kern::kExactSlots; ex++ ) {
+                    if( ks==0 && ex==0 ) continue;
+                    const bool sc = der==0, sp = der==0 && ks==0;   // stored only; no K = 8 split
+                    need((b.scatter[ks][ex][P][der][mi][ds]!=nullptr)==sc, m.label + " scatter[" + std::to_string(ks) + "][" + std::to_string(ex)
+                         + "][P][" + std::to_string(der) + "]");
+                    need((b.split[ks][ex][P][der][mi][ds]!=nullptr)==sp, m.label + " split[" + std::to_string(ks) + "][" + std::to_string(ex)
+                         + "][P][" + std::to_string(der) + "]");
+                    need(b.scatter[ks][ex][R][der][mi][ds]==nullptr && b.split[ks][ex][R][der][mi][ds]==nullptr, m.label + " RowsU64 entries");
+                    stacka += (sc ? 1 : 0) + (sp ? 1 : 0);
+                    // the own-D rule: D = 3, 4 their own entry, every other D slot the generic slot's entry
+                    if( sc ) {
+                        const kern::ScatterFn g = b.scatter[ks][ex][P][0][mi][kern::kDGeneric];
+                        const unsigned D = ds<kern::kDGeneric ? kern::kMinD + ds : 0;
+                        need((b.scatter[ks][ex][P][0][mi][ds]==g)==(D!=3 && D!=4), m.label + " scatter D slot rule, D=" + std::to_string(D));
+                    }
+                    if( sp ) {
+                        const kern::SplitFn g = b.split[ks][ex][P][0][mi][kern::kDGeneric];
+                        const unsigned D = ds<kern::kDGeneric ? kern::kMinD + ds : 0;
+                        need((b.split[ks][ex][P][0][mi][ds]==g)==(D!=3 && D!=4), m.label + " split D slot rule, D=" + std::to_string(D));
+                    }
+                }
             }
             for( unsigned e=0; e<kern::kSingleExtras; e++ ) for( unsigned s=0; s<kern::kMaxBlockS; s++ ) for( unsigned ds=0; ds<kern::kDSlots; ds++ ) {
                 ok &= b.single[R][e][s][ds]!=nullptr && b.single[P][e][s][ds]==nullptr;
                 entries++;
             }
             ok &= b.sum_bits==(b.arith==kern::MacArith::SCALAR || std::string(b.name).find("DoubleMullo")!=std::string::npos ? 62u : 63u);
-            ok &= throws_with([&] { kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K = 8")
+            ok &= throws_with([&] { kern::scatter_fn(b, 16, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K = 16")
+               && throws_with([&] { kern::split_fn(b, 2, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K = 2")
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::RowsU64, false, kern::MIDDLE, 4); }, "not instantiated")
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::LAST | kern::MIDDLE, 4); }, "block mode")
                && throws_with([&] { kern::split_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST, 4); }, "block mode")
@@ -3683,15 +3825,33 @@ inline void test_kern_mac()
                && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 17); }, "D = 17")
                && throws_with([&] { kern::single_fn(b, kern::KeyAccess::RowsU64, kern::SingleExtra::ADD, 5, 4); }, "S = 5")
                && throws_with([&] { kern::single_fn(b, kern::KeyAccess::PanelU32, kern::SingleExtra::ADD, 4, 4); }, "not instantiated");
-            ok &= kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST | kern::LAST_TAIL, 9)==b.scatter[0][P][1][5][kern::kDGeneric]
+            ok &= kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::FIRST | kern::LAST_TAIL, 9)==b.scatter[0][0][P][1][5][kern::kDGeneric]
                && kern::single_fn(b, kern::KeyAccess::RowsU64, kern::SingleExtra::MUL, 3, 5)==b.single[R][2][2][3];
+            // R4-3b lookups: K = 8 -> K slot 1, exact = false -> the approximate entries; the null entries are refused
+            need(kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4)==b.scatter[1][0][P][0][0][kern::d_slot(4)]
+                 && kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::FIRST | kern::LAST, 3, false)==b.scatter[1][1][P][0][3][kern::d_slot(3)]
+                 && kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::LAST_TAIL, 9, false)==b.scatter[0][1][P][0][4][kern::kDGeneric]
+                 && kern::split_fn(b, 4, kern::KeyAccess::PanelU32, false, kern::FIRST | kern::MIDDLE, 4, false)==b.split[0][1][P][0][1][kern::d_slot(4)]
+                 && kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::MIDDLE, 4)==b.scatter[0][0][P][1][0][kern::d_slot(4)],
+                 m.label + " R4-3b lookups");
+            need(throws_with([&] { kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, true, kern::MIDDLE, 4); }, "K=8 exact PanelU32 derived MIDDLE scatter block in the table (not instantiated)")
+                 && throws_with([&] { kern::scatter_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::MIDDLE, 4, false); }, "K=4 approximate PanelU32 derived MIDDLE scatter block in the table (not instantiated)")
+                 && throws_with([&] { kern::split_fn(b, 4, kern::KeyAccess::PanelU32, true, kern::LAST, 3, false); }, "not instantiated")
+                 && throws_with([&] { kern::split_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4); }, "K=8 exact PanelU32 stored MIDDLE split block in the table (not instantiated)")
+                 && throws_with([&] { kern::split_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 4, false); }, "not instantiated")
+                 && throws_with([&] { kern::scatter_fn(b, 8, kern::KeyAccess::RowsU64, false, kern::MIDDLE, 4, false); }, "not instantiated")
+                 && throws_with([&] { kern::scatter_fn(b, 8, kern::KeyAccess::PanelU32, false, kern::MIDDLE, 17, false); }, "D = 17"),
+                 m.label + " R4-3b refusals");
         }
         ok &= kern::mode_index(kern::MIDDLE)==0 && kern::mode_index(kern::FIRST | kern::MIDDLE)==1 && kern::mode_index(kern::LAST)==2
            && kern::mode_index(kern::FIRST | kern::LAST)==3 && kern::mode_index(kern::LAST_TAIL)==4 && kern::mode_index(kern::FIRST | kern::LAST_TAIL)==5
-           && kern::d_slot(1)==kern::kDGeneric && kern::d_slot(2)==0 && kern::d_slot(8)==6 && kern::d_slot(9)==kern::kDGeneric;
-        check(ok, ("block tables: " + std::to_string(entries) + " entries of " + std::to_string(sets.size())
-                   + " block sets present (K=4 PanelU32 scatter/split, RowsU64 single), the other key accesses null; the lookups refuse "
-                   "K=8, an absent key access, invalid modes, D outside 1..16, S outside 1..4").c_str());
+           && kern::d_slot(1)==kern::kDGeneric && kern::d_slot(2)==0 && kern::d_slot(8)==6 && kern::d_slot(9)==kern::kDGeneric
+           && kern::kKSlots==2 && kern::kExactSlots==2 && kern::kBlockS==4 && kern::kBlockS8==8;
+        check(ok, ("block tables: " + std::to_string(entries) + " entries of S3b's (K=4 exact PanelU32 scatter/split, RowsU64 single) and "
+                   + std::to_string(stacka) + " of R4-3b's (K=8 exact and approximate scatter, K=4 approximate scatter/split; stored K_0) in "
+                   + std::to_string(sets.size()) + " block sets; derived K_0 at K=8 or approximate, the K=8 split and the other key accesses "
+                   "null; own entries at D=3, 4 only in the R4-3b slots; the lookups refuse K=16, K=2, null entries, invalid modes, D outside "
+                   "1..16, S outside 1..4" + (why.empty() ? "" : "; FIRST FAILURE: " + why)).c_str());
     }
 
     // KeyPanel::pack: the layout [g][v][d][8 lanes], 64-byte aligned; a word >= Q is refused and leaves the panel as it was
@@ -3797,6 +3957,94 @@ inline void test_kern_mac()
         check(ok, ("block bounds at their boundaries (independent u128): " + seen).c_str());
     }
 
+    // R4-3b: the bounds of the Stack A blocks at their boundaries (independent u128): an approximate gadget's rows are
+    // all digit rows below A Q (no canonical source row), so a source sums D (A Q - 1)(Q - 1); the products' bound
+    // A Q^2 < 2^52 is the same; K = 8 multiplies the scatter sum by 8; derived K_0 is refused for approximate shapes
+    {
+        bool ok = true;
+        std::string seen;
+        const u128 p52 = u128(1) << 52, p62 = u128(1) << 62, p63 = u128(1) << 63;
+        auto refused = [&](kern::MacArith a, unsigned bits, uint64_t Qx, const kern::BlockShape& b, const char* needle) {
+            const std::string r = kern::block_refusal(a, bits, Qx, b);
+            return !r.empty() && r.find(needle)!=std::string::npos;
+        };
+        auto accepted = [&](kern::MacArith a, unsigned bits, uint64_t Qx, const kern::BlockShape& b) { return kern::block_refusal(a, bits, Qx, b).empty(); };
+        auto prod = [](uint64_t x, uint64_t A) { return (u128(A)*x - 1)*(x - 1); };
+        // IFMA52 products of an approximate K = 8 scatter: A Q^2 < 2^52 for every row (A = 1, 2, 4, 21)
+        kern::BlockShape ap;
+        ap.kind = kern::BlockKind::SCATTER; ap.K = 8; ap.D = 3; ap.exact = false; ap.seams = true;
+        for( uint64_t A : { uint64_t(1), uint64_t(2), uint64_t(4), uint64_t(21) } ) {
+            const uint64_t Qb = kmt::boundary(1 << 12, uint64_t(1) << 27, [&](uint64_t x) { return u128(A)*x*x<p52; });
+            ap.A = A;
+            const bool t = accepted(kern::MacArith::IFMA52, 63, Qb, ap) && refused(kern::MacArith::IFMA52, 63, Qb + 1, ap, "IFMA52 products");
+            ok &= t;
+            seen += "IFMA52 K=8 approximate A=" + std::to_string(A) + " up to Q=" + std::to_string(Qb) + (t ? "" : " WRONG") + "; ";
+        }
+        // scatter K = 8, D = 4, A = 2: approximate 8 * 4 (2Q-1)(Q-1) and exact 8 ((Q-1)^2 + 3 (2Q-1)(Q-1)) against 2^62 / 2^63
+        // (U32 operands far below 2^32 here); at the approximate boundary + 1 the exact shape still holds (a smaller sum)
+        for( bool seams : { false, true } ) for( unsigned bits : { 62u, 63u } ) {
+            if( seams && bits==62 ) continue;
+            const unsigned lim = seams ? 62 : bits;
+            const u128 pl = u128(1) << lim;
+            kern::BlockShape a8 = ap, e8 = ap;
+            a8.D = e8.D = 4; a8.A = e8.A = 2; a8.seams = e8.seams = seams; e8.exact = true;
+            const uint64_t Qa = kmt::boundary(1 << 20, uint64_t(1) << 31, [&](uint64_t x) { return u128(8)*4*prod(x, 2)<pl; });
+            const uint64_t Qe = kmt::boundary(1 << 20, uint64_t(1) << 31, [&](uint64_t x) { return u128(8)*(prod(x, 1) + 3*prod(x, 2))<pl; });
+            const char* what = seams ? "seam fix-up" : "scatter output, approximate gadget";
+            const bool t = accepted(kern::MacArith::U32, bits, Qa, a8) && refused(kern::MacArith::U32, bits, Qa + 1, a8, what)
+                        && accepted(kern::MacArith::U32, bits, Qa + 1, e8) && Qe>Qa
+                        && accepted(kern::MacArith::U32, bits, Qe, e8) && refused(kern::MacArith::U32, bits, Qe + 1, e8, seams ? "seam fix-up" : "scatter output");
+            ok &= t;
+            seen += std::string("U32 K=8 D=4 A=2 ") + (seams ? "with seams < 2^62" : bits==62 ? "< 2^62" : "< 2^63") + ": approximate up to Q="
+                  + std::to_string(Qa) + ", exact up to Q=" + std::to_string(Qe) + (t ? "" : " WRONG") + "; ";
+        }
+        // K = 4 approximate scatter D = 5, A = 4 against 2^62: 4 * 5 (4Q-1)(Q-1)
+        {
+            kern::BlockShape a4 = ap;
+            a4.K = 4; a4.D = 5; a4.A = 4; a4.seams = false;
+            const uint64_t Qa = kmt::boundary(1 << 20, uint64_t(1) << 31, [&](uint64_t x) { return u128(4)*5*prod(x, 4)<p62; });
+            const bool t = accepted(kern::MacArith::SCALAR, 62, Qa, a4) && refused(kern::MacArith::SCALAR, 62, Qa + 1, a4, "scatter output, approximate");
+            ok &= t;
+            seen += "SCALAR K=4 approximate D=5 A=4 up to Q=" + std::to_string(Qa) + (t ? "" : " WRONG") + "; ";
+        }
+        // split K = 4 approximate, D = 4, A = 2, no seams: P_v = 4 (2Q-1)(Q-1) binds (the output 4 (Q-1)^2 is half of it); the
+        // exact P_v = (Q-1)^2 + 3 (2Q-1)(Q-1) is smaller and still holds one step past the approximate boundary
+        {
+            kern::BlockShape sp;
+            sp.kind = kern::BlockKind::SPLIT; sp.K = 4; sp.D = 4; sp.A = 2; sp.exact = false; sp.seams = false;
+            kern::BlockShape se = sp;
+            se.exact = true;
+            const uint64_t Qa = kmt::boundary(1 << 20, uint64_t(1) << 31, [&](uint64_t x) { return u128(4)*prod(x, 2)<p63; });
+            const bool t = accepted(kern::MacArith::U32, 63, Qa, sp) && refused(kern::MacArith::U32, 63, Qa + 1, sp, "split P_v, approximate gadget")
+                        && accepted(kern::MacArith::U32, 63, Qa + 1, se) && u128(4)*Qa*Qa<p63;
+            ok &= t;
+            seen += "split K=4 approximate D=4 A=2 P_v < 2^63 up to Q=" + std::to_string(Qa) + (t ? "" : " WRONG") + "; ";
+        }
+        // derived K_0 refused for approximate shapes (scatter and split), at a Q where every sum holds; KC 0 for them
+        {
+            kern::BlockShape ds = ap, dsp;
+            ds.K = 4; ds.D = 4; ds.A = 1; ds.derived = true;
+            dsp.kind = kern::BlockKind::SPLIT; dsp.K = 4; dsp.D = 4; dsp.A = 1; dsp.derived = true; dsp.exact = false;
+            kern::BlockShape de = ds;
+            de.exact = true;
+            const bool t = refused(kern::MacArith::IFMA52, 63, 925697, ds, "derived K_0") && refused(kern::MacArith::IFMA52, 63, 925697, dsp, "derived K_0")
+                        && accepted(kern::MacArith::IFMA52, 63, 925697, de) && kern::block_kc(925697, ds)==0 && kern::block_kc(925697, de)!=0;
+            ok &= t;
+            seen += std::string("derived K_0 refused for approximate scatter and split") + (t ? "" : " WRONG") + "; ";
+        }
+        // S4_spec 3.N's examples: VAR8 TWO_Q (A = 2) under IFMA52: 2 Q^2 = 1.29e15 < 2^52; K = 8, D = 4: 8 * 4 * 2 Q^2 = 4.1e16 < 2^62
+        {
+            kern::BlockShape v8 = ap;
+            v8.D = 4; v8.A = 2;
+            const bool t = accepted(kern::MacArith::IFMA52, 63, 25417729, v8) && u128(2)*25417729*25417729<p52
+                        && u128(8)*4*2*u128(25417729)*25417729<p62;
+            v8.A = 21;
+            ok &= t && refused(kern::MacArith::IFMA52, 63, 25417729, v8, "IFMA52 products");
+            seen += std::string("VAR8 K=8 approximate D=4: TWO_Q accepted, RAW(21) refused") + (t ? "" : " WRONG");
+        }
+        check(ok, ("R4-3b block bounds at their boundaries (independent u128): " + seen).c_str());
+    }
+
     // the blocks against the reference
     std::vector<uint64_t> Qs = { 925697, 5308417, 11778049, 25417729, 108986369, 203274241 };
     if( N==kN && std::find(Qs.begin(), Qs.end(), Q)==Qs.end() ) Qs.push_back(Q);
@@ -3894,18 +4142,117 @@ inline void test_kern_mac()
         }
         for( size_t i=0; i<sets.size(); i++ ) {
             const kmt::RunStats& s = st[i];
-            const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && (s.runs>0 || !refusals[i].empty());
+            const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && s.clobbered==0 && (s.runs>0 || !refusals[i].empty());
             std::string msg = sets[i].label + " Q=" + std::to_string(Qm) + ": ";
             if( s.runs==0 ) msg += "every block refused, as the plan's check says (" + refusals[i] + ")";
             else msg += std::to_string(s.runs) + " class / single runs, " + std::to_string(s.blocks) + " blocks (digit rows " + As[i]
                       + "), outputs " + std::to_string(s.bad_out) + " wrong, unreduced rows " + std::to_string(s.bad_part) + " not the partial sum, "
-                      + std::to_string(s.over) + " above the bound (largest " + kt::pow2s(s.max_unreduced) + ")"
+                      + std::to_string(s.over) + " above the bound (largest " + kt::pow2s(s.max_unreduced) + "), "
+                      + std::to_string(s.clobbered) + " words outside the rows written"
                       + (refusals[i].empty() ? "" : "; refused: " + refusals[i]);
             if( !s.first_bad.empty() ) msg += "; FIRST FAILURE: " + s.first_bad;
             check(ok, msg.c_str());
         }
         printf("        (Q=%lu: %zu class cases, %zu single cases)\n", static_cast<unsigned long>(Qm), cases, singles);
     }
+
+    // R4-3b: the Stack A blocks against the same term-by-term reference: K = 8 scatter (S = 8) of exact and approximate
+    // gadgets, K = 4 scatter and split of approximate gadgets (operand rows: D digit rows, the class rows only written,
+    // row0 null), at the paper Q, VAR8, 108,986,369, 203,274,241 and the build's Q. Per (shape, D, A): M = 4S whole
+    // (FIRST|MIDDLE, MIDDLE, LAST), pieces S + 2S + S (MIDDLE into the tail, FIRST|LAST_TAIL) and 2S + 2S (LAST_TAIL),
+    // M = S (FIRST|LAST); random rows (A = 1) and maximal rows (every word Q - 1, every digit word A Q - 1) at D = 1..9
+    // and every A a set takes; at D = 4 and 9 all rows unaligned, unaligned panels, the generic entry with the head
+    // completed in place; at VAR8 and D = 3 (an own-D body) exactly one unaligned row of each kind
+    {
+        struct StackaShape { const char* name; bool split; size_t K; bool exact; };
+        const StackaShape shapes[] = { { "K=8 exact scatter", false, 8, true }, { "K=8 approximate scatter", false, 8, false },
+                                       { "K=4 approximate scatter", false, 4, false }, { "K=4 approximate split", true, 4, false } };
+        std::vector<uint64_t> Qn = { 925697, 25417729, 108986369, 203274241 };
+        if( N==kN && std::find(Qn.begin(), Qn.end(), Q)==Qn.end() ) Qn.push_back(Q);
+        for( uint64_t Qm : Qn ) {
+            const kern::RedData rd = kern::make_red_data(Qm);
+            std::vector<kmt::RunStats> st(sets.size());
+            std::vector<std::string> refusals(sets.size()), As(sets.size());
+            std::vector<size_t> odd_runs(sets.size(), 0);
+            uint64_t seed = Qm*0x2545F4914F6CDD1DULL;
+            size_t cases = 0;
+            for( const StackaShape& sh : shapes ) {
+                const size_t S = sh.K==8 ? kern::kBlockS8 : kern::kBlockS;
+                struct Spec { size_t D; uint64_t A; bool maxed; };
+                std::vector<Spec> specs;
+                for( size_t D=1; D<=9; D++ ) specs.push_back({ D, 1, false });
+                for( uint64_t A : { uint64_t(1), uint64_t(2), uint64_t(4), uint64_t(21) } ) {
+                    for( size_t D=(A==1 ? 1 : 2); D<=9; D++ ) specs.push_back({ D, A, true });
+                }
+                for( const Spec& sp : specs ) {
+                    kern::BlockShape b;
+                    b.kind = sh.split ? kern::BlockKind::SPLIT : kern::BlockKind::SCATTER;
+                    b.K = sh.K; b.D = sp.D; b.A = sp.A; b.exact = sh.exact; b.seams = true;
+                    std::vector<bool> run(sets.size());
+                    bool any = false;
+                    for( size_t i=0; i<sets.size(); i++ ) {
+                        const std::string r = kern::block_refusal(sets[i].set->arith, sets[i].set->sum_bits, Qm, b);
+                        run[i] = r.empty();
+                        any |= run[i];
+                        if( !run[i] && refusals[i].empty() ) refusals[i] = r;
+                    }
+                    if( !any ) continue;
+                    for( size_t M : { 4*S, S } ) {
+                        const kmt::ClassCase c = kmt::make_case(sh.split, Qm, M, sp.D, sp.A, false, sp.maxed, seed++, sh.K, sh.exact);
+                        cases++;
+                        const uint64_t bound = kmt::case_bound(c);
+                        for( size_t i=0; i<sets.size(); i++ ) {
+                            if( !run[i] ) continue;
+                            if( As[i].find("A=" + std::to_string(sp.A) + " ")==std::string::npos ) As[i] += "A=" + std::to_string(sp.A) + " ";
+                            const std::string lab = sets[i].label + " " + sh.name + " D=" + std::to_string(sp.D) + " A=" + std::to_string(sp.A)
+                                                  + (sp.maxed ? " max" : "") + " M=" + std::to_string(M);
+                            const kern::BlockSet& bs = *sets[i].set;
+                            if( M==S ) {
+                                kmt::run_class(bs, rd, c, { 0, S }, false, false, false, false, bound, st[i], lab + " FIRST|LAST");
+                                continue;
+                            }
+                            const std::vector<size_t> whole = { 0, 4*S }, p3 = { 0, S, 3*S, 4*S }, p2 = { 0, 2*S, 4*S };
+                            kmt::run_class(bs, rd, c, whole, false, false, false, false, bound, st[i], lab + " whole");
+                            kmt::run_class(bs, rd, c, p3, false, false, false, false, bound, st[i], lab + " pieces S+2S+S");
+                            kmt::run_class(bs, rd, c, p2, false, false, false, false, bound, st[i], lab + " pieces 2S+2S");
+                            if( sp.A==1 && !sp.maxed && (sp.D==4 || sp.D==9) ) {
+                                kmt::run_class(bs, rd, c, whole, true, true, false, false, bound, st[i], lab + " whole, unaligned rows and panels");
+                                kmt::run_class(bs, rd, c, p3, true, false, false, false, bound, st[i], lab + " pieces, unaligned rows");
+                                kmt::run_class(bs, rd, c, p2, false, true, false, false, bound, st[i], lab + " pieces, unaligned panels");
+                                kmt::run_class(bs, rd, c, whole, false, false, true, true, bound, st[i], lab + " whole, generic entry, head in place");
+                            }
+                            if( sp.A==1 && !sp.maxed && sp.D==3 && Qm==25417729 ) {
+                                for( int odd=kmt::kOddOperand; odd<=kmt::kOddMerged; odd++ ) {
+                                    if( odd==kmt::kOddCopy && !sh.exact ) continue;   // no row-0 copies (row0 null)
+                                    const std::string lo = lab + ", " + kmt::odd_name(odd);
+                                    kmt::run_class(bs, rd, c, whole, false, false, false, false, bound, st[i], lo + ", whole", odd);
+                                    kmt::run_class(bs, rd, c, p3, false, false, false, false, bound, st[i], lo + ", pieces S+2S+S", odd);
+                                    kmt::run_class(bs, rd, c, p2, false, false, false, false, bound, st[i], lo + ", pieces 2S+2S", odd);
+                                    odd_runs[i] += 3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for( size_t i=0; i<sets.size(); i++ ) {
+                const kmt::RunStats& s = st[i];
+                const bool ok = s.bad_out==0 && s.bad_part==0 && s.over==0 && s.clobbered==0 && (s.runs>0 || !refusals[i].empty());
+                std::string msg = "R4-3b " + sets[i].label + " Q=" + std::to_string(Qm) + " (K=8 exact / approximate scatter, K=4 approximate "
+                                  "scatter / split): ";
+                if( s.runs==0 ) msg += "every block refused, as the plan's check says (" + refusals[i] + ")";
+                else msg += std::to_string(s.runs) + " class runs (" + std::to_string(odd_runs[i]) + " with one unaligned row), "
+                          + std::to_string(s.blocks) + " blocks (digit rows " + As[i] + "), outputs " + std::to_string(s.bad_out) + " wrong, unreduced rows "
+                          + std::to_string(s.bad_part) + " not the partial sum, " + std::to_string(s.over) + " above the bound (largest "
+                          + kt::pow2s(s.max_unreduced) + "), " + std::to_string(s.clobbered) + " words outside the rows written"
+                          + (refusals[i].empty() ? "" : "; refused: " + refusals[i]);
+                if( !s.first_bad.empty() ) msg += "; FIRST FAILURE: " + s.first_bad;
+                check(ok, msg.c_str());
+            }
+            printf("        (R4-3b Q=%lu: %zu class cases)\n", static_cast<unsigned long>(Qm), cases);
+        }
+    }
+    std::fflush(stdout);   // [kern-mac]'s lines are in a redirected log whatever a later group does
 }
 
 

@@ -6,7 +6,8 @@
 //   (src/P2.cpp, src/NTRU.cpp) and are compiled as they are (-march=native),
 //   so that the profile report's reference figure is that code's. The blocks
 //   run through the kernel tables. One block's rows and keys stay in L1/L2:
-//   a hot micro-benchmark, not the bootstrap's in-situ cost.
+//   a hot micro-benchmark, not the bootstrap's in-situ cost. R4-3b adds the
+//   K = 8 (S = 8) scatter block of an approximate gadget.
 //---------------------------------------------------------------------------
 
 #include <algorithm>
@@ -86,10 +87,10 @@ std::vector<BlockBenchRow> bench_blocks(uint64_t Q, size_t D, size_t reps, size_
         if( const BlockSet* x = block_set(Backend::IFMA, MacArith::IFMA52) ) sets.push_back(x);
         if( const BlockSet* x = block_set(Backend::IFMA, MacArith::U32) ) sets.push_back(x);
     }
-    auto timed = [&](const std::function<void()>& f) {   // us per source of `iters` calls of S sources
+    auto timed = [&](const std::function<void()>& f, size_t srcs) {   // us per source of `iters` calls of srcs sources
         const auto t0 = std::chrono::steady_clock::now();
         for( size_t i=0; i<iters; i++ ) f();
-        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()/static_cast<double>(iters*S);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()/static_cast<double>(iters*srcs);
     };
     auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size()/2]; };
     for( int kind=0; kind<3; kind++ ) {
@@ -132,7 +133,60 @@ std::vector<BlockBenchRow> bench_blocks(uint64_t Q, size_t D, size_t reps, size_
         }
         std::vector<std::vector<double>> t(fns.size());
         for( auto& f : fns ) for( int i=0; i<20; i++ ) f();   // warm-up
-        for( size_t r=0; r<reps; r++ ) for( size_t j=0; j<fns.size(); j++ ) t[j].push_back(timed(fns[j]));
+        for( size_t r=0; r<reps; r++ ) for( size_t j=0; j<fns.size(); j++ ) t[j].push_back(timed(fns[j], S));
+        row.ref_us = median(t[0]);
+        for( size_t j=1; j<fns.size(); j++ ) row.sets.push_back({ names[j-1], median(t[j]) });
+        out.push_back(row);
+    }
+
+    // R4-3b: the K = 8 scatter MIDDLE block (S = 8 sources) of an approximate gadget with D8 = D - 1 digit rows per
+    // source (the A<D> layer of a D-digit gadget: no source row, the outputs separate from the operand rows), against
+    // the reference body's MAC of that layer (p2_mid_piece<8> through mac_operands: K inner_product_accum of the D8
+    // digit rows into the ring rows, reduce_row into the output)
+    if( D>=2 ) {
+        const size_t S8 = kBlockS8, K8 = 8, K81 = K8 - 1, D8 = D - 1;
+        auto dig8 = rows(S8*D8), keys8 = rows(K8*D8), out8 = rows(S8);
+        intel::hexl::AlignedVector64<uint64_t> ring8(K8*NN, 0), carry8(K81*NN, 0);
+        std::vector<const uint64_t*> krow8(K8*D8), a8(S8*D8);
+        for( size_t i=0; i<K8*D8; i++ ) krow8[i] = keys8.data() + i*NN;
+        for( size_t i=0; i<S8*D8; i++ ) a8[i] = dig8.data() + i*NN;
+        KeyPanel panel8;
+        panel8.pack(krow8.data(), K8, D8, Q);
+        uint64_t* outs8[kBlockS8];
+        uint64_t* cr8[8];
+        for( size_t s=0; s<S8; s++ ) outs8[s] = out8.data() + s*NN;
+        for( size_t u=0; u<K81; u++ ) cr8[u] = carry8.data() + u*NN;
+        auto ref_scatter8 = [&]() {
+            for( size_t s=0; s<S8; s++ ) {
+                for( size_t v=0; v<K8; v++ ) {
+                    for( size_t d=0; d<D8; d++ ) b[d] = krow8[v*D8 + d];
+                    helper::inner_product_accum(ring8.data() + ((s + v) % K8)*NN, a8.data() + s*D8, b, D8, NN, v==K81);
+                }
+                helper::reduce_row(outs8[s], ring8.data() + (s % K8)*NN, NN, red);
+            }
+        };
+        BlockBenchRow row;
+        row.label = "scatter MIDDLE K=8 S=8, approximate D=" + std::to_string(D8) + " (PanelU32)";
+        BlockShape sh;
+        sh.kind = BlockKind::SCATTER; sh.K = K8; sh.D = D8; sh.A = 1; sh.seams = false; sh.exact = false;
+        std::vector<std::function<void()>> fns;
+        std::vector<std::string> names;
+        fns.push_back(ref_scatter8);
+        for( const BlockSet* bs : sets ) {
+            const std::string why = block_refusal(bs->arith, bs->sum_bits, Q, sh);
+            if( !why.empty() ) { row.skipped += std::string(row.skipped.empty() ? "" : "; ") + bs->name + " refused at this Q"; continue; }
+            names.push_back(bs->name);
+            const ScatterFn f = scatter_fn(*bs, K8, KeyAccess::PanelU32, false, MIDDLE, D8, false);
+            fns.push_back([&, f]() {
+                ScatterArgs A{};
+                A.a = a8.data(); A.panel = panel8.data(); A.merged = panel8.data(); A.outs = outs8; A.carry_in = cr8; A.carry_out = cr8;
+                A.D = static_cast<uint32_t>(D8);
+                f(&A, &rd);
+            });
+        }
+        std::vector<std::vector<double>> t(fns.size());
+        for( auto& f : fns ) for( int i=0; i<20; i++ ) f();   // warm-up
+        for( size_t r=0; r<reps; r++ ) for( size_t j=0; j<fns.size(); j++ ) t[j].push_back(timed(fns[j], S8));
         row.ref_us = median(t[0]);
         for( size_t j=1; j<fns.size(); j++ ) row.sets.push_back({ names[j-1], median(t[j]) });
         out.push_back(row);

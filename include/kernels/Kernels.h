@@ -349,12 +349,16 @@ RedData make_red_data(uint64_t Q);   // the constants of Split52, DoubleMullo an
 //
 //   Each kernel TU exports, per MAC arithmetic it holds, a BlockSet (abi.h): scalar SCALAR (the
 //   scalar reduction), avx512 U32 (DoubleMullo), ifma IFMA52 and U32 (Split52; the U32 set is compiled
-//   in src/kernels/ifma_u32.cpp). An entry is found by K, key access, derived, mode and D (scatter,
-//   split) or key access, extra term, S and D (single); the entries of D = 2..8 run bodies of their own
-//   D for the interior blocks of a class (and S = 4 single blocks), every other entry the runtime-D
-//   body (D = 1, 9..16; the one block per class that wraps; single remainders S = 1..3; unaligned rows).
-//   Instantiated now: K = 4 scatter and split with PanelU32 keys, single blocks with RowsU64 keys
-//   (design A5); other combinations are null entries (K = 8: Stack A).
+//   in src/kernels/ifma_u32.cpp). An entry is found by K, exactness, key access, derived, mode and D
+//   (scatter, split) or key access, extra term, S and D (single); the entries of D = 2..8 run bodies of
+//   their own D for the interior blocks of a class (and S = 4 single blocks), every other entry the
+//   runtime-D body (D = 1, 9..16; the one block per class that wraps; single remainders S = 1..3;
+//   unaligned rows). Instantiated: K = 4 scatter and split of exact gadgets (stored and derived K_0)
+//   with PanelU32 keys, single blocks with RowsU64 keys (design A5); R4-3b (Stack A): K = 8 scatter
+//   blocks (S = 8) of exact and approximate gadgets and K = 4 scatter and split blocks of approximate
+//   gadgets, stored K_0 and PanelU32 keys, with bodies of their own D for D = 3 and 4 only (every other D
+//   on the runtime-D body). Every other combination is a null entry (derived K_0 at K = 8 or with an
+//   approximate gadget, the K = 8 split, RowsU64 scatter / split, PanelU32 single).
 //---------------------------
 
 const char* name(MacArith a);      // "SCALAR", "U32", "IFMA52"
@@ -371,10 +375,12 @@ const BlockSet* block_set(Backend b, MacArith a);
 // std::invalid_argument)
 inline unsigned d_slot(size_t D) { return (D>=kMinD && D<=kMaxD) ? static_cast<unsigned>(D - kMinD) : kDGeneric; }
 unsigned mode_index(unsigned mode);
-// the entries; std::invalid_argument for a shape outside the table (K other than 4, D outside 1..16,
-// S outside 1..4, an invalid mode) or an entry the set does not instantiate (null)
-ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D);
-SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D);
+// the entries; std::invalid_argument for a shape outside the table (K other than 4 and 8, D outside 1..16,
+// S outside 1..4, an invalid mode) or an entry the set does not instantiate (null). K = 4: K slot 0 (S =
+// kBlockS = 4 sources per block), K = 8: K slot 1 (S = kBlockS8 = 8); exact = false: the entries of an
+// approximate gadget (APPROX_ACC: every operand row a digit row, ScatterArgs / SplitArgs row0 unused)
+ScatterFn scatter_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D, bool exact = true);
+SplitFn split_fn(const BlockSet& b, size_t K, KeyAccess ka, bool derived, unsigned mode, size_t D, bool exact = true);
 SingleFn single_fn(const BlockSet& b, KeyAccess ka, SingleExtra e, size_t S, size_t D);
 // true when D runs the generic runtime-D body in every entry (the plan line warns: correct, slower)
 inline bool generic_d(size_t D) { return d_slot(D)==kDGeneric; }
@@ -385,29 +391,35 @@ const char* name(BlockKind k);     // "scatter", "split", "single"
 struct BlockShape {
     BlockKind kind = BlockKind::SCATTER;
     size_t K = 4;                        // one-hot keys (single: 1)
-    size_t D = 4;                        // operand rows per source (row 0 canonical)
+    size_t D = 4;                        // operand rows per source (row 0 canonical for an exact gadget)
     uint64_t A = 1;                      // the digit rows' bound in units of Q (AccNtt::fwd_bound; HEXL's lazy output: 4)
-    bool derived = false;                // K_0 derived (scatter, split)
+    bool derived = false;                // K_0 derived (scatter, split; exact gadgets only)
     SingleExtra extra = SingleExtra::NONE;
     bool seams = true;                   // the head / tail rows of split pieces are summed by p2_fixup (scatter, split)
+    bool exact = true;                   // R4-3b: false for an approximate gadget (APPROX_ACC): all D rows are digit rows below A Q
 };
 // KC of a derived scatter block: (K-1) D A Q^2 (bounds::derived_kc), a multiple of Q above the subtrahends;
-// 0 when the shape is not a derived scatter. Throws std::overflow_error when it does not fit 64 bits.
+// 0 when the shape is not a derived scatter of an exact gadget. Throws std::overflow_error when it does not
+// fit 64 bits.
 uint64_t block_kc(uint64_t Q, const BlockShape& b);
 // every bound the block assumes at Q with the MAC arithmetic a and a reduction of sums below 2^sum_bits:
 // the products (IFMA52: A Q^2 < 2^52 per operand row; U32 / SCALAR: A Q <= 2^32), the sums of an output
-// (and of a P_v, of the derived constant), and, with seams, the fix-up's sums against 2^62
+// (and of a P_v, of the derived constant), and, with seams, the fix-up's sums against 2^62. R4-3b: an
+// approximate shape (exact = false) sums D digit products per source (bounds::block_src), and its derived
+// K_0 is refused (a verdict that fails)
 std::vector<Verdict> block_verdicts(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b);
 // "" when every one holds, else the first violated inequality with its numbers
 std::string block_refusal(MacArith a, unsigned sum_bits, uint64_t Q, const BlockShape& b);
 
 // The hot micro-benchmark of the blocks (the profile report's lines; src/kernels/bench.cpp, a library TU with
 // the library's flags, so that its reference loops are the code the reference bodies run): per block kind
-// (scatter MIDDLE, split MIDDLE, single with an addend; K = 4, S = 4, D rows, canonical rows at Q), us per
-// source of the reference (helper.h as p2_mid_piece / p2_first_piece / ep_ntt call it) and of the block of
-// every MAC arithmetic this CPU and binary run (whatever NTRU_KERNELS says); a set whose bounds fail at Q is
-// listed in `skipped`. Medians of `reps` interleaved repetitions of `iters` calls. One block's rows and keys
-// stay in L1/L2: not the bootstrap's in-situ cost.
+// (scatter MIDDLE, split MIDDLE, single with an addend; K = 4, S = 4, D rows, canonical rows at Q; R4-3b:
+// and the K = 8, S = 8 scatter MIDDLE block of an approximate gadget with D - 1 digit rows, the A<D>
+// layer of a D-digit gadget, when D >= 2), us per source of the reference (helper.h as p2_mid_piece /
+// p2_first_piece / ep_ntt call it) and of the block of every MAC arithmetic this CPU and binary run
+// (whatever NTRU_KERNELS says); a set whose bounds fail at Q is listed in `skipped`. Medians of `reps`
+// interleaved repetitions of `iters` calls. One block's rows and keys stay in L1/L2: not the bootstrap's
+// in-situ cost.
 struct BlockBenchRow {
     std::string label;
     double ref_us = 0;

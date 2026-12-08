@@ -415,6 +415,7 @@ struct MacScalar {
     static uint64_t mac(uint64_t acc, uint64_t a, uint64_t b) {
         return acc + static_cast<uint64_t>(static_cast<uint32_t>(a))*static_cast<uint32_t>(b);
     }
+    static void fence(uint64_t&) {}   // R4-3b: see MacU32::fence
     uint64_t reduce(uint64_t x) const { return red(x); }
 };
 
@@ -462,6 +463,11 @@ struct MacU32 {
     R red;
     explicit MacU32(const RedData& r) : red(r) {}
     static __m512i mac(__m512i acc, __m512i a, __m512i b) { return _mm512_add_epi64(acc, _mm512_mul_epu32(a, b)); }
+    // R4-3b: an empty asm on a sum ends GCC's reassociation of the vpaddq chains there: in the K = 8 key-major loop
+    // GCC would otherwise compute the products of many (v, d) first and add them later in a balanced tree, keeping
+    // the products live (272-418 zmm stack accesses per K = 8 body at D = 3, 4); the IFMA52 accumulate (vpmadd52luq)
+    // and the scalar products need none
+    static void fence(__m512i& v) { asm("" : "+v"(v)); }
     __m512i reduce(__m512i x) const { return red(x); }
 };
 
@@ -473,6 +479,7 @@ struct MacIFMA52 {
     RedSplit52 red;
     explicit MacIFMA52(const RedData& r) : red(r) {}
     static __m512i mac(__m512i acc, __m512i a, __m512i b) { return _mm512_madd52lo_epu64(acc, a, b); }
+    static void fence(__m512i&) {}   // R4-3b: see MacU32::fence
     __m512i reduce(__m512i x) const { return red(x); }
 };
 #endif
@@ -510,7 +517,8 @@ inline void for_d(std::size_t n, F&& f)
 }
 
 //---------------------------
-//   scatter_block: the 2-bit layers m >= 1 (K one-hot keys; abi.h ScatterArgs)
+//   scatter_block: the layers m >= 1 (K one-hot keys: 4 for 2-bit layers, 8 for Stack A's 3-bit layers,
+//   R4-3b; abi.h ScatterArgs)
 //   D = 0: the generic body (runtime D = A.D). Per slot vector: outputs o[0..S+K-2] in registers
 //   (with a wrap: o[0..S-1] and the wrapped terms w[0..K-2]); source s adds its K pairs (s, v):
 //   o[s + v] += sum_d a[s][d] key[v][d], or, for a pair that wraps (LAST / LAST_TAIL and
@@ -519,14 +527,16 @@ inline void for_d(std::size_t n, F&& f)
 //   needs it, as in the reference body).
 //   One body per (arithmetic, alignment, S, K, D, derived, wrap, exact); the mode's FIRST bit and LAST
 //   versus LAST_TAIL are run-time flags of the body, applied with masked loads and stores (no branch),
-//   so that the table's mode entries share it (compile time and code size).
+//   so that the table's mode entries share it (compile time and code size). Loop order: source-major
+//   (per source s its D operand rows, each times the K keys); the K = 8 MIDDLE shape runs key-major
+//   (per row d the S operands, each key widened once for all of them: register pressure, R4-3b).
 //---------------------------
 
-// S sources, K keys (K = 4: S = kBlockS = 4; K = 8 (Stack A) will instantiate S = 8: critique F5, S >= K - 1).
-// EXACT: row 0 of a source is the source itself (an exact gadget, P0-A folding), overwritten in place by
-// its output, so the wrapped sources' row 0 is copied first and DER may be used; an approximate gadget
-// (APPROX_ACC, Stack A) has only digit rows (EXACT = false: no copy, every row read lane-reversed in place,
-// no DER).
+// S sources, K keys (K = 4: S = kBlockS = 4; K = 8, Stack A's 3-bit layers: S = kBlockS8 = 8, critique F5,
+// S >= K - 1). EXACT: row 0 of a source is the source itself (an exact gadget, P0-A folding), overwritten in
+// place by its output, so the wrapped sources' row 0 is copied first and DER may be used; an approximate
+// gadget (APPROX_ACC, Stack A) has only digit rows (EXACT = false: no copy, every row read lane-reversed in
+// place, no DER).
 template <class M, bool AL, unsigned S, unsigned K, unsigned D, bool DER, bool WRAP, bool EXACT>
 __attribute__((noinline)) void scatter_body(const ScatterArgs& A, const RedData& rd, unsigned mode)
 {
@@ -537,6 +547,7 @@ __attribute__((noinline)) void scatter_body(const ScatterArgs& A, const RedData&
     constexpr unsigned NO = WRAP ? S : S + K1;   // outputs held in registers
     constexpr unsigned KS = DER ? K - 1 : K;     // stored one-hot keys
     constexpr unsigned W0 = S - K1;              // the first source with a wrapped pair
+    constexpr bool KM = K==8 && !WRAP && !DER;   // R4-3b: key-major order (below)
     static_assert(K>=2 && S>=K1, "a block holds at least K-1 sources (critique F5): every wrap is in the last block");
     const bool first = (mode & FIRST)!=0;
     const bool last = WRAP && (mode & LAST)!=0;  // else LAST_TAIL (with WRAP)
@@ -574,44 +585,67 @@ __attribute__((noinline)) void scatter_body(const ScatterArgs& A, const RedData&
 #pragma GCC unroll 16
             for( unsigned u=0; u<K1; u++ ) h[u] = O::ld_mask(m_hout, hin[u] + k0);
         }
+        if constexpr( KM ) {
+            // R4-3b, key-major order (K = 8, the MIDDLE shape; critique_feasibility 4.1-4.2): per digit row d the S
+            // operand vectors are loaded once, then each (v, d) key is widened once (one vpmovzxdq) and multiplied into
+            // the S outputs it feeds. Live: the S + K - 1 = 15 outputs, the S = 8 operands of row d, one key and the
+            // reduction's constants, within the 32 zmm registers. In the source-major order below (S3b's, kept for
+            // K = 4 and the wrap shape) GCC keeps the K D widened keys live across the S sources (24 / 32 of them at
+            // D = 3 / 4 for K = 8) and spills them. Same products and sums, exact: the same outputs and carries.
+            for_d<D>(Dn, [&](std::size_t d) {
+                V x[S];
 #pragma GCC unroll 16
-        for( unsigned s=0; s<S; s++ ) {
-            const uint64_t* const* as = A.a + s*Dn;
-            if constexpr( DER ) {
-                V p[K];
-#pragma GCC unroll 16
-                for( unsigned v=1; v<K; v++ ) p[v] = O::zero();
-                for_d<D>(Dn, [&](std::size_t d) {
-                    const V x = O::template ld<AL>(as[d] + k0);
-#pragma GCC unroll 16
-                    for( unsigned v=1; v<K; v++ ) p[v] = ar.mac(p[v], x, O::template ld_key<AL>(pk + ((v-1)*Dn + d)*8));
-                });
-                V sum = p[1];
-#pragma GCC unroll 16
-                for( unsigned v=2; v<K; v++ ) sum = O::add(sum, p[v]);
-                p[0] = O::sub(O::add(O::template ld<AL>(as[0] + k0), kc), sum);
+                for( unsigned s=0; s<S; s++ ) x[s] = O::template ld<AL>(A.a[s*Dn + d] + k0);
 #pragma GCC unroll 16
                 for( unsigned v=0; v<K; v++ ) {
-                    if( !WRAP || s+v<S ) o[s+v] = O::add(o[s+v], p[v]);
+                    const V kv = O::template ld_key<AL>(pk + (v*Dn + d)*8);
+#pragma GCC unroll 16
+                    for( unsigned s=0; s<S; s++ ) {
+                        o[s+v] = ar.mac(o[s+v], x[s], kv);
+                        M::fence(o[s+v]);
+                    }
                 }
-            } else {
-                for_d<D>(Dn, [&](std::size_t d) {
-                    const V x = O::template ld<AL>(as[d] + k0);
+            });
+        } else {
+#pragma GCC unroll 16
+            for( unsigned s=0; s<S; s++ ) {
+                const uint64_t* const* as = A.a + s*Dn;
+                if constexpr( DER ) {
+                    V p[K];
+#pragma GCC unroll 16
+                    for( unsigned v=1; v<K; v++ ) p[v] = O::zero();
+                    for_d<D>(Dn, [&](std::size_t d) {
+                        const V x = O::template ld<AL>(as[d] + k0);
+#pragma GCC unroll 16
+                        for( unsigned v=1; v<K; v++ ) p[v] = ar.mac(p[v], x, O::template ld_key<AL>(pk + ((v-1)*Dn + d)*8));
+                    });
+                    V sum = p[1];
+#pragma GCC unroll 16
+                    for( unsigned v=2; v<K; v++ ) sum = O::add(sum, p[v]);
+                    p[0] = O::sub(O::add(O::template ld<AL>(as[0] + k0), kc), sum);
 #pragma GCC unroll 16
                     for( unsigned v=0; v<K; v++ ) {
-                        if( !WRAP || s+v<S ) o[s+v] = ar.mac(o[s+v], x, O::template ld_key<AL>(pk + (v*Dn + d)*8));
+                        if( !WRAP || s+v<S ) o[s+v] = O::add(o[s+v], p[v]);
                     }
-                });
-            }
-            if constexpr( WRAP ) {
-                if( s>=W0 ) {
-                    // the pairs v = S-s .. K-1 wrap: merged keys times the automorphism of source s
-                    const uint32_t* pm = panel_at(A.merged, cm, k0);
+                } else {
                     for_d<D>(Dn, [&](std::size_t d) {
-                        const V x = O::template ld_rev<AL>((d || !EXACT ? as[d] : A.row0[s - W0]) + kr);
+                        const V x = O::template ld<AL>(as[d] + k0);
 #pragma GCC unroll 16
-                        for( unsigned v=S-s; v<K; v++ ) w[s+v-S] = ar.mac(w[s+v-S], x, O::template ld_key<AL>(pm + ((v-1)*Dn + d)*8));
+                        for( unsigned v=0; v<K; v++ ) {
+                            if( !WRAP || s+v<S ) o[s+v] = ar.mac(o[s+v], x, O::template ld_key<AL>(pk + (v*Dn + d)*8));
+                        }
                     });
+                }
+                if constexpr( WRAP ) {
+                    if( s>=W0 ) {
+                        // the pairs v = S-s .. K-1 wrap: merged keys times the automorphism of source s
+                        const uint32_t* pm = panel_at(A.merged, cm, k0);
+                        for_d<D>(Dn, [&](std::size_t d) {
+                            const V x = O::template ld_rev<AL>((d || !EXACT ? as[d] : A.row0[s - W0]) + kr);
+#pragma GCC unroll 16
+                            for( unsigned v=S-s; v<K; v++ ) w[s+v-S] = ar.mac(w[s+v-S], x, O::template ld_key<AL>(pm + ((v-1)*Dn + d)*8));
+                        });
+                    }
                 }
             }
         }
@@ -669,6 +703,12 @@ inline bool scatter_aligned(const ScatterArgs& A, std::size_t Dn)
 // presets, M >= 32) and for every D outside 2..8. Compile time and code size: about 80 bodies per
 // MAC arithmetic instead of 200.
 template <unsigned D, bool WRAP> constexpr unsigned body_d() { return WRAP ? 0 : D; }
+
+// R4-3b: the D of the entries of a (K, exactness) table: S3b's K = 4 exact entries have their own D for
+// every D = 2..8; the Stack A entries (K = 8, and the approximate gadgets' K = 4) only for D = 3 and 4,
+// the digit rows of the documented configurations (A4 and ACC_DROP_BITS layers: 3, A5 and E4: 4); every
+// other D slot holds the runtime-D entry (D = 0: correct, slower; S4_spec 3.N: compile time and code size)
+template <unsigned K, bool EXACT> constexpr unsigned entry_d(unsigned D) { return ((K==4 && EXACT) || D==3 || D==4) ? D : 0; }
 
 // the exported entry of a mode: the aligned body when every row is 64-byte aligned, else the generic
 // unaligned one (one lane: no alignment to test)
@@ -924,15 +964,19 @@ constexpr unsigned slot_mode(unsigned mi) {                                     
     return ((mi & 1u) ? FIRST : 0u) | ((mi >> 1)==0 ? MIDDLE : (mi >> 1)==1 ? LAST : LAST_TAIL);
 }
 
-template <class M, unsigned S, unsigned K, bool DER, unsigned MI, unsigned... I>
-constexpr void fill_scatter_d(ScatterFn (&row)[kDSlots], Seq<I...>) { ((row[I] = &scatter_entry<M, S, K, slot_d(I), DER, slot_mode(MI)>), ...); }
-template <class M, unsigned S, unsigned K, bool DER, unsigned... MI>
-constexpr void fill_scatter(ScatterFn (&rows)[kBlockModes][kDSlots], Seq<MI...>) { (fill_scatter_d<M, S, K, DER, MI>(rows[MI], DSlotSeq{}), ...); }
+template <class M, unsigned S, unsigned K, bool DER, bool EXACT, unsigned MI, unsigned... I>
+constexpr void fill_scatter_d(ScatterFn (&row)[kDSlots], Seq<I...>) {
+    ((row[I] = &scatter_entry<M, S, K, entry_d<K, EXACT>(slot_d(I)), DER, slot_mode(MI), EXACT>), ...);
+}
+template <class M, unsigned S, unsigned K, bool DER, bool EXACT, unsigned... MI>
+constexpr void fill_scatter(ScatterFn (&rows)[kBlockModes][kDSlots], Seq<MI...>) { (fill_scatter_d<M, S, K, DER, EXACT, MI>(rows[MI], DSlotSeq{}), ...); }
 
-template <class M, unsigned S, unsigned K, bool DER, unsigned MI, unsigned... I>
-constexpr void fill_split_d(SplitFn (&row)[kDSlots], Seq<I...>) { ((row[I] = &split_entry<M, S, K, slot_d(I), DER, slot_mode(MI)>), ...); }
-template <class M, unsigned S, unsigned K, bool DER, unsigned... MI>
-constexpr void fill_split(SplitFn (&rows)[kBlockModes][kDSlots], Seq<MI...>) { (fill_split_d<M, S, K, DER, MI>(rows[MI], DSlotSeq{}), ...); }
+template <class M, unsigned S, unsigned K, bool DER, bool EXACT, unsigned MI, unsigned... I>
+constexpr void fill_split_d(SplitFn (&row)[kDSlots], Seq<I...>) {
+    ((row[I] = &split_entry<M, S, K, entry_d<K, EXACT>(slot_d(I)), DER, slot_mode(MI), EXACT>), ...);
+}
+template <class M, unsigned S, unsigned K, bool DER, bool EXACT, unsigned... MI>
+constexpr void fill_split(SplitFn (&rows)[kBlockModes][kDSlots], Seq<MI...>) { (fill_split_d<M, S, K, DER, EXACT, MI>(rows[MI], DSlotSeq{}), ...); }
 
 template <class M, int EXTRA, unsigned S1, unsigned... I>
 constexpr void fill_single_d(SingleFn (&row)[kDSlots], Seq<I...>) { ((row[I] = &single_entry<M, S1 + 1, slot_d(I), EXTRA>), ...); }
@@ -940,8 +984,10 @@ template <class M, int EXTRA, unsigned... S1>
 constexpr void fill_single(SingleFn (&rows)[kMaxBlockS][kDSlots], Seq<S1...>) { (fill_single_d<M, EXTRA, S1>(rows[S1], DSlotSeq{}), ...); }
 
 // K = 4 (K slot 0, S = kBlockS = 4) scatter and split blocks of exact gadgets with PanelU32 keys, single
-// blocks with RowsU64 keys (design A5). Stack A adds K slot 1 (S = 8, K = 8) and the EXACT = false bodies
-// of its approximate gadgets as further instantiations of the same templates.
+// blocks with RowsU64 keys (design A5). R4-3b (Stack A) adds, as further instantiations of the same
+// templates and after them: the approximate gadgets' K = 4 scatter and split blocks (exactness index 1),
+// and the K = 8 scatter blocks (K slot 1, S = kBlockS8 = 8) of exact and approximate gadgets; stored K_0
+// only (no K = 8 or approximate DERIVED blocks), no K = 8 split (layer 0 has K = 4).
 template <class M>
 constexpr BlockSet make_block_set(MacArith arith, const char* name, unsigned sum_bits)
 {
@@ -950,14 +996,20 @@ constexpr BlockSet make_block_set(MacArith arith, const char* name, unsigned sum
     b.name = name;
     b.sum_bits = sum_bits;
     constexpr int P = static_cast<int>(KeyAccess::PanelU32), R = static_cast<int>(KeyAccess::RowsU64);
-    constexpr unsigned S4 = kBlockS;
-    fill_scatter<M, S4, 4, false>(b.scatter[0][P][0], ModeSeq{});
-    fill_scatter<M, S4, 4, true>(b.scatter[0][P][1], ModeSeq{});
-    fill_split<M, S4, 4, false>(b.split[0][P][0], ModeSeq{});
-    fill_split<M, S4, 4, true>(b.split[0][P][1], ModeSeq{});
+    constexpr unsigned S4 = kBlockS, S8 = kBlockS8;
+    constexpr unsigned EX = 0, AP = 1;   // the exactness index: exact, approximate gadget
+    fill_scatter<M, S4, 4, false, true>(b.scatter[0][EX][P][0], ModeSeq{});
+    fill_scatter<M, S4, 4, true, true>(b.scatter[0][EX][P][1], ModeSeq{});
+    fill_split<M, S4, 4, false, true>(b.split[0][EX][P][0], ModeSeq{});
+    fill_split<M, S4, 4, true, true>(b.split[0][EX][P][1], ModeSeq{});
     fill_single<M, 0>(b.single[R][0], SSeq{});
     fill_single<M, 1>(b.single[R][1], SSeq{});
     fill_single<M, 2>(b.single[R][2], SSeq{});
+    // R4-3b
+    fill_scatter<M, S4, 4, false, false>(b.scatter[0][AP][P][0], ModeSeq{});
+    fill_split<M, S4, 4, false, false>(b.split[0][AP][P][0], ModeSeq{});
+    fill_scatter<M, S8, 8, false, true>(b.scatter[1][EX][P][0], ModeSeq{});
+    fill_scatter<M, S8, 8, false, false>(b.scatter[1][AP][P][0], ModeSeq{});
     return b;
 }
 
