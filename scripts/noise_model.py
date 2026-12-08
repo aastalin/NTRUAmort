@@ -3545,6 +3545,21 @@ R4_4_DELTA = {(2048, 46, 7): 4.829192716524915, (2048, 35, 7): 9.443675790759414
 # 4a: design_presets 1.1's reference values [Mod] (two decimals): the 2-bit parity rows' LUT p_fail and the NAND anchors
 # (P2 VAR8 L4, preset KS), n = 2048 / 4096 / 8192
 R4_4_REFS = {"parity": ("-146.63", "-124.74", "-136.13"), "nand": ("-78.35", "-109.78", "-105.41")}
+# R4-4 C++ cross-check values (spec S5a 5.4): BITID lines (%.17g) model.sigma, two_key.sigma_e,
+# two_key.log2_pfail_sigma1 (and two_key.sigma_min) of three bitid.sh full-matrix rows, BOOTSTRAP (the model does not
+# depend on the keys), with the eval flags that mirror each row's CMake line (n=2048, Param.h's presets)
+R4_4_CPP_CHECKS = {
+    "2048_var64_lut3": (("-D", "ACC_PARAM_VAR64", "--p2", "--msg-bits", "3", "--two-key-sigma", "2", "--ks-qbits", "26",
+                         "--Bq", "32", "--drop", "6"),
+                        dict(sigma=2405.9298979312352, sigma_e=2.0, log2_pfail_sigma1=-99.114829048885468)),
+    "2048_qsigma_h35": (("-D", "ACC_PARAM_VAR8", "-D", "HAMMING_OVERRIDE=35", "-D", "LPOS_OVERRIDE=8", "--p2", "--p2-odd-ksaut",
+                         "--two-key", "--qsigma-bits", "15", "--p-fail-claim", "-100", "--ks-qbits", "26"),
+                        dict(sigma=4312.0475553586148, sigma_e=45.245146390320159, log2_pfail_sigma1=-139.74917478799725,
+                             sigma_min=28.875030517578125)),
+    "2048_kappa2": (("-D", "ACC_PARAM_VAR8", "--p2", "--msg-bits", "2", "--two-key", "--p-fail-claim", "-56", "--ks-qbits", "26",
+                     "--Bq", "64", "--drop", "8", "--kappa", "2"),
+                    dict(sigma=4496.4226259434117, sigma_e=18.969378991712645, log2_pfail_sigma1=-64.67258129007628)),
+}
 
 
 def selftest_r4_4(expect) -> None:
@@ -3653,6 +3668,22 @@ def selftest_r4_4(expect) -> None:
     expect(got == [("1982.0", "11.00"), ("780.2", "4.52"), ("851.5", "3.47")],
            "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 11.00 "
            "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.52 at -96; (128,3,6) at 2^27 851.5, 3.47 at -96 (E3)")
+    # the C++ BITID of three new bitid.sh rows: eval with the same flags (the counterpart of C++ two_key.log2_pfail_sigma1
+    # is eval's p_fail at sigma_e = 1, in sums of kappa outputs for a LUT)
+    for row, (flags, c) in R4_4_CPP_CHECKS.items():
+        try:
+            a = build_parser().parse_args(["eval", "--param-h", str(_param_h_path), "--config", "CONFIG_AMORTIZED_2048", *flags])
+            p = params_from_args(a)
+            r = noise(p, "p2", odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived)
+            f = replace(r, V_2k=two_key_variance(p.n, p.q, 1.0))
+            got = dict(sigma=r.sigma, sigma_e=p.tk_sigma,
+                       log2_pfail_sigma1=f.log2_pfail_lut(eval_kappa(a, p)) if p.msg_bits > 1 else f.log2_pfail,
+                       sigma_min=two_key_sigma_floor(p.q, eval_qsigma_bits(a)))
+            worst, detail = max(abs(got[k] - v) / abs(v) for k, v in c.items()), ""
+        except (OSError, ValueError, KeyError, IndexError, SystemExit) as e:   # SystemExit: argparse refused a flag
+            worst, detail = math.inf, f" ({e!r})"
+        expect(worst < 1e-9, f"R4-4 bitid row {row}: eval {' '.join(flags)} gives the C++ BITID " + ", ".join(c)
+                             + f" (max rel. diff {worst:.1e}, < 1e-9)" + detail)
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
