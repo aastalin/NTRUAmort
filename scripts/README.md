@@ -149,10 +149,10 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   最後一行提醒：每個 Q 都要用原版 DvW estimator（β ≥ 335）和 Lattice Estimator（f′ 的 LWE view，λ ≥ 128）確認；plan C1 的規則是每個 ς² 取 ≤ 2^27.6 的最大通過候選。`--s2` 也接受 0.5／2／4／8（P1 的 preset，當對照）。
 - **`eval` 的新旗標：**
   - `--acc 16|32|64|128`：設 Q、ς² 和寬度（和 P1 的 `--acc` 一樣）。
-  - `--acc-q S2=Q`（可重複，例如 `--acc-q 64=209651713`，也就是 estimator 給的 Q）：把這個 ς² 的候選（或 `--param-h` preset）的 Q 換掉；原本的寬度蓋得住 bit_width(Q−1) 就不變，否則用同樣位數的平均寬度；aut 寬度照原規則跟著 accumulator。S2 不是候選的變異數、Q 不是 ≡ 1 mod 2N 的質數、設定的 ς² 沒有對應的項、和 `--Q` 一起給時，都印一行錯誤並 exit 2。
-  - ς² > 8 時，WARNING 行之後多兩行。第一行是 `S5: accumulator noise variance s2 = 64 > 8 at Q = 203,274,241 (2^27.599): Q is extrapolated from the DvW fit, not estimated (estimator-inputs section 6)`；其他 (Q, ς²) 組合（例如 `--Q` 或 `--acc-q` 給的）寫 `this (Q, s2) pair is not covered by any estimate (S5), not estimated`，和 C++ 報表的 R1 行一致；VAR128 再加一句實驗性的說明。第二行是 `accumulator noise rule: s2 = 64 <= Var(f_Q) = 2p^2 = 128 (p = 8); DvW input = s2`。`--json` 多一個 `"acc_rule": {"s2", "var_fQ", "dvw_input", "s5": true}`，只在 ς² > 8 時出現。
+  - `--acc-q S2=Q`（可重複，例如 `--acc-q 64=209651713`，也就是 estimator 給的 Q）：把這個 ς² 的候選（或 `--param-h` preset）的 Q 換掉；原本的寬度蓋得住 bit_width(Q−1) 就不變，否則用同樣位數的平均寬度；aut 寬度照原規則跟著 accumulator。它在 `--s2` 等明確的覆寫之後才套用，所以查的是設定最後的 ς²（`ACC_NOISE` 設定變異數的 build 寫 `--s2 eta/2 --acc-q eta/2=Q`；R4-4 審查後的修正）。S2 不是候選的變異數、Q 不是 ≡ 1 mod 2N 的質數、設定的 ς² 沒有對應的項、和 `--Q` 一起給時，都印一行錯誤並 exit 2。
+  - ς² > 8 時，WARNING 行之後多兩行。第一行是 `S5: accumulator noise variance s2 = 64 > 8 at Q = 203,274,241 (2^27.599): Q is extrapolated from the DvW fit, not estimated (estimator-inputs section 6)`；其他 (Q, ς²) 組合（例如 `--Q` 或 `--acc-q` 給的）寫 `this (Q, s2) pair is not covered by any estimate (S5), not estimated`，和 C++ 報表的 R1 行一致（C++ 只把 preset 自己的雜訊在 preset 的 Q 上標成 extrapolated；唯一的差別是一個人為的情況：用 `ACC_Q` 剛好給出另一個 4b 候選的 (Q, ς²) 時，C++ 寫 not estimated，這裡寫從擬合外推）；VAR128 再加一句實驗性的說明。第二行是 `accumulator noise rule: s2 = 64 <= Var(f_Q) = 2p^2 = 128 (p = 8); DvW input = s2`。`--json` 多一個 `"acc_rule": {"s2", "var_fQ", "dvw_input", "s5": true}`，只在 ς² > 8 時出現。
   - `--kappa K`（≥ 1，要 `--msg-bits` ≥ 2）：C++ 用 `LUT_KAPPA` 的地方都用 K，包括 `--two-key` 的目標、claim 兩行、「LUT log2 p_fail, two keys」那一列和它下面的「at sigma_e = 1」（JSON 的 `log2_pfail_lut_sigma_e_1`，對應 BITID `two_key.log2_pfail_sigma1`），以及 `two keys: sigma_e = ...` 那一行（多寫 `kappa = K`）。「LUT log2 p_fail」（κ = 1）和「sum of 2 outputs」（κ = 2）兩列不變；K 不是 1 或 2 時多一列「sum of K outputs」。`--json` 多 `"kappa"`，以及每個模型的 `log2_pfail_lut_kappa`。
-  - `--qsigma-bits b`（8–22，要 `--two-key` 或 `--two-key-sigma`）：σ_min = max(1, q/2^b)，多印一行 `sigma_e floor: sigma_min = max(1, q/2^b) = X (TWO_KEY_QSIGMA_BITS=b); ...`，`--json` 多 `"two_key_floor": {"qsigma_bits", "sigma_min"}`。σ_e 低於 σ_min 時報錯並寫出兩個數字，順序和 C++ 的 `setup_two_key()` 相同：給定的 σ_e 太小；自動的 σ_e < 1（原本的訊息，再加上「the floor ... is not the cause」）；1 ≤ σ_auto < σ_min（這個設定在下限上達不到目標，f_s 的估算也要在 σ_min 跑）。
+  - `--qsigma-bits b`（8–22，要 `--two-key` 或 `--two-key-sigma`）：σ_min = max(1, q/2^b)，多印一行 `sigma_e floor: sigma_min = max(1, q/2^b) = X (TWO_KEY_QSIGMA_BITS=b); ...`，`--json` 多 `"two_key_floor": {"qsigma_bits", "sigma_min"}`。σ_e 低於 σ_min 時報錯並寫出兩個數字，順序和 C++ 的 `setup_two_key()` 相同：給定的 σ_e 太小；自動的 σ_e < 1（原本的訊息，再加上「the floor ... is not the cause」）；1 ≤ σ_auto < σ_min（這個設定在下限上達不到目標，f_s 的估算也要在 σ_min 跑；建議換空間較大的參數組、較弱的宣稱，或較大的 `--qsigma-bits`，也就是較低的下限 q/2^b，那時 f_s 的估算要在新的下限通過）。
 - **CMake 與 `eval` 的對應**（照 C++ build 的旗標給，`eval` 就印出同一份模型；R4-1 一節的對應照舊）：
 
 | CMake | `eval` |
@@ -184,7 +184,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - κ 的恆等式：在 R4-1 的 n=2048 preset（bitid 的 `2048_kappa2` 那一列）、目標 −58，σ_e = 42.59（κ = 1）／18.97（κ = 2），σ(1)² − σ(2)² = E_out/(n·W) = 1454.354928（相對誤差 10^-9，design_presets 4.2）；NAND 不受 κ 影響 [Mod]。
   - design_presets 1.1 的參考值：2-bit 對等設定 2^-146.63／−124.74／−136.13，NAND 錨點 2^-78.35／−109.78／−105.41 [Mod]。
   - Phase A 的 σ（S1 的 C++ 報表 [M-prev]）：3-bit L5 (64,3,8) 在 2^26 是 1982.0、σ_e 11.00（−102，E2）；4-bit L8 (32,4,6) 在 2^26 是 780.2、4.52（−96）；(128,3,6) 在 2^27 是 851.5、3.47（−96，E3）。
-  - 三個新 bitid 列（`2048_var64_lut3`、`2048_qsigma_h35`、`2048_kappa2`）的 C++ `BITID` 交叉檢查（`R4_4_CPP_CHECKS`）等 bitid 的紀錄出來後再加。
+  - 三個新 bitid 列（`2048_var64_lut3`、`2048_qsigma_h35`、`2048_kappa2`）的 C++ `BITID` 交叉檢查（`R4_4_CPP_CHECKS`）：`model.sigma`、`two_key.sigma_e`、`two_key.log2_pfail_sigma1`（`2048_qsigma_h35` 另有 `two_key.sigma_min`），用和那一列 CMake 旗標對應的 `eval` 旗標算，相對誤差 < 10^-9（目前是 0，逐位元相同）。
 - **例子：**
 
 ```sh
@@ -407,8 +407,11 @@ scripts/bitid.sh compare GOLDEN NEW [--only 名稱[,名稱]]   # 只比對兩份
 | `--quick` | n=2048：`2048_paper_p0`（論文參數、P0）、`2048_var8_p2`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON`）、`2048_var8_p2_lut2`（再加 `-DMSG_BITS=2`）、`2048_var8_p2_twokey`（再加 `-DTWO_KEY=ON`）、`2048_raised`（R4-1，見下） |
 | `--full` | n = 2048／4096／8192 各 9 組：`<n>_paper_p0`、`<n>_var8_p0`（`-DACC_PARAM=VAR8`）、`<n>_var8_p2`、`<n>_var8_p2_lut2`、`<n>_var8_p2_twokey`、`<n>_parity`（`docs/COMPARISON.md` 第 9 節的 2-bit 對等設定）、`<n>_var8_p2_k0`（再加 `-DP2_DERIVE_K0=ON`）、`<n>_paper_legacy`（`-DLEGACY_BOOTSTRAP=ON`，只跑 BOOTSTRAP）、`<n>_raised`（R4-1） |
 | R4-1 的 `<n>_raised` | 升高模數的 preset：`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-120`，再加 n=2048 的 `-DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8`，或 n=4096／8192 的 `-DKS_QBITS=27`（Param.h 的預設 gadget） |
+| R4-4 的五組（只在 `--full`，n=2048） | `2048_var16_lut2`（`-DACC_PARAM=VAR16 -DENABLE_P2=ON -DMSG_BITS=2`）、`2048_var64_lut3`（`-DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DTWO_KEY_SIGMA=2 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6`）、`2048_var128_lut3`（同上，`-DACC_PARAM=VAR128`）、`2048_qsigma_h35`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DTWO_KEY=ON -DHAMMING=35 -DL_POS=8 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=26`）、`2048_kappa2`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-56 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DLUT_KAPPA=2`）：4 和 8 個 word 的 CBD 金鑰、Q ≥ 2^26、MSG_BITS=3、σ_e 的下限和 κ 在 `FIXED_SEED` 下的決定性，以及各 back end、執行緒數的逐行比對 |
 
 R4-0 的 golden 檔（`S0_a5be0ac.txt`）沒有 `<n>_raised`，拿它來比時這幾組是 `NO-GOLDEN`，不算失敗；R4-1 結束時要另外記一份含這幾組的 golden 檔。
+
+R4-4 的五組只在 `--full` 矩陣裡：R4-4 之前的 golden 檔（例如 `S3a_6acfae1.txt`）沒有它們，比對時是 `NO-GOLDEN`，不算失敗；R4-4 第一部分結束時另外記一份含這五組的 golden 檔（`S5a_<commit>.txt`）。
 
 `check` 先檢查 golden 檔，再照同樣的方式跑一次（新的紀錄寫在 `<build>/last_check.txt`），最後和 golden 檔逐行比對：
 - 下面幾種情況在編譯之前就拒絕（exit 2）：golden 檔沒有任何紀錄行（空檔，或中斷的 `record` 只留下開頭的註解）；golden 檔裡沒有任何一個選到的設定；golden 檔就是 `<build>/last_check.txt`，或在這次會重建的 `<build>/<名稱>/` 裡面（會被新的紀錄蓋掉或刪掉）。`record` 的輸出檔也不能放在 `<build>/<名稱>/` 裡面。
