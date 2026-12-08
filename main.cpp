@@ -199,10 +199,97 @@ void print_threads_report(AmortizedScheme& scheme)
 }
 
 
+//---------------------------
+//   R4-3 (Stack A): the P2 schedule in the reports (spec S4 3.I). Schedule builds only (P2_SCHEDULE or
+//   ACC_DROP_BITS set): for today's layout every report line, BITID line and size stays as it was.
+//---------------------------
+
+// the K_0 form of this build's keys: P2_DERIVE_K0 derives K_0 of the exact K = 4 layers only (Schedule::encv)
+#ifdef P2_DERIVE_K0
+constexpr bool P2_K0_DERIVED = true;
+#else
+constexpr bool P2_K0_DERIVED = false;
+#endif
+
+bool is_exact_gadget(const helper::Gadget& g) { return g.kind==helper::Gadget::EXACT && g.drop==0; }
+
+// whether this build's keys of layer s (gadget g) derive K_0: the rule of p2::Schedule::encv and of the keys
+bool layer_k0_derived(const p2::LayerShape& s, const helper::Gadget& g)
+{
+    return P2_K0_DERIVED && !s.tail && s.K==4 && is_exact_gadget(g);
+}
+
+// the MAC path of a step for the "P2 layers:" line: "blocks IFMA52 TWO_Q" (the block set's arithmetic and the forward
+// mode of the digit rows it reads)
+std::string mac_step_text(const char* blocks, const kern::MacStep& st)
+{
+    return helper::str_cat({ blocks, " ", kern::name(st.set->arith), " ", kern::name(st.fwd) });
+}
+
+// why a step of layer type l runs the reference body although its gadget is exact: the plan's step of that type is the
+// reference body, or the gadget has more digits than the step's bounds were checked for (they grow with D)
+std::string reference_reason(const AccRing& ring, kern::MacLayer l, size_t L)
+{
+    if( !ring.mac || !ring.mac->blocked(l) ) return helper::str_cat({ "the plan runs ", kern::name(l), " on the reference body" });
+    return helper::str_cat({ "L = ", std::to_string(L), " > D = ", std::to_string(ring.mac->at(l).D), " of the plan's ",
+                             kern::name(l), " step" });
+}
+
+// The "P2 layers:" line (spec S4 3.I, recheck A6): per layer of a schedule build, what it runs under the build's kernel
+// plan, as the dispatch decides it (AccRing::p2_blocked = p2_blocked_rule for a one-hot layer, the single steps of
+// cmux_layer_ntt for the tail). S4a runs S3b's blocks for exact K = 4 layers whose L fits the plan's step; K = 8 and
+// approximate layers run the reference bodies under every back end until S4b. Empty for today's layout and for hexl
+// (every layer runs the reference body there). A report line, not a BITID line.
+std::string p2_layers_line(const AmortizedScheme& scheme)
+{
+#if defined(BLIND_ROTATION_P2)
+    const p2::Schedule& sched = scheme.p2_schedule();
+    if( sched.is_default || scheme.kernel_plan().resolved==kern::Backend::HEXL ) return "";
+    std::string s;
+    for( size_t m=0; m<sched.layers.size(); m++ ) {
+        const p2::LayerShape& sh = sched.layers[m];
+        const AccRing ring = scheme.layer_ring(m);
+        const helper::Gadget& g = *ring.g;
+        const bool exact = is_exact_gadget(g);
+        if( m ) s += "; ";
+        s += std::to_string(m);
+        if( sh.tail ) {
+            // cmux_layer_ntt: the CMux steps take single blocks for an exact gadget with L <= the step's D; the ksk_aut
+            // steps (gadget_aut, always exact: critique F4) likewise, each on its own
+            const helper::Gadget& ga = ring.aut_gadget();
+            const kern::MacStep* sa = ring.mac && exact ? ring.blocked(kern::MacLayer::SINGLE_ADD, g.L) : nullptr;
+            const kern::MacStep* sn = ring.mac && is_exact_gadget(ga) ? ring.blocked(kern::MacLayer::SINGLE_NONE, ga.L) : nullptr;
+            s += " CMux tail ";
+            if( sa )         s += mac_step_text("single blocks", *sa);
+            else if( exact ) s += helper::str_cat({ "reference body (", reference_reason(ring, kern::MacLayer::SINGLE_ADD, g.L), ")" });
+            else             s += "reference body (approximate gadget: S4b)";
+            s += ", its ksk_aut steps ";
+            s += sn ? mac_step_text("single blocks", *sn) : std::string("reference body");
+            continue;
+        }
+        const bool derived = layer_k0_derived(sh, g);
+        s += " ";
+        if( const kern::MacStep* st = ring.p2_blocked(sh, g, derived) ) {
+            s += mac_step_text("blocks", *st);
+        } else if( sh.K!=4 || !exact ) {
+            const std::string K = sh.K!=4 ? helper::str_cat({ "K = ", std::to_string(sh.K) }) : std::string();
+            s += helper::str_cat({ "reference body (", K, sh.K!=4 && !exact ? ", " : "", exact ? "" : "approximate gadget", ": S4b)" });
+        } else {
+            s += helper::str_cat({ "reference body (", reference_reason(ring, kern::MacPlan::p2(sh.first, derived), g.L), ")" });
+        }
+    }
+    return s;
+#else
+    (void)scheme;
+    return "";
+#endif
+}
+
 // R4-2: the "kernels:" line of the BOOTSTRAP and FAILURE_PROBABILITY reports (the TEST banner prints the
 // same line): requested and resolved back end and where the request came from, CPU flags, HEXL_DISABLE_*,
 // NTT engine and forward mode, the inverse reductions, the MAC path and every bound verdict. A report
 // line, never a BITID line: no BITID, CIPHERTEXT_HASH or FAILURE_HASH line depends on the back end.
+// R4-3: a schedule build under a back end other than hexl adds the "P2 layers:" line (p2_layers_line).
 void print_kernels_report(const AmortizedScheme& scheme)
 {
 #if defined(LEGACY_BOOTSTRAP)
@@ -211,6 +298,8 @@ void print_kernels_report(const AmortizedScheme& scheme)
     const char* note = "";
 #endif
     printf("  kernels: %s%s\n", scheme.kernel_plan().line().c_str(), note);
+    const std::string layers = p2_layers_line(scheme);
+    if( !layers.empty() ) printf("  P2 layers: %s\n", layers.c_str());
 }
 
 
@@ -380,6 +469,34 @@ double model_log2_pfail_sigma1(const noise::Budget& b, double E_out)
     return model_log2_pfail(t, E_out);
 }
 
+// R4-3 (spec S4 3.H, 3.I): a P2 schedule's per-layer terms in schedule order (include/NoiseModel.h): units 2^k (6 for a
+// 2-bit layer with K_0 derived, 1 for the tail), gamma2 summed over the layer gadget's kept widths, the dropped bits W of
+// an approximate gadget. build_model passes them to budget(); the report and the BITID lines print them per layer.
+std::vector<noise::LayerTerm> schedule_layer_terms(const p2::Schedule& sched)
+{
+    std::vector<noise::LayerTerm> out;
+    for( const p2::LayerShape& s : sched.layers ) {
+        const helper::Gadget& g = sched.gadgets.at(s.gadget);
+        noise::LayerTerm t;
+        t.k = s.k;
+        t.units = noise::layer_units(s.k, P2_K0_DERIVED && s.k==2);
+        t.gsum = noise::gadget_gamma2_sum(g);
+        t.drop = g.kind==helper::Gadget::APPROX_ACC ? static_cast<uint32_t>(g.drop) : 0;
+        out.push_back(t);
+    }
+    return out;
+}
+
+// R4-3: one layer's noise per key coefficient, before (q/Q)^2: its digit part and the dropped part of an approximate
+// gadget (noise::layer_noise), with the inputs build_model gives budget(): N, the key noise s2 and fv = 4 p^2 v (v the
+// variance of f', ModelInputs' default)
+void layer_noise_of(const AmortizedScheme& scheme, const noise::LayerTerm& t, double& digit, double& dropped)
+{
+    const noise::ModelInputs in{};
+    const double p = static_cast<double>(scheme.message_modulus());
+    noise::layer_noise(t, static_cast<double>(N), acc_noise.variance(), 4.0*p*p*in.v, digit, dropped);
+}
+
 // model of this build: P2 or the corrected one, with the message modulus and the two-key switch.
 // R4-0: the one place that fills the noise-model inputs (noise::ModelInputs) of a build.
 noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
@@ -390,27 +507,12 @@ noise::Budget build_model(AmortizedScheme& scheme, double* E_build=nullptr)
     in.s2 = acc_noise.variance();
     in.p_msg = scheme.message_modulus();
     if( scheme.ks_raised() ) in.q_ks = scheme.ks_modulus();   // R4-1: the key switch at Q'
-    // R4-3 (spec S4 3.H, 3.I): a P2 schedule's bracket per layer (P2_SCHEDULE / ACC_DROP_BITS builds; include/NoiseModel.h):
-    // units 2^k (6 for a 2-bit layer with K_0 derived, 1 for the tail), gamma2 summed over the gadget's kept widths, the
-    // dropped bits W of an approximate gadget. Today's layout keeps layers = nullptr: today's arithmetic, so every default
-    // model line stays as it was.
+    // R4-3 (spec S4 3.H, 3.I): a P2 schedule's bracket per layer (P2_SCHEDULE / ACC_DROP_BITS builds). Today's layout keeps
+    // layers = nullptr: today's arithmetic, so every default model line stays as it was.
     std::vector<noise::LayerTerm> layers;
     const p2::Schedule& sched = scheme.p2_schedule();
     if( !sched.is_default ) {
-#ifdef P2_DERIVE_K0
-        const bool derived = true;
-#else
-        const bool derived = false;
-#endif
-        for( const p2::LayerShape& s : sched.layers ) {
-            const helper::Gadget& g = sched.gadgets.at(s.gadget);
-            noise::LayerTerm t;
-            t.k = s.k;
-            t.units = noise::layer_units(s.k, derived && s.k==2);
-            t.gsum = noise::gadget_gamma2_sum(g);
-            t.drop = g.kind==helper::Gadget::APPROX_ACC ? static_cast<uint32_t>(g.drop) : 0;
-            layers.push_back(t);
-        }
+        layers = schedule_layer_terms(sched);
         in.layers = &layers;
         in.layers_tail = sched.has_tail();
     }
@@ -504,6 +606,113 @@ void keygen_amortized(AmortizedScheme& scheme)
 //   Parameter report (doc: "measurement and reporting")
 //---------------------------
 
+// R4-3 (spec S4 3.I): the "blind rotation:" line of a P2 schedule build and one line per layer (the rows of noise_model.py
+// eval --schedule's table): the layer's bits and its shift w (source i of a residue class is row r + i w), its gadget with
+// the transforms per source (1 INTT + the forward NTTs of its digit rows) and the operand rows of a MAC, its keys, and its
+// noise per key coefficient before (q/Q)^2 (digit + dropped part; include/NoiseModel.h). The text is the schedule as given
+// (ACC_DROP_BITS alone: today's layout spelled out); ACC_DROP_BITS=W is named when set.
+void print_schedule_report(const AmortizedScheme& scheme)
+{
+    const p2::Schedule& sched = scheme.p2_schedule();
+    std::string bits;
+    for( const p2::LayerShape& s : sched.layers ) {
+        if( !bits.empty() ) bits += "+";
+        bits += std::to_string(s.k);
+    }
+    char drop[40] = "";
+    if( acc_drop_bits ) snprintf(drop, sizeof(drop), ", ACC_DROP_BITS=%u", static_cast<unsigned>(acc_drop_bits));
+    printf("  blind rotation: P2 schedule %s (%s bits, %s%s), %zu EncV / %zu rows per key coefficient%s\n", sched.text.c_str(),
+           bits.c_str(), sched.has_tail() ? "a 1-bit tail" : "no 1-bit tail", drop, scheme.p2_encv_per_coeff(),
+           sched.rows_per_coeff(P2_K0_DERIVED), P2_K0_DERIVED ? " (K_0 of the exact 2-bit layers not stored)" : "");
+    const std::vector<noise::LayerTerm> terms = schedule_layer_terms(sched);
+    for( size_t m=0; m<sched.layers.size(); m++ ) {
+        const p2::LayerShape& s = sched.layers[m];
+        const helper::Gadget& g = sched.gadgets.at(s.gadget);
+        char where[96], keys[64], noise_txt[64];
+        if( s.first )     snprintf(where, sizeof(where), "sign + gap bit 0");
+        else if( s.tail ) snprintf(where, sizeof(where), "gap bit %u (CMux tail, w=%zu, ksk_aut)", s.bit_offset, s.shift());
+        else              snprintf(where, sizeof(where), "gap bits %u-%u (w=%zu)", s.bit_offset, s.bit_offset + s.k - 1, s.shift());
+        const bool derived = layer_k0_derived(s, g);
+        if( s.tail ) snprintf(keys, sizeof(keys), "1 CMux key");
+        else         snprintf(keys, sizeof(keys), "%u one-hot%s + %u merged", s.K - (derived ? 1u : 0u), derived ? " (K_0 derived)" : "",
+                              s.first ? s.K - 2 : s.K - 1);
+        double digit = 0, dropped = 0;
+        layer_noise_of(scheme, terms[m], digit, dropped);
+        if( terms[m].drop ) snprintf(noise_txt, sizeof(noise_txt), "%.4g (dropped %.4g)", digit + dropped, dropped);
+        else                snprintf(noise_txt, sizeof(noise_txt), "%.4g", digit + dropped);
+        printf("    layer %zu: k=%u %s, gadget %s (%zu transforms, %zu rows), %s, noise/coeff %s\n", m, s.k, where,
+               helper::gadget_str(g).c_str(), 1 + g.fwd(), g.rows(), keys, noise_txt);
+    }
+}
+
+// R4-3: the schedule's terms of the model, after noise::print: h x the sum over layers (E_layers, its dropped parts),
+// E_ACC0 and E_ksaut (once, only with a 1-bit tail), all before (q/Q)^2 (noise_model.py eval prints the same line)
+void print_schedule_terms(const AmortizedScheme& scheme, const noise::Budget& b)
+{
+    char ksaut[48];
+    if( scheme.p2_schedule().has_tail() ) snprintf(ksaut, sizeof(ksaut), "%.4g (once)", b.E_ksaut);
+    else                                  snprintf(ksaut, sizeof(ksaut), "0 (no tail)");
+    printf("    P2 schedule terms (h x sum over layers, before (q/Q)^2): E_layers %.4g (dropped parts %.4g), E_ACC0 %.4g, E_ksaut %s\n",
+           b.E_layers, b.E_dropped, b.E_acc0, ksaut);
+}
+
+// R4-3 (spec S4 3.O, design_stacka 7): the NTRU samples e/f_Q + g m under the accumulator key f_Q, h x rows per key
+// coefficient plus the l_aut rows of ksk_aut with a 1-bit tail, against today's layout with this build's gadget_Q. The
+// instance (N, Q, variance) is unchanged; whether the count matters is not settled here (no estimate).
+void print_schedule_samples(const AmortizedScheme& scheme)
+{
+    const p2::Schedule& sched = scheme.p2_schedule();
+    const p2::Schedule today = p2::Schedule::today(l_pos, scheme.gadget_Q);
+    auto count = [&](const p2::Schedule& s, char* buf, size_t len) {
+        const size_t rows = s.rows_per_coeff(P2_K0_DERIVED), aut = s.has_tail() ? scheme.l_aut : 0;
+        const size_t total = static_cast<size_t>(hamming)*rows + aut;
+        if( aut ) snprintf(buf, len, "%zu x %zu + %zu = %zu", static_cast<size_t>(hamming), rows, aut, total);
+        else      snprintf(buf, len, "%zu x %zu = %zu", static_cast<size_t>(hamming), rows, total);
+        return total;
+    };
+    char now[96], ref[96];
+    const size_t a = count(sched, now, sizeof(now)), b = count(today, ref, sizeof(ref));
+    printf("    accumulator ring (R4-3 schedule): NTRU samples e/f_Q + g m under one f_Q, h x rows per key coefficient%s = %s "
+           "(today's layout with this gadget_Q: %s, %+.1f %%); the same instance (N, Q, variance); whether the count matters is "
+           "not settled (no estimate)\n", (sched.has_tail() || today.has_tail()) ? " (+ the ksk_aut rows of a 1-bit tail)" : "",
+           now, ref, 100.0*(static_cast<double>(a)/static_cast<double>(b) - 1.0));
+}
+
+// R4-3 (spec S4 3.I): the BITID lines of a P2 schedule build (none for today's layout): the schedule, its layers and rows
+// per key coefficient; per layer its bits k, shift w, gadget, rows, transforms, EncV and noise per key coefficient (digit
+// + dropped, and the dropped part alone); the model's E_layers and E_dropped. Called once from print_parameter_report's
+// BITID block, whose existing lines keep their names with the schedule's values.
+void bitid_schedule(const AmortizedScheme& scheme, const noise::Budget& model)
+{
+#if defined(BLIND_ROTATION_P2)
+    const p2::Schedule& sched = scheme.p2_schedule();
+    if( sched.is_default ) return;
+    bitid_s("blind_rotation.schedule", sched.text);
+    bitid_u("blind_rotation.layers", sched.layers.size());
+    bitid_u("blind_rotation.rows_per_coeff", sched.rows_per_coeff(P2_K0_DERIVED));
+    const std::vector<noise::LayerTerm> terms = schedule_layer_terms(sched);
+    for( size_t m=0; m<sched.layers.size(); m++ ) {
+        const p2::LayerShape& s = sched.layers[m];
+        const helper::Gadget& g = sched.gadgets.at(s.gadget);
+        double digit = 0, dropped = 0;
+        layer_noise_of(scheme, terms[m], digit, dropped);
+        const std::string pre = helper::str_cat({ "blind_rotation.layer", std::to_string(m), "." });
+        bitid_u(pre + "k", s.k);
+        bitid_u(pre + "shift", s.shift());
+        bitid_s(pre + "gadget", helper::gadget_str(g));
+        bitid_u(pre + "rows", g.rows());
+        bitid_u(pre + "transforms", 1 + g.fwd());
+        bitid_u(pre + "encv", sched.encv(m, P2_K0_DERIVED));
+        bitid_f(pre + "noise", digit + dropped);
+        bitid_f(pre + "dropped", dropped);
+    }
+    bitid_f("model.E_layers", model.E_layers);
+    bitid_f("model.E_dropped", model.E_dropped);
+#else
+    (void)scheme; (void)model;
+#endif
+}
+
 void print_parameter_report(AmortizedScheme& scheme)
 {
     const char* dist_name[3] = { "ternary", "uniform", "centered binomial" };
@@ -532,14 +741,18 @@ void print_parameter_report(AmortizedScheme& scheme)
 #if defined(LEGACY_BOOTSTRAP)
     printf("  blind rotation: original implementation (LEGACY_BOOTSTRAP)\n");
 #elif defined(BLIND_ROTATION_P2)
-    printf("  blind rotation: P2, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", scheme.p2_layers2(),
-           scheme.p2_has_last() ? " + one 1-bit layer" : "", scheme.p2_encv_per_coeff(),
+    if( scheme.p2_schedule().is_default ) {
+        printf("  blind rotation: P2, %zu two-bit layers%s, %zu EncV per key coefficient%s\n", scheme.p2_layers2(),
+               scheme.p2_has_last() ? " + one 1-bit layer" : "", scheme.p2_encv_per_coeff(),
   #ifdef P2_DERIVE_K0
-           " (K_0 of each 2-bit layer not stored: <g^-1(c),K_0> = c - P_1 - P_2 - P_3)"
+               " (K_0 of each 2-bit layer not stored: <g^-1(c),K_0> = c - P_1 - P_2 - P_3)"
   #else
-           ""
+               ""
   #endif
-           );
+               );
+    } else {
+        print_schedule_report(scheme);   // R4-3: the schedule and one line per layer
+    }
 #else
     printf("  blind rotation: P0 (NTT-domain accumulators, 1-bit CMux), %zu EncV per key coefficient\n", l_pos+1);
 #endif
@@ -552,10 +765,14 @@ void print_parameter_report(AmortizedScheme& scheme)
     const double ct_b   = static_cast<double>(n)*8;
 #if defined(BLIND_ROTATION_P2)
     const double encv = static_cast<double>(scheme.p2_encv_per_coeff());
+    // R4-3: the BSK from the schedule's rows per key coefficient (each layer's EncV times its gadget's rows; today's layout:
+    // EncV x l_Q, the same number)
+    const double bsk_rows = static_cast<double>(scheme.p2_schedule().rows_per_coeff(P2_K0_DERIVED));
 #else
     const double encv = static_cast<double>(l_pos+1);
+    const double bsk_rows = encv*scheme.l_Q;
 #endif
-    const double bsk_b  = static_cast<double>(hamming)*encv*scheme.l_Q*N*8;
+    const double bsk_b  = static_cast<double>(hamming)*bsk_rows*N*8;
     const double aut_b  = static_cast<double>(scheme.get_ksk_aut().size())*N*8;   // 0 if not generated
     const double ksk_b  = static_cast<double>(N)*scheme.l_q*n*4;   // P3-B: 32-bit words
     const double tk_b   = static_cast<double>(scheme.two_key_ksk_bytes());   // P3-A: 0 with one key
@@ -585,6 +802,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     auto model = build_model(scheme, &E_build);
     noise::print(model, q);
 #if defined(BLIND_ROTATION_P2)
+    if( !scheme.p2_schedule().is_default ) print_schedule_terms(scheme, model);   // R4-3
     const char* model_name = "P2 model";
 #else
     const char* model_name = "corrected model";
@@ -636,6 +854,9 @@ void print_parameter_report(AmortizedScheme& scheme)
     printf("  security inputs (run the original estimators; nothing is estimated here):\n");
     printf("    accumulator ring, DvW estimator: N=%lu, Q=%lu, variance %.3g (noise of bsk/ksk_aut)\n",
            N, Q, acc_noise.variance());
+#if defined(BLIND_ROTATION_P2)
+    if( !scheme.p2_schedule().is_default ) print_schedule_samples(scheme);   // R4-3
+#endif
     double base_variance = static_cast<double>(hamming)/static_cast<double>(n);
     if( scheme.two_key() ) {
         const double se = scheme.two_key_sigma();
@@ -687,6 +908,7 @@ void print_parameter_report(AmortizedScheme& scheme)
     bitid_s("blind_rotation", "P0");
 #endif
     bitid_f("blind_rotation.encv_per_coeff", encv);
+    bitid_schedule(scheme, model);   // R4-3: the schedule's lines (P2 schedule builds only)
     bitid_f("size.ciphertext_bytes", ct_b);
     bitid_f("size.bsk_bytes", bsk_b);
     bitid_f("size.ksk_aut_bytes", aut_b);
@@ -1655,8 +1877,10 @@ void measure_amortized(AmortizedScheme& scheme) {
     if( scheme.has_p2_keys() ) {
         for( const auto& coeff : scheme.get_p2_layers() ) {
             for( const auto& layer : coeff ) {
-                for( const auto& key : layer.onehot ) p2_bytes += poly_vec_bytes(key);
-                for( const auto& key : layer.merged ) p2_bytes += poly_vec_bytes(key);
+                // R4-3: the K slots a layer uses (one-hot and merged; the arrays hold 8 since K = 8 layers exist), so a
+                // K = 4 layer counts the vectors it counted before the arrays were widened
+                for( size_t v=0; v<layer.K && v<layer.onehot.size(); v++ ) p2_bytes += poly_vec_bytes(layer.onehot[v]);
+                for( size_t v=0; v<layer.K && v<layer.merged.size(); v++ ) p2_bytes += poly_vec_bytes(layer.merged[v]);
                 panel_bytes += layer.panel_bytes();   // R4-2b: the u32 panels of the blocks
             }
         }
