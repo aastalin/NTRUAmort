@@ -134,7 +134,11 @@ constexpr unsigned kKeyAccesses = 2;
 enum class MacArith : int { SCALAR = 0, U32 = 1, IFMA52 = 2 };
 constexpr unsigned kMacAriths = 3;
 
-// digit counts with their own instantiation; every other D (1, 9..15) runs the generic runtime-D one
+// the D slots of the tables: D = 2..8 a slot each, every other D (1, 9..16) the generic slot kDGeneric (the runtime-D
+// entry). Own-D bodies behind the slots: S3b's K = 4 exact scatter / split entries and the S = 4 single entries for
+// every D = 2..8; R4-3b's Stack A scatter / split entries (K = 8, approximate K = 4) for D = 3 and 4 only, their other
+// D slots hold the generic slot's entry (impl.h entry_d); a wrap shape (LAST, LAST_TAIL) runs the runtime-D body in
+// every entry (impl.h body_d), and so do the single remainders S = 1..3
 constexpr unsigned kMinD = 2, kMaxD = 8;
 constexpr unsigned kDGeneric = kMaxD - kMinD + 1;   // the table slot of the generic entry
 constexpr unsigned kDSlots = kDGeneric + 1;
@@ -163,7 +167,7 @@ struct ScatterArgs {
     const uint64_t* const* a;        // S*D operand rows, a[s*D + d] (approximate gadgets: every row a digit row)
     const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8 lanes], v' = v (stored) or v - 1 (derived)
     const uint32_t* merged;          // PanelU32 merged panel [g][v-1][d][8], v = 1..K-1 (LAST, LAST_TAIL)
-    const uint64_t* const* keys;     // RowsU64 one-hot key rows [v'*D + d] (not instantiated for K = 4)
+    const uint64_t* const* keys;     // RowsU64 one-hot key rows [v'*D + d] (not instantiated: every RowsU64 scatter entry is null)
     const uint64_t* const* mkeys;    // RowsU64 merged key rows [(v-1)*D + d]
     uint64_t* const* row0;           // LAST, LAST_TAIL of an exact gadget: K-1 rows; the block copies row 0 of the wrapped sources
                                      // s >= S-K+1 into row0[s-(S-K+1)]. Unused (may be null) for an approximate gadget
@@ -183,7 +187,7 @@ struct SplitArgs {
     const uint64_t* const* a;        // S*D operand rows (approximate gadgets: every row a digit row)
     const uint32_t* panel;           // PanelU32 one-hot panel [g][v'][d][8]
     const uint32_t* merged;          // PanelU32 merged panel [g][v-2][d][8], v = 2..K-1 (LAST, LAST_TAIL)
-    const uint64_t* const* keys;     // RowsU64 (not instantiated for K = 4)
+    const uint64_t* const* keys;     // RowsU64 (not instantiated: every RowsU64 split entry is null)
     const uint64_t* const* mkeys;
     const uint64_t* const* mono_pos; // S rows NTT(X^{a_s}), canonical
     const uint64_t* const* mono_neg; // S rows NTT(X^{-a_s}), canonical
