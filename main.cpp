@@ -483,9 +483,11 @@ void setup_two_key(AmortizedScheme& scheme)
         }
         char buf[160];
         snprintf(buf, sizeof(buf), "TWO_KEY: sigma_e = %.2f, the largest within p_fail ", choice.sigma_auto);
+        // the floor sigma_min = max(1, q/2^b) falls as b grows: a larger TWO_KEY_QSIGMA_BITS is the remedy (R4-4 review)
         throw std::runtime_error(std::string(buf) + target + kappa_clause() + ", is below " + floor_txt + ": this configuration "
                                  "cannot meet the target at the floor sigma_min (the f_s estimate must be run there; design_presets "
-                                 "4.2, 4.5); use a set with more room, a smaller TWO_KEY_QSIGMA_BITS or a weaker claim");
+                                 "4.2, 4.5); use a set with more room, a weaker claim or a larger TWO_KEY_QSIGMA_BITS (a lower "
+                                 "floor q/2^b, whose f_s estimate must then pass)");
     }
     scheme.gen_two_key_ksk(choice.sigma);
 #else

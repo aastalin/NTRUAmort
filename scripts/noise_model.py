@@ -2048,8 +2048,8 @@ def params_from_args(a) -> Params:
             raise InputError(f"two keys: sigma_e = {sig:.2f}, the largest within p_fail 2^{target:g} ({model} model"
                              + (f", kappa = {kappa:g}" if kappa != 1 else "") + f"), is below {floor_txt}: this "
                              "configuration cannot meet the target at the floor sigma_min (the f_s estimate must be run "
-                             "there; design_presets 4.2, 4.5); use a set with more room, a smaller --qsigma-bits or a "
-                             "weaker claim")
+                             "there; design_presets 4.2, 4.5); use a set with more room, a weaker claim or a larger "
+                             "--qsigma-bits (a lower floor q/2^b, whose f_s estimate must then pass)")
         p = replace(p, tk_sigma=sig)
         mods.append(f"two keys sigma_e={sig:.2f} (largest within 2^{target:g})")
     p = replace(p, name=p.name + (" + " + ", ".join(mods) if mods else ""))
