@@ -1611,7 +1611,116 @@ inline AmortizedScheme::P2Layer random_layer(size_t layer, size_t L, bool k0_der
     return key;
 }
 
+// R4-3 (Stack A): the operand rows of a source at the ring's gadget, as the layers take them (AmortizedScheme::mac_operands):
+// an exact gadget the source and NTT(digit j), j = 1..L-1 (digit_rows); an approximate one NTT(digit j) of its L kept
+// digits, j = 0..L-1 (no source row: its keys are not folded)
+inline void operand_rows(const AccRing& R, const uint64_t* src, std::vector<uint64_t>& D, std::vector<uint64_t>& tmp)
+{
+    const helper::Gadget& g = *R.g;
+    if( g.kind!=helper::Gadget::APPROX_ACC ) {
+        digit_rows(R, src, D, tmp);
+        return;
+    }
+    D.assign(g.L*N, 0);
+    tmp.assign(2*N, 0);
+    R.hexl->ComputeInverse(tmp.data(), src, 1, 1);
+    helper::gadget_decompose_raw(D.data(), tmp.data(), N, R.Q, g, 0, tmp.data() + N);
+    for( size_t j=0; j<g.L; j++ ) R.hexl->ComputeForward(D.data() + j*N, D.data() + j*N, 1, 1);
+}
+
+// P_v of one source, v < K (K_0 derived, which only a K = 4 layer with an exact gadget has: P_0 = c - P_1 - P_2 - P_3, D[0] = c)
+inline void products_k(uint64_t* P, size_t K, const std::vector<uint64_t>& D, const AmortizedScheme::P2Layer& key, uint64_t Qm)
+{
+    const bool derived = key.k0_derived;
+    for( size_t v=(derived ? 1 : 0); v<K; v++ ) product(P + v*N, D, key.onehot[v], Qm);
+    if( derived ) for( size_t k=0; k<N; k++ ) P[k] = (D[k] + 3*Qm - P[N+k] - P[2*N+k] - P[3*N+k]) % Qm;
+}
+
+// R4-3: the shift w of a layer shape from its gap-bit offset b (first layer 1, else 2^b), computed here and not by
+// p2::LayerShape::shift(): the tests' references take it from the shape's fields, so a wrong shift() in the code under test
+// shows as a wrong selection instead of moving the reference with it
+inline size_t shape_shift(const p2::LayerShape& s) { return s.first ? 1 : size_t(1) << s.bit_offset; }
+
+// R4-3 (spec S4 4.1): any one-hot layer term by term, generalising layer0 / layer2 (the reference of [p2k] T3 and T11): the
+// first layer (s.first: K = 4, outputs s and s+1 of source s with the monomials of `scaled`) or a middle layer of K = 4 or 8
+// one-hot keys at w = 2^b (shape_shift; output t of a class sums P_v of its source t - v), at the ring's gadget, exact or
+// approximate (operand_rows); a candidate that wraps meets the merged key on the automorphism of the source's operand rows
+// (first layer: with the monomials swapped, aut(X^a c) = X^-a aut(c)). Every sum in 128 bits, one % per product row.
+inline void layer_k(const AccRing& R, const uint64_t* in, uint64_t* out, const p2::LayerShape& s, const AmortizedScheme::P2Layer& key,
+                    const Poly* scaled)
+{
+    const uint64_t Qm = R.Q;
+    const size_t K = s.K;
+    std::fill(out, out + n*N, 0);
+    std::vector<uint64_t> D, tmp, Dr, P(K*N), W(2*N), mp(N), mn(N), term(N);
+    if( s.first ) {
+        auto mono = [&](const uint64_t* x0, const uint64_t* m0, const uint64_t* x1, const uint64_t* m1) {
+            for( size_t k=0; k<N; k++ ) term[k] = static_cast<uint64_t>((u128(x0[k])*m0[k] + u128(x1[k])*m1[k]) % Qm);
+            return term.data();
+        };
+        for( size_t src=0; src<n; src++ ) {
+            operand_rows(R, in + src*N, D, tmp);
+            products_k(P.data(), K, D, key, Qm);
+            R.tab->monomial_pair(mp.data(), mn.data(), (*scaled)[src]);
+            bool rev = false;
+            for( size_t u=0; u<K/2; u++ ) {
+                const size_t t = src + u;   // output offset u: one-hot keys 2u (X^a) and 2u+1 (X^-a)
+                if( t<n ) {
+                    add_row(out + t*N, mono(P.data() + 2*u*N, mp.data(), P.data() + (2*u+1)*N, mn.data()), Qm);
+                } else {
+                    if( !rev ) { automorphism_rows(R, D, Dr); rev = true; }
+                    product(W.data(), Dr, key.merged[2*u], Qm);
+                    product(W.data() + N, Dr, key.merged[2*u+1], Qm);
+                    add_row(out + (t-n)*N, mono(W.data(), mn.data(), W.data() + N, mp.data()), Qm);
+                }
+            }
+        }
+        return;
+    }
+    const size_t w = shape_shift(s), M = n/w;
+    for( size_t r=0; r<w; r++ ) {
+        for( size_t i=0; i<M; i++ ) {
+            operand_rows(R, in + (r + i*w)*N, D, tmp);
+            products_k(P.data(), K, D, key, Qm);
+            if( i+K-1>=M ) automorphism_rows(R, D, Dr);
+            for( size_t v=0; v<K; v++ ) {
+                const size_t t = i + v;
+                if( t<M ) {
+                    add_row(out + (r + t*w)*N, P.data() + v*N, Qm);
+                } else {
+                    product(W.data(), Dr, key.merged[v], Qm);
+                    add_row(out + (r + (t-M)*w)*N, W.data(), Qm);
+                }
+            }
+        }
+    }
+}
+
+// R4-3: random keys of a one-hot layer of shape s: K = s.K one-hot keys (K_0 stored or derived) and the merged keys of the
+// digits that can wrap (first layer v >= 2, middle v >= 1), `rows` rows each mod Qm (high: in [Qm - Qm/16, Qm)); no panels
+inline AmortizedScheme::P2Layer random_layer_k(const p2::LayerShape& s, size_t rows, bool k0_derived, uint64_t Qm, std::mt19937_64& gen,
+                                               bool high = false)
+{
+    AmortizedScheme::P2Layer key;
+    for( size_t v=(k0_derived ? 1 : 0); v<s.K; v++ ) key.onehot[v] = random_rows(rows, Qm, gen, high);
+    for( size_t v=(s.first ? 2 : 1); v<s.K; v++ ) key.merged[v] = random_rows(rows, Qm, gen, high);
+    key.k0_derived = k0_derived;
+    key.K = s.K;
+    key.sched_layer = UINT32_MAX;
+    return key;
+}
+
 }  // namespace lm
+
+// R4-3 (spec S4 4.1): random keys of a one-hot layer of any shape at the build's Q (random_p2_layer above: today's layers),
+// packed as panels where `ring` runs the layer blocked (its p2_blocked: exact K = 4 layers only), as make_p2_layer packs
+inline AmortizedScheme::P2Layer random_p2_layer(const p2::LayerShape& s, size_t rows, bool k0_derived, std::mt19937_64& gen,
+                                                const AccRing* ring = nullptr)
+{
+    AmortizedScheme::P2Layer key = lm::random_layer_k(s, rows, k0_derived, Q, gen);
+    if( ring && ring->p2_blocked(s, *ring->g, k0_derived) ) AmortizedScheme::pack_p2_layer(key, s.first ? 0 : 1, Q);
+    return key;
+}
 
 // The scratch rows of a reused context hold what the previous stage left there (ctx0 runs layer
 // after layer and bootstrap after bootstrap), while a fresh context's rows are zero-filled (resize).
@@ -1800,7 +1909,9 @@ inline void test_threads_layers(AmortizedScheme& scheme)
                     else           scheme.p2_layer2(ctx, work.data(), layer, key);
                     return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
                 });
-                if( wrong && bad.empty() ) bad = " (first difference: " + case_name(c) + ", " + wrong + ")";
+                // helper::str_cat, not "literal" + std::string: GCC 13 under LTO misreads that insert at position 0 here in the
+                // sanitizer builds (a false -Wstringop-overflow, recheck A8)
+                if( wrong && bad.empty() ) bad = helper::str_cat({ " (first difference: ", case_name(c), ", ", wrong, ")" });
                 ok &= !wrong;
                 if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
                 largest = std::max(largest, ctx.last_team);
@@ -3796,10 +3907,13 @@ inline void test_kern_boot()
         Poly ct = s.nand(ct_a, ct_b);
         compare(s, "two-key P2 NAND (bootstrapping_p2)", [&] { Poly c = ct; return s.bootstrapping_p2(c); });
     }
-    // C1: key generation without keep_poly_keys under a back end with blocks (the hardware's widest, whatever NTRU_KERNELS says):
-    // where its plan runs both P2 layer types of the build's K_0 form blocked, gen_bs_key_p2 releases every layer's Poly keys
-    // right after packing it (otherwise it keeps them): only the panels remain, the reference body and a rebind to hexl refuse
-    // such a layer, and the blocked P2 bootstrap still decrypts to NAND, the same bits as the P0 path of the same keys
+    // C1: key generation without keep_poly_keys under a back end with blocks (the hardware's widest, whatever NTRU_KERNELS says).
+    // R4-3 (spec S4 3.C; recheck A4): decided per layer by the dispatch's predicate p2_blocked_rule under that plan: a layer
+    // the plan runs blocked gets panels and gen_bs_key_p2 releases its Poly keys right after packing it; any other layer
+    // keeps its Poly keys and has no panels. (S3b's rule, release only when both P2 layer types of the build's K_0 form run
+    // blocked, gives the same on every plan of the matrix: they block all four types or none.) A released layer keeps only
+    // its panels: the reference body and a rebind to hexl refuse it, and the blocked P2 bootstrap still decrypts to NAND,
+    // the same bits as the P0 path of the same keys
     {
 #ifdef P2_DERIVE_K0
         const bool der = true;
@@ -3812,34 +3926,44 @@ inline void test_kern_boot()
         keygen_amortized(s);
         s.gen_bs_key_p2((Q+2)/4);
         const kern::MacPlan& m = s.kernel_plan().mac;
-        const bool release = m.blocked(kern::MacPlan::p2(true, der)) && m.blocked(kern::MacPlan::p2(false, der));
+        const p2::Schedule& S = s.p2_schedule();
+        const auto& P2 = s.get_p2_layers();
+        const bool both = m.blocked(kern::MacPlan::p2(true, der)) && m.blocked(kern::MacPlan::p2(false, der));   // S3b's rule
         bool ok = !s.keep_poly_keys();
-        size_t layers = 0, released = 0;
-        for( const auto& coeff : s.get_p2_layers() ) {
-            for( size_t l=0; l<coeff.size(); l++ ) {
-                const AmortizedScheme::P2Layer& key = coeff[l];
+        size_t layers = 0, released = 0, blocked = 0, rel_k = SIZE_MAX, rel_m = 0;
+        for( size_t k=0; k<P2.size(); k++ ) {
+            for( size_t l=0; l<P2[k].size(); l++ ) {
+                const AmortizedScheme::P2Layer& key = P2[k][l];
+                const p2::LayerShape& sh = S.layers.at(l);
+                const bool bl = p2_blocked_rule(&m, sh, S.gadgets.at(sh.gadget), der)!=nullptr;
                 layers++;
+                blocked += bl ? 1 : 0;
                 const bool empty = std::all_of(key.onehot.begin(), key.onehot.end(), [](const std::vector<Poly>& v) { return v.empty(); })
                                 && std::all_of(key.merged.begin(), key.merged.end(), [](const std::vector<Poly>& v) { return v.empty(); });
                 released += key.poly_released ? 1 : 0;
-                // panels where the plan runs the layer's type blocked (make_p2_layer packs those)
-                ok &= key.poly_released==release && empty==release && key.has_panels()==m.blocked(kern::MacPlan::p2(l==0, der))
-                   && key.k0_derived==der;
+                if( key.poly_released && rel_k==SIZE_MAX ) { rel_k = k; rel_m = l; }
+                // panels where the plan runs the layer blocked (make_p2_layer packs those), released iff so
+                ok &= key.poly_released==bl && empty==bl && key.has_panels()==bl && key.k0_derived==der && key.K==sh.K && key.sched_layer==l;
             }
         }
         const AmortizedScheme::P2KeyBytes bytes = s.p2_key_bytes();
-        ok &= layers>0 && (release ? bytes.poly==0 : bytes.poly>0) && (bytes.panels>0)==(m.blocked(kern::MacPlan::p2(true, der))
-                                                                                         || m.blocked(kern::MacPlan::p2(false, der)));
+        ok &= layers>0 && (released==layers ? bytes.poly==0 : bytes.poly>0) && (bytes.panels>0)==(blocked>0);
         std::string refusals;
-        if( release ) {
-            // the reference body (a ring without a MAC plan) and a rebind to hexl need the Poly keys: both refuse, naming the cause
+        if( released ) {
+            // the reference body (the layer's ring without a MAC plan) and a rebind to hexl need the Poly keys: both refuse,
+            // naming the cause, before anything changes
             std::vector<uint64_t> acc(n*N, 0);
             BootContext ctx;
-            const bool body = throws_with([&] { s.p2_layer2(klt::reference_ring(s), ctx, acc.data(), 1, s.get_p2_layers()[0][1]); }, "released");
+            AccRing ref = s.layer_ring(rel_m);
+            ref.mac = nullptr;
+            ref.eng = nullptr;
+            const Poly zero(n, q);
+            const bool body = throws_with([&] { s.p2_layer(ref, ctx, acc.data(), S.layers[rel_m], P2[rel_k][rel_m], rel_m==0 ? &zero : nullptr); },
+                                          "released");
             const bool rebind = throws_with([&] { s.rebind_kernels_for_test(kern::Backend::HEXL, &caps); }, "released");
             ok &= body && rebind && s.kernel_plan().resolved==b;
-            refusals = std::string("; the reference body ") + (body ? "refuses" : "does NOT refuse") + ", a rebind to hexl "
-                     + (rebind ? "refuses" : "does NOT refuse");
+            refusals = body ? "; the reference body refuses" : "; the reference body does NOT refuse";
+            refusals += rebind ? ", a rebind to hexl refuses" : ", a rebind to hexl does NOT refuse";
         }
         // the blocked P2 bootstrap with the panels only: NAND, and the same bits as the P0 path (whose keys stay Poly rows)
         const uint64_t dq = (q+2)/4;
@@ -3858,11 +3982,13 @@ inline void test_kern_boot()
             wrong += (bit2!=gt || bit0!=bit2) ? 1 : 0;
         }
         ok &= wrong==0;
+        const bool s3b_same = both ? released==layers : released==0;   // S3b's whole-build rule on this plan
         snprintf(msg, sizeof(msg), "key generation under %s without keep_poly_keys: %zu of %zu P2 layers released their Poly keys after "
-                 "packing (the plan runs both P2 layer types %s: expected %s), panels %.2f MiB, Poly rows %.2f MiB%s; the P2 bootstrap "
-                 "on the panels decrypts to NAND like the P0 path (%zu of %zu slots wrong)", kern::name(b), released, layers,
-                 release ? "blocked" : "not both blocked", release ? "all" : "none", bytes.panels/1048576.0, bytes.poly/1048576.0,
-                 refusals.c_str(), wrong, static_cast<size_t>(n));
+                 "packing (p2_blocked_rule per layer: %zu run blocked, all of them released, the others kept; S3b's whole-build rule "
+                 "would release %s: %s), panels %.2f MiB, Poly rows %.2f MiB%s; the P2 bootstrap on the panels decrypts to NAND like "
+                 "the P0 path (%zu of %zu slots wrong)", kern::name(b), released, layers, blocked, both ? "all" : "none",
+                 s3b_same ? "the same" : "DIFFERENT", bytes.panels/1048576.0, bytes.poly/1048576.0, refusals.c_str(), wrong,
+                 static_cast<size_t>(n));
         check(ok, msg);
     }
 }
@@ -3889,6 +4015,9 @@ struct TestRing {
     NttTables tab;
     helper::Gadget g;
     TestRing(uint64_t Q_, size_t L) : Qm(Q_), hexl(N, Q_), g(helper::init_gadget_widths(widths_for(L, Q_), Q_)) { tab.init(hexl, N, Q_); }
+    // R4-3: a ring with a given gadget of Q_ (exact or approximate, e.g. helper::gadget_tag('A', 4, Q_)); its plan is
+    // planned for the gadget's operand rows (rows() = L)
+    TestRing(uint64_t Q_, const helper::Gadget& g_) : Qm(Q_), hexl(N, Q_), g(g_) { tab.init(hexl, N, Q_); }
     AccRing ring(const kern::AccNtt* eng) {
         AccRing r;
         r.Q = Qm;
@@ -5115,6 +5244,1244 @@ inline void test_p2k_rejections(AmortizedScheme& scheme)
     }
 }
 
+//---------------------------
+//   R4-3 (Stack A): layers of every shape, the dropped term, end to end, the model, pieces ([p2k] T3-T5, T7, T7b, T8, T11;
+//   spec S4 4, 4.1)
+//---------------------------
+
+// The schedules of the [p2k] tests (spec S4 4), keyed by the bit count l_pos + 1 of the build (7..11): (a) a Stack A schedule,
+// (b) one with K = 8 layers (exact; at n = 2048 one of them approximate), (c) an exact mixed schedule with an exact K = 4
+// layer at a shift today's layouts never use and/or a 1-bit tail, (d) an exact 2-bit schedule whose first layer has another
+// L than the build's gadget. The tags are valid at every Q of the test matrix (balanced_widths re-balances them per Q). Null
+// for any other bit count: the callers print one skip line naming l_pos and check nothing there.
+struct TestSchedules { const char* a; const char* b; const char* c; const char* d; };
+
+inline const TestSchedules* test_schedules(size_t lpos)
+{
+    static const TestSchedules rows[] = {
+        { "2/A4,3/A4,2/A4",      "2,3,2",    "2,2,2,1",   "2/E5,2,2,1" },       //  7 bits (n = 1024)
+        { "2/A5,3/A4,3/A5",      "2,3,3/A4", "2,3,2,1",   "2/E5,2,2,2" },       //  8 (n = 2048: (c)'s layer 2 at w = 16, M = 128)
+        { "2/A4,3/A4,2/A4,2/A4", "2,3,3,1",  "2,3,2,2",   "2/E5,2,2,2,1" },     //  9 (n = 2048 with L_POS = 8)
+        { "2/A4,3/A4,3/A4,2/A4", "2,3,3,2",  "2,3,2,2,1", "2/E5,2,2,2,2" },     // 10 (n = 4096: (b)'s last at w = 128, M = 32)
+        { "2/A4,3/A4,3/A4,3/A4", "2,3,3,3",  "2,3,3,2,1", "2/E5,2,2,2,2,1" },   // 11 (n = 8192)
+    };
+    const size_t bits = lpos + 1;
+    return bits>=7 && bits<=11 ? &rows[bits-7] : nullptr;
+}
+
+namespace p2k {
+
+using u128 = unsigned __int128;
+
+#ifdef P2_DERIVE_K0
+constexpr bool kDeriveBuild = true;
+#else
+constexpr bool kDeriveBuild = false;
+#endif
+
+inline void no_schedules(const char* who)
+{
+    printf("    skip: %s: test_schedules has no schedules for l_pos = %zu (l_pos + 1 = %zu bits; it covers 7..11 bits)\n", who, l_pos, l_pos+1);
+}
+
+// the K_0 form of a one-hot layer in these tests: derived only where the build derives, and then only for K = 4 with an
+// exact gadget (approximate and K = 8 layers store K_0: design_stacka 2.4)
+inline bool derived_for(const p2::LayerShape& s, const helper::Gadget& g)
+{
+    return kDeriveBuild && !s.tail && s.K==4 && g.kind==helper::Gadget::EXACT && g.drop==0;
+}
+
+inline p2::LayerShape first_shape() { p2::LayerShape s; s.first = true; return s; }   // k = 2, K = 4, gap bit 0
+inline p2::LayerShape middle_shape(uint32_t k, uint32_t b) { p2::LayerShape s; s.k = k; s.K = uint32_t(1) << k; s.bit_offset = b; return s; }
+inline p2::LayerShape tail_shape(uint32_t b) { p2::LayerShape s; s.k = 1; s.K = 1; s.bit_offset = b; s.tail = true; return s; }
+
+inline std::string shape_name(const p2::LayerShape& s)
+{
+    char b[112];
+    if( s.first )     snprintf(b, sizeof(b), "first layer (k=2, K=4)");
+    else if( s.tail ) snprintf(b, sizeof(b), "1-bit tail at b=%u (rot=%zu)", s.bit_offset, lm::shape_shift(s));
+    else              snprintf(b, sizeof(b), "middle K=%u at b=%u (w=%zu, M=%zu)", s.K, s.bit_offset, lm::shape_shift(s),
+                               static_cast<size_t>(n)/lm::shape_shift(s));
+    return b;
+}
+
+// "A4 {~7|6,6,6}"
+inline std::string tag_name(char kind, size_t L, const helper::Gadget& g)
+{
+    char b[16];
+    snprintf(b, sizeof(b), "%c%zu ", kind, L);
+    std::string s = b;
+    s += helper::gadget_str(g);
+    return s;
+}
+
+// an exception from a layer call fails the check that made it (its message kept) instead of ending the run
+template <class F>
+inline bool runs(F&& f, std::string& err)
+{
+    try {
+        f();
+        return true;
+    } catch( const std::exception& e ) {
+        if( err.empty() ) err = e.what();
+        return false;
+    }
+}
+
+inline int64_t centred(uint64_t v, uint64_t mod) { return v>mod/2 ? static_cast<int64_t>(v) - static_cast<int64_t>(mod) : static_cast<int64_t>(v); }
+
+// the phase c f_Q of accumulator rows (NTT form) of a scheme, centred mod Q (acc_phase, with NTT(f_Q) computed once)
+struct PhaseOf {
+    AmortizedScheme& s;
+    std::vector<uint64_t> fh, prod;
+    std::vector<int64_t> out;
+    explicit PhaseOf(AmortizedScheme& s_) : s(s_), fh(N), prod(N), out(N) {
+        const Poly fq = s.get_acc_sk();
+        s.get_engine_Q().ComputeForward(fh.data(), fq.data(), 1, 1);
+    }
+    const std::vector<int64_t>& operator()(const uint64_t* c_hat) {
+        for( size_t i=0; i<N; i++ ) prod[i] = mul_mod_u64(c_hat[i], fh[i], Q);
+        s.get_engine_Q().ComputeInverse(prod.data(), prod.data(), 1, 1);
+        for( size_t i=0; i<N; i++ ) out[i] = centred(prod[i], Q);
+        return out;
+    }
+};
+
+// output t of a one-hot layer of shape s for the digit `digit` (first layer: d = sign + 2 v0, offset v0, X^-a for an odd d;
+// middle layer: offset digit * w), or of the 1-bit tail for the bit `digit` (offset rot): the source it selects, whether that
+// candidate wraps (then through the automorphism) and the sign of its monomial (first layer: +1 X^a, -1 X^-a)
+struct Candidate { size_t src = 0; bool wrap = false; int sign = 0; };
+
+inline Candidate candidate(const p2::LayerShape& s, size_t digit, size_t t)
+{
+    const size_t off = s.first ? (digit >> 1) : digit*lm::shape_shift(s);   // the test's own shift (lm::shape_shift)
+    Candidate c;
+    c.wrap = t<off;
+    c.src = c.wrap ? n + t - off : t - off;
+    c.sign = s.first ? ((digit & 1) ? -1 : 1) : 0;
+    return c;
+}
+
+// a source polynomial (its phase, or a term of it) as the selected candidate carries it: times its monomial X^(+-a_src), then
+// through the automorphism if it wraps (aut(X^a m) = X^-a aut(m))
+inline Poly candidate_poly(const Poly& m, const Candidate& c, const Poly& scaled)
+{
+    Poly e = m;
+    if( c.sign ) {
+        const int64_t a = static_cast<int64_t>(scaled[c.src]);
+        e = helper::rotate(e, c.sign>0 ? a : -a);
+    }
+    if( c.wrap ) e = helper::automorphism(e, -1);
+    return e;
+}
+
+// the phase error of every output of a layer (rows `out`) against its selected candidate (source phases msgs), coefficient
+// by coefficient, centred mod Q: f(candidate, errors of the output)
+template <class F>
+inline void phase_errors(PhaseOf& phase, const uint64_t* out, const p2::LayerShape& sh, size_t digit, const std::vector<Poly>& msgs,
+                         const Poly& scaled, F&& f)
+{
+    std::vector<int64_t> err(N);
+    for( size_t t=0; t<n; t++ ) {
+        const Candidate c = candidate(sh, digit, t);
+        const Poly e = candidate_poly(msgs[c.src], c, scaled);
+        const std::vector<int64_t>& ph = phase(out + t*N);
+        for( size_t i=0; i<N; i++ ) {
+            int64_t d = (ph[i] - centred(e[i], Q)) % static_cast<int64_t>(Q);
+            if( d >  static_cast<int64_t>(Q/2) ) d -= static_cast<int64_t>(Q);
+            if( d < -static_cast<int64_t>(Q/2) ) d += static_cast<int64_t>(Q);
+            err[i] = d;
+        }
+        f(c, err);
+    }
+}
+
+// |f_Q|^2 of a scheme's accumulator key (centred coefficients): the dropped term's variance is |f_Q|^2 gamma2(W) (design_stacka 2.2)
+inline double fq_norm2(const AmortizedScheme& s)
+{
+    const Poly& f = s.get_acc_sk();
+    double sum = 0;
+    for( size_t i=0; i<N; i++ ) { const double c = static_cast<double>(centred(f[i], Q)); sum += c*c; }
+    return sum;
+}
+
+// the dropped part eps of a residue x for the approximate gadget g, by design_stacka 2.1 from its dropped bits W and kept
+// widths alone (Om = approx::offset_mod(g, mod), not g.offmod; not gadget_decompose_raw): t = (x + O) mod `mod`, the kept part
+// T = floor(t / 2^W), minus one for a tie (t = 0 mod 2^W) with T odd; the kept digits represent 2^W T - (O - 2^(W-1)), so
+// eps = x - 2^W T + O - 2^(W-1), centred mod `mod` (in [-2^(W-1), 2^(W-1)])
+inline int64_t dropped_part(const helper::Gadget& g, uint64_t mod, uint64_t Om, uint64_t x)
+{
+    const uint64_t W = g.drop, half = uint64_t(1) << (W-1);
+    const uint64_t t = (x + Om) % mod;
+    uint64_t T = t >> W;
+    if( (t & ((uint64_t(1) << W) - 1))==0 && (T & 1) ) T--;
+    const uint64_t rep = static_cast<uint64_t>((u128(T) << W) % mod);   // 2^W T mod `mod`
+    const uint64_t off = (Om + mod - half % mod) % mod;                   // O - 2^(W-1) mod `mod`
+    return centred(static_cast<uint64_t>((u128(x) + mod - rep + off) % mod), mod);
+}
+
+// a key set of the canonical sequence with the P2 schedule `spec` (P2_SCHEDULE's form; "" = today's layout) set right after
+// gen_gadget_matrix() (KeygenSteps::p2_schedule): the P0 keys and ksk_aut of KeygenSteps{} (the P0 path to compare with), then
+// the P2 keys of the schedule with their Poly keys kept (T7b runs the hexl ring and every back end over them); two keys with
+// sigma_e > 0 (the caller sets set_two_key(true))
+inline void keygen_schedule(AmortizedScheme& s, const std::string& spec, double sigma_e = 0)
+{
+    s.set_keep_poly_keys(true);
+    KeygenSteps steps;
+    steps.p2_schedule = [spec](AmortizedScheme& t) { t.set_p2_schedule(spec, 0); };
+    if( sigma_e>0 ) steps.two_key = [sigma_e](AmortizedScheme& t) { t.gen_two_key_ksk(sigma_e); };
+    gen_amortized_keys(s, steps);
+    s.gen_bs_key_p2((Q+2)/4);
+}
+
+// the output-noise model of a key set with its P2 schedule: main.cpp build_model()'s per-layer terms (units 2^k, 6 for a
+// derived 2-bit layer; gamma2 over the kept widths; the dropped bits; E_ksaut once with a tail), at the scheme's message
+// modulus and key-switch modulus (scheme_model's inputs); today's layout: today's arithmetic
+inline noise::Budget schedule_model(const AmortizedScheme& s, std::vector<noise::LayerTerm>& terms)
+{
+    noise::ModelInputs in;
+    in.n = n;  in.q = q;  in.N = N;  in.Q = Q;  in.h = hamming;  in.lpos = l_pos;
+    in.gQ = &s.gadget_Q;  in.gAut = &s.gadget_aut;  in.gq = &s.gadget_q;
+    in.s2 = acc_noise.variance();
+    in.p_msg = s.message_modulus();
+    if( s.ks_raised() ) in.q_ks = s.ks_modulus();
+    const p2::Schedule& S = s.p2_schedule();
+    terms.clear();
+    if( !S.is_default ) {
+        for( const p2::LayerShape& l : S.layers ) {
+            const helper::Gadget& g = S.gadgets.at(l.gadget);
+            noise::LayerTerm t;
+            t.k = l.k;
+            t.units = noise::layer_units(l.k, derived_for(l, g));
+            t.gsum = noise::gadget_gamma2_sum(g);
+            t.drop = static_cast<uint32_t>(g.drop);
+            terms.push_back(t);
+        }
+        in.layers = &terms;
+        in.layers_tail = S.has_tail();
+    }
+    return noise::budget(in);
+}
+
+// one key's output error over the model sigma ([lut]'s measure): the spread around the mean, the mean (the key's own offset
+// of the external key switch at q, which the model leaves out) and the rms; the wrong decryptions
+struct OutNoise { size_t wrong = 0; double spread = 0, offset = 0, rms = 0; };
+
+inline OutNoise out_noise(AmortizedScheme& s, Poly& out, const Poly& expect, uint64_t p, double sigma)
+{
+    double mean = 0;
+    const auto [rms, wrong] = lut_output_check(s, out, expect, p, &mean);
+    OutNoise o;
+    o.wrong = wrong;
+    o.spread = std::sqrt(std::max(0.0, rms*rms - mean*mean))/sigma;
+    o.offset = mean/sigma;
+    o.rms = rms/sigma;
+    return o;
+}
+
+// "0 wrong" is a check only where the model's n p_fail < 2^-10 (spec S4 4): else the note names the value
+inline bool counts_wrong(double log2_pfail, char* note, size_t len)
+{
+    const double v = std::log2(static_cast<double>(n)) + log2_pfail;
+    if( v < -10.0 ) { snprintf(note, len, "n p_fail = 2^%.1f", v); return true; }
+    snprintf(note, len, "0 wrong NOT checked: the model's n p_fail = 2^%.1f >= 2^-10", v);
+    return false;
+}
+
+// T7's noise measure: the blind rotation's accumulators (the [blind rotation] probe of spec S4 3.G, recomputed here). Per
+// slot k the constant coefficient of (INTT(acc_k) + offset) f_Q, which finalize_ntt adds the offset to and the key switch
+// extracts, minus round(Q L_k / (2p)) for the slot's expected output L_k, centred mod Q; the rms over the n slots. (The
+// test vector's coefficients plus the offset are multiples of Q/(2p) up to rounding, so 2p f' times them vanishes mod Q up
+// to a few units: make_lut's design.) Its model is the schedule's bracket sqrt(blind_p2), in the Q domain: the noise the
+// layers and their gadgets make, without the modulus switch and the external key switch, which E_p2 adds and the schedule
+// leaves as they are.
+inline double acc_rms(AmortizedScheme& s, const uint64_t* acc, uint64_t offset, const std::vector<uint64_t>& L, uint64_t p)
+{
+    const Poly fq = s.get_acc_sk();
+    std::vector<int64_t> f(N);
+    for( size_t i=0; i<N; i++ ) f[i] = centred(fq[i], Q);
+    std::vector<uint64_t> c(N);
+    const int64_t sQ = static_cast<int64_t>(Q);
+    double ss = 0;
+    for( size_t k=0; k<n; k++ ) {
+        s.get_engine_Q().ComputeInverse(c.data(), acc + k*N, 1, 1);
+        // the constant coefficient of a negacyclic product: x_0 f_0 - sum_{i >= 1} x_i f_{N-i}
+        __int128 sum = static_cast<__int128>(c[0] + offset)*f[0];
+        for( size_t i=1; i<N; i++ ) sum -= static_cast<__int128>(c[i] + offset)*f[N-i];
+        const int64_t v = static_cast<int64_t>(sum % static_cast<__int128>(sQ));
+        const int64_t want = static_cast<int64_t>((u128(L[k])*Q + p)/(2*p));   // round(Q L / (2p))
+        int64_t e = (v - want) % sQ;
+        if( e >  sQ/2 ) e -= sQ;
+        if( e < -sQ/2 ) e += sQ;
+        ss += static_cast<double>(e)*static_cast<double>(e);
+    }
+    return std::sqrt(ss/static_cast<double>(n));
+}
+
+// T7's band on the blind rotation: rms / sqrt(blind_p2) in [0.8, 1.15] (expected 0.95-0.99: the per-layer model is
+// conservative by 1-5 %, design_stacka 4.1)
+inline bool acc_band(double r) { return r>=0.8 && r<=1.15; }
+
+}  // namespace p2k
+
+// T3 [p2k] (spec S4 4.1): one layer of every shape at the build's Q, keys of the general make_p2_layer(s, g, ...) (noisy),
+// rings ring_for(g): the first layer (k = 2) and middle layers of K = 4 and 8 at b = 1 and at the highest shift a schedule of
+// this l_pos gives them (b = l_pos - k), each with an exact and an approximate gadget, and the 1-bit tail (exact and
+// approximate gadget; its ksk_aut steps keep gadget_aut), every digit. Every output, wrapped ones included, has the phase of
+// its selected candidate plus noise below Q/16; the noise of all outputs against the per-layer model (noise::layer_noise:
+// u N s2 sum gamma2 over the kept widths, and for an approximate gadget the selected candidate's dropped term with the key's
+// actual |f_Q|^2; the tail: one EncV, and only when its bit is 1 the dropped term and, for its rows j < rot, ksk_aut's
+// noise) in [0.85, 1.05] (expected 0.95-0.99: the top digit of Q is narrower than gamma2 assumes, design_stacka 4.1), at
+// p = 2 (the shared scheme) and p = 4 (a scheme of its own: f_Q = 1 + 8 f', the dropped term 4 times larger). Then the
+// in-place reductions of a K = 8 body (critique F12(c)): K = 8 layers, K_0 stored, keys in [Q - Q/16, Q), at rings of
+// 403,150,849 (E4 and A5: src_per_reduce 7, below 8 but not below 4: a K = 8 body reduces in place where a K = 4 one would
+// not; A4: 9, no reduction) and 872,132,609 (E4: 1; A4: 2), as whole classes, simulated pieces (stale rows; the fix-up then
+// reduces both partial sums) and real teams, against lm::layer_k, every workspace and seam row a fresh run leaves below 2^62.
+inline void test_p2k_single_layer(AmortizedScheme& scheme)
+{
+    printf("  [p2k] T3: one layer of every shape (first; middle K = 4 / 8 at b = 1 and b = l_pos - k; the 1-bit tail; exact and approximate "
+           "gadgets; every digit) at p = 2 and 4: selection and noise / per-layer model; in-place reductions of K = 8 bodies at 403,150,849 "
+           "and 872,132,609\n");
+    char msg[1400];
+    AmortizedScheme s4;   // p = 4: what the layers need (f_Q, the gadgets, ksk_aut), no other key
+    s4.set_message_modulus(4);
+    s4.gen_sk_key();
+    p2k::gadget_matrix(s4);
+    s4.gen_automorphism_ks_key();
+    const uint32_t lp = static_cast<uint32_t>(l_pos);
+    struct Case { p2::LayerShape sh; char kind[2]; size_t L[2]; };
+    const Case cases[] = {
+        { p2k::first_shape(),         { 'E', 'A' }, { 4, 5 } },
+        { p2k::middle_shape(2, 1),    { 'E', 'A' }, { 4, 4 } },
+        { p2k::middle_shape(2, lp-2), { 'E', 'A' }, { 5, 4 } },
+        { p2k::middle_shape(3, 1),    { 'E', 'A' }, { 4, 4 } },
+        { p2k::middle_shape(3, lp-3), { 'E', 'A' }, { 4, 5 } },
+        { p2k::tail_shape(lp-1),      { 'E', 'A' }, { 4, 4 } },
+    };
+    std::mt19937_64 gen(0x70703);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    for( AmortizedScheme* sp : { &scheme, &s4 } ) {
+        AmortizedScheme& s = *sp;
+        std::vector<Poly> msgs;
+        random_accumulators(s, acc.data(), msgs, gen);
+        Poly scaled(n, q);
+        for( size_t i=0; i<n; i++ ) scaled[i] = (i%97==3) ? 0 : gen() % (2*N);
+        const double nf = p2k::fq_norm2(s), dN = static_cast<double>(N), fv = (nf - 1.0)/dN;   // 1 + N fv = |f_Q|^2 (this key's)
+        const double s2 = acc_noise.variance();
+        const std::vector<Poly> aut_f = folded(original_form(s, s.get_ksk_aut(), s.gadget_aut), s.gadget_aut);
+        const double E_ksaut = dN*s2*noise::gadget_gamma2_sum(s.gadget_aut);
+        p2k::PhaseOf phase(s);
+        BootContext ctx;
+        ctx.set_threads(s.threads());
+        ctx.sched = s.schedule();
+        for( const Case& c : cases ) {
+            const p2::LayerShape& sh = c.sh;
+            bool ok = true;
+            std::string parts, err;
+            for( int gi=0; gi<2; gi++ ) {
+                const helper::Gadget g = helper::gadget_tag(c.kind[gi], c.L[gi], Q);
+                const bool der = p2k::derived_for(sh, g);
+                const AccRing R = s.ring_for(g);
+                noise::LayerTerm term;
+                term.k = sh.k;
+                term.units = noise::layer_units(sh.k, der);
+                term.gsum = noise::gadget_gamma2_sum(g);
+                term.drop = static_cast<uint32_t>(g.drop);
+                double digit_var = 0, dropped_var = 0;
+                noise::layer_noise(term, dN, s2, fv, digit_var, dropped_var);
+                double se = 0, model = 0, worst = 0;
+                size_t outs = 0, wrapped = 0;
+                const bool blocked = R.p2_blocked(sh, g, der)!=nullptr;
+                const size_t digits = sh.tail ? 2 : sh.K;
+                for( size_t d=0; d<digits && ok; d++ ) {
+                    const bool ran = p2k::runs([&] {
+                        if( sh.tail ) {
+                            std::vector<Poly> key = s.encrypt_onehot(d==1, (Q+2)/4, g);
+                            if( g.kind==helper::Gadget::EXACT ) AmortizedScheme::fold_key(key, g, Q, true);
+                            s.cmux_layer_ntt(R, ctx, acc.data(), work.data(), lm::shape_shift(sh), key, aut_f);   // out of place
+                        } else {
+                            const AmortizedScheme::P2Layer key = s.make_p2_layer(sh, g, d, (Q+2)/4, der);
+                            std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
+                            s.p2_layer(R, ctx, work.data(), sh, key, sh.first ? &scaled : nullptr);
+                        }
+                    }, err);
+                    if( !ran ) { ok = false; break; }
+                    p2k::phase_errors(phase, work.data(), sh, d, msgs, scaled, [&](const p2k::Candidate& cd, const std::vector<int64_t>& e) {
+                        double var = digit_var;
+                        if( !sh.tail || d==1 ) var += dropped_var + (sh.tail && cd.wrap ? E_ksaut : 0.0);
+                        for( int64_t x : e ) {
+                            se += static_cast<double>(x)*static_cast<double>(x);
+                            worst = std::max(worst, std::fabs(static_cast<double>(x)));
+                        }
+                        model += var*dN;
+                        outs++;
+                        wrapped += cd.wrap ? 1 : 0;
+                    });
+                }
+                const double ratio = model>0 ? std::sqrt(se/model) : 0.0;
+                ok &= worst<static_cast<double>(Q)/16 && ratio>=0.85 && ratio<=1.05;
+                char part[300];
+                snprintf(part, sizeof(part), "%s%s%s: %zu outputs (%zu wrapped), sigma/model %.3f, max %.0f%s", parts.empty() ? "" : "; ",
+                         p2k::tag_name(c.kind[gi], c.L[gi], g).c_str(), der ? " (K_0 derived)" : "", outs, wrapped, ratio, worst,
+                         blocked ? " (S3b's blocks)" : "");
+                parts += part;
+            }
+            snprintf(msg, sizeof(msg), "p=%lu, %s, every digit: every output selects its candidate (max noise < Q/16), noise / per-layer "
+                     "model in [0.85, 1.05] (the dropped term with this key's |f_Q|^2 = %.0f): %s%s%s",
+                     static_cast<unsigned long>(s.message_modulus()), p2k::shape_name(sh).c_str(), nf, parts.c_str(),
+                     err.empty() ? "" : "; threw: ", err.c_str());
+            check(ok, msg);
+        }
+    }
+
+    // (b) in-place reductions of K = 8 bodies at rings of other moduli (pbt::TestRing from a gadget)
+    {
+        const kern::Caps caps = kern::detect();
+        const bool run_ifma = caps.hw_ifma() && caps.built_ifma, run_u32 = caps.hw_avx512() && caps.built_avx512;
+        struct IpCase { uint64_t Qm; char kind; size_t L; uint64_t spr; };
+        const IpCase ips[] = { { 403150849, 'E', 4, 7 }, { 403150849, 'A', 5, 7 }, { 403150849, 'A', 4, 9 },
+                               { 872132609, 'E', 4, 1 }, { 872132609, 'A', 4, 2 } };
+        const p2::LayerShape sh = p2k::middle_shape(3, 1);
+        const size_t M = n/lm::shape_shift(sh), A = par::layer_align(AmortizedScheme::kBlockS, sh.K, M), KR = sh.K - 1;
+        const std::vector<ThreadCase> tcs = thread_cases({ 1, 3, 7, static_cast<int>(n/A) }, 7, static_cast<int>(n/A));
+        intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N);
+        for( const IpCase& ic : ips ) {
+            const helper::Gadget g = helper::gadget_tag(ic.kind, ic.L, ic.Qm);
+            pbt::TestRing tr(ic.Qm, g);
+            const AccRing R = tr.ring(nullptr);
+            std::mt19937_64 g2(ic.Qm ^ (ic.L << 8) ^ static_cast<uint64_t>(ic.kind));
+            for( auto& x : src ) x = g2() % ic.Qm;
+            const AmortizedScheme::P2Layer key = lm::random_layer_k(sh, g.rows(), false, ic.Qm, g2, true);   // keys in [Q - Q/16, Q)
+            lm::layer_k(R, src.data(), ref.data(), sh, key, nullptr);
+            std::vector<std::unique_ptr<kern::AccNtt>> engines;
+            std::string engs = "HEXL";
+            if( run_ifma ) { engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::IFMA52)); engs += " + IFMA52"; }
+            if( run_u32 && kern::bounds::fwd_final_ok(ic.Qm, 32) && kern::bounds::fwd_mult_ok(ic.Qm, 32) ) {
+                engines.push_back(std::make_unique<kern::AccNtt>(tr.hexl, kern::Arith::U32));
+                engs += " + U32";
+            }
+            const bool in8 = R.ref.in_place(false, 8), in4 = R.ref.in_place(false, 4);
+            bool same = true, below = true;
+            int largest = 0;
+            size_t most = 0;
+            std::string bad, err;
+            auto run = [&](const AccRing& Re, const ThreadCase& c, const char* eng) {
+                BootContext ctx;
+                apply_case(ctx, c);
+                const char* wrong = nullptr;
+                const bool ran = p2k::runs([&] {
+                    wrong = fresh_then_stale(ctx, [&](bool stale) {
+                        std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                        scheme.p2_layer(Re, ctx, work.data(), sh, key, nullptr);
+                        if( !stale ) {
+                            // every partial sum a fresh run leaves (workspace rows, seam rows) below 2^62; where the plan does
+                            // not reduce a seam's two partial sums first, head + its predecessor's tail below 2^62 too (seam
+                            // rows as AmortizedScheme::seam_row lays them out: slot, head/tail, row u of K - 1 = 7)
+                            for( const auto& tw : ctx.ws ) for( uint64_t x : tw.p2 ) below &= x<(uint64_t(1) << 62);
+                            for( uint64_t x : ctx.seams ) below &= x<(uint64_t(1) << 62);
+                            if( !in8 && !ctx.plans.empty() ) {
+                                const par::LayerPlan& pl = ctx.plans.back();
+                                auto seam = [&](const par::Piece& pc, bool tail, size_t u) {
+                                    return ctx.seams.data() + ((static_cast<size_t>(pc.seam)*2 + (tail ? 1 : 0))*KR + u)*N;
+                                };
+                                for( const auto& pc : pl.pieces ) {
+                                    if( pc.whole ) continue;
+                                    for( size_t u=0; u<KR; u++ ) {
+                                        const uint64_t* h = seam(pc, false, u);
+                                        const uint64_t* tl = seam(pl.pieces[pc.pred], true, u);
+                                        for( size_t k=0; k<N; k++ ) below &= pbt::u128(h[k]) + tl[k] < pbt::kTwo62;
+                                    }
+                                }
+                            }
+                        }
+                        return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                    });
+                }, err);
+                if( (!ran || wrong) && bad.empty() ) {
+                    bad = "; first difference: ";
+                    bad += case_name(c);
+                    bad += ", ";
+                    bad += eng;
+                    bad += ", ";
+                    bad += ran ? wrong : "threw";
+                }
+                same &= ran && !wrong;
+                if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                largest = std::max(largest, ctx.last_team);
+            };
+            for( const auto& c : tcs ) run(R, c, "HEXL");
+            for( const auto& e : engines ) run(tr.ring(e.get()), tcs[1], kern::name(e->arith()));
+            const bool plan_ok = R.ref.spr==ic.spr && in8==(ic.spr<8) && in4==(ic.spr<4);
+            snprintf(msg, sizeof(msg), "Q=%lu %s (%zu rows): src_per_reduce %lu (expected %lu), in place with K = 8: %s, with K = 4: %s; middle "
+                     "K=8 at b=1, K_0 stored, keys in [Q-Q/16, Q): P = 1, 3, 7, %zu owners, forward and reversed, fresh and on stale rows "
+                     "(up to %zu split pieces)%s, %s engines: memcmp-equal to lm::layer_k, every workspace and seam row below 2^62%s%s%s",
+                     static_cast<unsigned long>(ic.Qm), p2k::tag_name(ic.kind, ic.L, g).c_str(), g.rows(), static_cast<unsigned long>(R.ref.spr),
+                     static_cast<unsigned long>(ic.spr), in8 ? "yes" : "no", in4 ? "yes" : "no", n/A, most, real_teams_note(largest).c_str(),
+                     engs.c_str(), below ? "" : " (a row was NOT below 2^62)", bad.c_str(), err.empty() ? "" : (std::string("; threw: ") += err).c_str());
+            check(same && below && plan_ok, msg);
+        }
+    }
+}
+
+// T4 [p2k] (spec S4 4.1): the smallest classes a middle layer takes, M = n/w = K (one block per class in S3b's and S4b's
+// blocks, FIRST | LAST): K = 8 at w = n/8 and K = 4 at w = n/4, an exact and an approximate gadget, every digit (keys of the
+// general make_p2_layer, rings ring_for(g)): every output selects its candidate (max noise < Q/16)
+inline void test_p2k_small_m(AmortizedScheme& scheme)
+{
+    printf("  [p2k] T4: the smallest classes (M = K): K = 8 at w = n/8 and K = 4 at w = n/4, exact and approximate gadgets, every digit\n");
+    const uint32_t lg = static_cast<uint32_t>(std::bit_width(n)) - 1;   // log2 n
+    std::mt19937_64 gen(0x70704);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    std::vector<Poly> msgs;
+    random_accumulators(scheme, acc.data(), msgs, gen);
+    const Poly scaled(n, q);   // middle layers: no monomials
+    p2k::PhaseOf phase(scheme);
+    BootContext ctx;
+    ctx.set_threads(scheme.threads());
+    ctx.sched = scheme.schedule();
+    char msg[900];
+    for( const p2::LayerShape& sh : { p2k::middle_shape(3, lg-3), p2k::middle_shape(2, lg-2) } ) {
+        bool ok = true;
+        std::string parts, err;
+        for( char kind : { 'E', 'A' } ) {
+            const helper::Gadget g = helper::gadget_tag(kind, 4, Q);
+            const bool der = p2k::derived_for(sh, g);
+            const AccRing R = scheme.ring_for(g);
+            double worst = 0;
+            size_t outs = 0, wrapped = 0;
+            for( size_t d=0; d<sh.K && ok; d++ ) {
+                const bool ran = p2k::runs([&] {
+                    const AmortizedScheme::P2Layer key = scheme.make_p2_layer(sh, g, d, (Q+2)/4, der);
+                    std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
+                    scheme.p2_layer(R, ctx, work.data(), sh, key, nullptr);
+                }, err);
+                if( !ran ) { ok = false; break; }
+                p2k::phase_errors(phase, work.data(), sh, d, msgs, scaled, [&](const p2k::Candidate& cd, const std::vector<int64_t>& e) {
+                    for( int64_t x : e ) worst = std::max(worst, std::fabs(static_cast<double>(x)));
+                    outs++;
+                    wrapped += cd.wrap ? 1 : 0;
+                });
+            }
+            ok &= worst<static_cast<double>(Q)/16;
+            char part[200];
+            snprintf(part, sizeof(part), "%s%s%s: %zu outputs (%zu wrapped), max noise %.0f%s", parts.empty() ? "" : "; ",
+                     p2k::tag_name(kind, 4, g).c_str(), der ? " (K_0 derived)" : "", outs, wrapped, worst,
+                     R.p2_blocked(sh, g, der) ? " (S3b's blocks)" : "");
+            parts += part;
+        }
+        snprintf(msg, sizeof(msg), "%s, every digit: every output selects its candidate (max noise < Q/16): %s%s%s", p2k::shape_name(sh).c_str(),
+                 parts.c_str(), err.empty() ? "" : "; threw: ", err.c_str());
+        check(ok, msg);
+    }
+}
+
+// T5 [p2k] (spec S4 4.1; design_stacka 2.2): the dropped term alone. With keys without noise (make_p2_layer(s, g, ..., noise =
+// false): TEST builds only) of an approximate gadget an output is exactly its selected candidate minus that candidate's
+// dropped part eps (c = sum_j g_j d_j + eps, coefficient by coefficient), so its phase error must be exactly -f_Q eps, through
+// the candidate's monomial (first layer) and automorphism (wraps), coefficient by coefficient mod Q, with eps recomputed here
+// from each source's coefficients by design_stacka 2.1's rounding (ties to even), not by the code under test, and f_Q eps by
+// NTT products. Over the n outputs of the last digit (every source selected once; the most wrapped outputs) the phase error's
+// variance / (|f_Q|^2 gamma2(W)) in [0.97, 1.03] and |mean| < 4 standard errors (one batch per output: its N coefficients
+// share one convolution with f_Q). The first layer and middle layers of K = 4 and 8.
+inline void test_p2k_dropped(AmortizedScheme& scheme)
+{
+    printf("  [p2k] T5: the dropped term alone (noiseless keys, approximate gadgets): every output's phase error == -f_Q eps of its "
+           "candidate, exactly; its variance / (|f_Q|^2 gamma2(W)) and mean\n");
+    const uint32_t lp = static_cast<uint32_t>(l_pos);
+    struct Case { p2::LayerShape sh; size_t L; };
+    const Case cases[] = { { p2k::first_shape(), 5 }, { p2k::middle_shape(2, lp-2), 4 }, { p2k::middle_shape(3, lp-3), 4 },
+                           { p2k::middle_shape(3, 1), 5 } };
+    std::mt19937_64 gen(0x70705);
+    intel::hexl::AlignedVector64<uint64_t> acc(n*N), work(n*N);
+    std::vector<Poly> msgs;
+    random_accumulators(scheme, acc.data(), msgs, gen);
+    Poly scaled(n, q);
+    for( size_t i=0; i<n; i++ ) scaled[i] = (i%101==5) ? 0 : gen() % (2*N);
+    auto& engine = scheme.get_engine_Q();
+    std::vector<uint64_t> fh(N), coeff(N), eh(N);
+    {
+        const Poly fq = scheme.get_acc_sk();
+        engine.ComputeForward(fh.data(), fq.data(), 1, 1);
+    }
+    const double nf = p2k::fq_norm2(scheme);
+    p2k::PhaseOf phase(scheme);
+    BootContext ctx;
+    ctx.set_threads(scheme.threads());
+    ctx.sched = scheme.schedule();
+    char msg[900];
+    for( const Case& c : cases ) {
+        const p2::LayerShape& sh = c.sh;
+        const helper::Gadget g = helper::gadget_tag('A', c.L, Q);
+        const uint64_t W = g.drop, Om = approx::offset_mod(g, Q);
+        const int64_t half = int64_t(1) << (W-1);
+        // M_s - f_Q eps_s (coefficients mod Q) of every source s
+        std::vector<Poly> mfe;
+        mfe.reserve(n);
+        bool eps_range = true;
+        for( size_t s=0; s<n; s++ ) {
+            engine.ComputeInverse(coeff.data(), acc.data() + s*N, 1, 1);
+            for( size_t i=0; i<N; i++ ) {
+                const int64_t e = p2k::dropped_part(g, Q, Om, coeff[i]);
+                eps_range &= e>=-half && e<=half;
+                eh[i] = e<0 ? Q - static_cast<uint64_t>(-e) : static_cast<uint64_t>(e);
+            }
+            engine.ComputeForward(eh.data(), eh.data(), 1, 1);
+            for( size_t i=0; i<N; i++ ) eh[i] = mul_mod_u64(eh[i], fh[i], Q);
+            engine.ComputeInverse(eh.data(), eh.data(), 1, 1);
+            Poly m(N, Q);
+            const Poly& ms = msgs[s];
+            for( size_t i=0; i<N; i++ ) m[i] = ms[i]>=eh[i] ? ms[i] - eh[i] : ms[i] + Q - eh[i];
+            mfe.push_back(std::move(m));
+        }
+        const AccRing R = scheme.ring_for(g);
+        size_t mismatched = 0, outs = 0, wrapped = 0;
+        double s1 = 0, s2 = 0, b1 = 0, b2 = 0;
+        std::string err;
+        bool ran_all = true;
+        for( size_t d=0; d<sh.K; d++ ) {
+            const bool ran = p2k::runs([&] {
+                const AmortizedScheme::P2Layer key = scheme.make_p2_layer(sh, g, d, (Q+2)/4, false, false);
+                std::memcpy(work.data(), acc.data(), n*N*sizeof(uint64_t));
+                scheme.p2_layer(R, ctx, work.data(), sh, key, sh.first ? &scaled : nullptr);
+            }, err);
+            if( !ran ) { ran_all = false; break; }
+            const bool stats = d+1==sh.K;
+            for( size_t t=0; t<n; t++ ) {
+                const p2k::Candidate cd = p2k::candidate(sh, d, t);
+                const Poly pred = p2k::candidate_poly(mfe[cd.src], cd, scaled);   // the candidate's phase minus f_Q eps
+                const Poly cand = p2k::candidate_poly(msgs[cd.src], cd, scaled);
+                const std::vector<int64_t>& ph = phase(work.data() + t*N);
+                double bs = 0;
+                for( size_t i=0; i<N; i++ ) {
+                    mismatched += ph[i]!=p2k::centred(pred[i], Q) ? 1 : 0;
+                    if( !stats ) continue;
+                    int64_t x = (ph[i] - p2k::centred(cand[i], Q)) % static_cast<int64_t>(Q);
+                    if( x >  static_cast<int64_t>(Q/2) ) x -= static_cast<int64_t>(Q);
+                    if( x < -static_cast<int64_t>(Q/2) ) x += static_cast<int64_t>(Q);
+                    s1 += static_cast<double>(x);
+                    s2 += static_cast<double>(x)*static_cast<double>(x);
+                    bs += static_cast<double>(x);
+                }
+                if( stats ) {
+                    const double bm = bs/static_cast<double>(N);
+                    b1 += bm;
+                    b2 += bm*bm;
+                    outs++;
+                    wrapped += cd.wrap ? 1 : 0;
+                }
+            }
+        }
+        const double cnt = static_cast<double>(outs)*static_cast<double>(N);
+        const double mean = cnt>0 ? s1/cnt : 0, var = cnt>0 ? s2/cnt - mean*mean : 0, ratio = var/(nf*noise::gamma2(static_cast<uint32_t>(W)));
+        const double no = static_cast<double>(outs);
+        const double bvar = outs>1 ? (b2 - b1*b1/no)/(no - 1) : 0, se_mean = std::sqrt(std::max(0.0, bvar)/std::max(1.0, no));
+        const bool ok = ran_all && eps_range && mismatched==0 && outs==n && ratio>=0.97 && ratio<=1.03 && std::fabs(mean)<4*se_mean;
+        snprintf(msg, sizeof(msg), "%s, %s, %u digits x %lu outputs: phase error == -f_Q eps of the selected candidate in %s (%zu coefficients "
+                 "differ); last digit (%zu wrapped outputs): variance / (|f_Q|^2 gamma2(%lu)) = %.4f (|f_Q|^2 = %.0f), mean %.2f (4 standard "
+                 "errors over the outputs: %.2f)%s%s", p2k::shape_name(sh).c_str(), p2k::tag_name('A', c.L, g).c_str(), sh.K,
+                 static_cast<unsigned long>(n), mismatched==0 && ran_all ? "every coefficient" : "NOT every coefficient", mismatched, wrapped,
+                 static_cast<unsigned long>(W), ratio, nf, mean, 4*se_mean, eps_range ? "" : "; an eps outside [-2^(W-1), 2^(W-1)]",
+                 err.empty() ? "" : (std::string("; threw: ") += err).c_str());
+        check(ok, msg);
+    }
+}
+
+// T7b [p2k] (spec S4 4.1, 3.P item 7): one key set of a schedule (its Poly keys kept), key coefficients 0 and h - 1: every
+// layer of the schedule in order (one-hot layers by p2_layer, the tail by cmux_layer_ntt with ksk_aut) on the same random
+// accumulators through the hexl ring (layer_ring(m) without a MAC plan, HEXL's NTT) and through the scheme's ring under every
+// back end with blocks (rebind_kernels_for_test, per layer: exact K = 4 layers on S3b's blocks, at new shifts too, next to the
+// reference bodies of K = 8 and approximate layers, with that back end's NTT engine; the scheme's team): memcmp of all n x N
+// words after every layer
+inline void test_p2k_backends(AmortizedScheme& s, const char* label, const std::string& spec)
+{
+    char msg[1000];
+    const kern::Caps caps = klt::hw_caps();
+    const kern::Backend orig = s.kernel_plan().resolved;
+    s.prepare_ntt_keys();
+    const p2::Schedule& S = s.p2_schedule();
+    const auto& P = s.get_p2_layers();
+    const auto& last = s.get_p2_last();
+    const auto& ksk = s.get_ksk_aut();
+    std::mt19937_64 gen(0x7b7b0 + spec.size());
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), A(n*N), A2(n*N), B(n*N), B2(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t i=0; i<n; i++ ) scaled[i] = (i%89==7) ? 0 : gen() % (2*N);
+    const size_t coeffs[2] = { 0, hamming-1 };
+    bool ok = true;
+    size_t nruns = 0;
+    std::string bad, err, notes;
+    for( kern::Backend b : klt::block_backends(caps) ) {
+        std::string blk;
+        const bool ran = p2k::runs([&] {
+            s.rebind_kernels_for_test(b, &caps);
+            BootContext ch, cb;
+            cb.set_threads(s.threads());
+            cb.sched = s.schedule();
+            std::memcpy(A.data(), src.data(), n*N*sizeof(uint64_t));
+            std::memcpy(B.data(), src.data(), n*N*sizeof(uint64_t));
+            uint64_t* a = A.data();
+            uint64_t* a2 = A2.data();
+            uint64_t* bb = B.data();
+            uint64_t* b2 = B2.data();
+            for( size_t k : coeffs ) {
+                for( size_t m=0; m<S.layers.size(); m++ ) {
+                    const p2::LayerShape& sh = S.layers[m];
+                    const AccRing rb = s.layer_ring(m);
+                    AccRing rh = rb;
+                    rh.mac = nullptr;
+                    rh.eng = nullptr;
+                    if( sh.tail ) {
+                        s.cmux_layer_ntt(rh, ch, a, a2, lm::shape_shift(sh), last[k], ksk);
+                        std::swap(a, a2);
+                        s.cmux_layer_ntt(rb, cb, bb, b2, lm::shape_shift(sh), last[k], ksk);
+                        std::swap(bb, b2);
+                    } else {
+                        s.p2_layer(rh, ch, a, sh, P[k][m], m==0 ? &scaled : nullptr);
+                        s.p2_layer(rb, cb, bb, sh, P[k][m], m==0 ? &scaled : nullptr);
+                        if( k==0 && rb.p2_blocked(sh, *rb.g, P[k][m].k0_derived) ) {
+                            blk += blk.empty() ? "" : ",";
+                            blk += std::to_string(m);
+                        }
+                    }
+                    nruns++;
+                    if( std::memcmp(a, bb, n*N*sizeof(uint64_t))!=0 ) {
+                        ok = false;
+                        if( bad.empty() ) {
+                            char where[128];
+                            snprintf(where, sizeof(where), "; first difference: %s, key coefficient %zu, layer %zu", kern::name(b), k, m);
+                            bad = where;
+                        }
+                    }
+                }
+            }
+        }, err);
+        ok &= ran;
+        notes += notes.empty() ? "" : ", ";
+        notes += kern::name(b);
+        notes += blk.empty() ? " (no layer blocked)" : " (S3b's blocks: layers ";
+        if( !blk.empty() ) { notes += blk; notes += ")"; }
+    }
+    std::string err2;
+    ok &= p2k::runs([&] { s.rebind_kernels_for_test(orig, &caps); }, err2);
+    snprintf(msg, sizeof(msg), "T7b schedule %s %s: key coefficients 0 and h-1, %zu layers each, %zu layer runs: the hexl ring and the scheme's "
+             "ring under %s memcmp-equal after every layer%s%s%s", label, spec.empty() ? "(today's layout)" : spec.c_str(), S.layers.size(),
+             nruns, notes.c_str(), bad.c_str(), err.empty() && err2.empty() ? "" : "; threw: ", err.empty() ? err2.c_str() : err.c_str());
+    check(ok, msg);
+}
+
+// T7 (NAND part) for one schedule, then T7b on its keys
+inline void test_p2k_nand(const char* label, const std::string& spec)
+{
+    char msg[1000], note[96];
+    AmortizedScheme s;
+    p2k::keygen_schedule(s, spec);
+    std::vector<noise::LayerTerm> terms;
+    const noise::Budget b = p2k::schedule_model(s, terms);
+    const double sigma = std::sqrt(b.E_p2);
+    const double lp = std::max(noise::log2_pfail(b.E_p2, q), noise::log2_pfail(b.E_corrected, q));   // the P2 and the P0 path
+    const bool count = p2k::counts_wrong(lp, note, sizeof(note));
+    const uint64_t dq = (q+2)/4;
+    Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+    auto ct_a = s.encrypt(pt_a, dq), ct_b = s.encrypt(pt_b, dq);
+    const Poly ct = s.nand(ct_a, ct_b);
+    Poly expect(n, q);
+    for( size_t i=0; i<n; i++ ) expect[i] = (pt_a[i] + pt_b[i])<2 ? 1 : 0;
+    // the blind rotation alone (its accumulators: T7's noise band), then its finalize: the same calls as bootstrapping_p2
+    BootContext ctx;
+    ctx.set_threads(s.threads());
+    ctx.sched = s.schedule();
+    Poly c3 = ct;
+    std::vector<uint64_t> bits(n);
+    for( size_t i=0; i<n; i++ ) bits[i] = expect[i];
+    const uint64_t* acc = s.blind_rotate_p2(ctx, c3);
+    const double r_acc = p2k::acc_rms(s, acc, s.nand_offset(), bits, 2)/std::sqrt(b.blind_p2);
+    const Poly parts = s.finalize_ntt(ctx, acc, s.nand_offset());
+    Poly c2 = ct, c0 = ct;
+    Poly bs2 = s.bootstrapping_p2(c2);
+    Poly bs0 = s.bootstrapping_ntt(c0);
+    const bool same = equal(parts, bs2);
+    const Poly d2 = s.decrypt_msg(bs2, 2), d0 = s.decrypt_msg(bs0, 2);
+    size_t differ = 0;
+    for( size_t i=0; i<n; i++ ) differ += d2[i]!=d0[i] ? 1 : 0;
+    const p2k::OutNoise o = p2k::out_noise(s, bs2, expect, 2, sigma);
+    const p2::Schedule& S = s.p2_schedule();
+    snprintf(msg, sizeof(msg), "T7 NAND under schedule %s %s (%zu EncV / %zu rows per key coefficient): %zu of %lu outputs wrong, %zu differ from "
+             "the P0 path (%s); blind rotation (accumulators) rms / the schedule's bracket sqrt(blind_p2) %.0f: %.3f; bootstrapping_p2 %s "
+             "finalize_ntt(blind_rotate_p2); output error / sqrt(E_p2) %.1f (external key switch %.0f %% of E_p2): spread %.3f, mean %+.3f, "
+             "rms %.3f", label, spec.empty() ? "(today's layout)" : spec.c_str(), S.encv_per_coeff(p2k::kDeriveBuild),
+             S.rows_per_coeff(p2k::kDeriveBuild), o.wrong, static_cast<unsigned long>(n), differ, note, std::sqrt(b.blind_p2), r_acc,
+             same ? "==" : "!=", sigma, 100.0*b.E_ks/b.E_p2, o.spread, o.offset, o.rms);
+    check((!count || (o.wrong==0 && differ==0)) && same && p2k::acc_band(r_acc), msg);
+    test_p2k_backends(s, label, spec);
+}
+
+// T7 (LUT part): p = 4 with a table that is not symmetric (an accumulator that wraps must start from tv(X^-1): with tv it
+// would read another entry), then a second bootstrap of its output (bootstrapped input noise)
+inline void test_p2k_lut(const char* label, const std::string& spec)
+{
+    const uint64_t p = 4;
+    char msg[1000], note[96];
+    AmortizedScheme s;
+    s.set_message_modulus(p);
+    p2k::keygen_schedule(s, spec);
+    std::vector<noise::LayerTerm> terms;
+    const noise::Budget b = p2k::schedule_model(s, terms);
+    const double sigma = std::sqrt(b.E_p2);
+    const bool count = p2k::counts_wrong(noise::log2_pfail_lut(b, b.E_p2, q, 1.0), note, sizeof(note));
+    const auto lut1 = s.make_lut({ 1, 3, 0, 2 }), lut2 = s.make_lut({ 2, 0, 3, 1 });
+    Poly m = generate_random_message(n, q, p);
+    auto ct = s.encrypt(m, AmortizedScheme::msg_delta(q, p));
+    Poly e1(n, q), e2(n, q);
+    std::vector<uint64_t> l1(n), l2(n);
+    for( size_t i=0; i<n; i++ ) { e1[i] = lut1.table[m[i]]; e2[i] = lut2.table[e1[i]]; l1[i] = e1[i]; l2[i] = e2[i]; }
+    BootContext ctx;
+    ctx.set_threads(s.threads());
+    ctx.sched = s.schedule();
+    const double sb = std::sqrt(b.blind_p2);
+    Poly c1 = ct;
+    const double r1 = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c1, lut1), lut1.offset, l1, p)/sb;   // the blind rotations alone (T7's band)
+    Poly out1 = s.bootstrapping_p2(ct, lut1);
+    const p2k::OutNoise o1 = p2k::out_noise(s, out1, e1, p, sigma);
+    Poly c2 = out1;
+    const double r2 = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c2, lut2), lut2.offset, l2, p)/sb;
+    Poly out2 = s.bootstrapping_p2(out1, lut2);
+    const p2k::OutNoise o2 = p2k::out_noise(s, out2, e2, p, sigma);
+    snprintf(msg, sizeof(msg), "T7 p=4 lookup table {1,3,0,2} (wrapping accumulators start from tv(X^-1)) under schedule %s %s: %zu of %lu outputs "
+             "wrong (%s), blind rotation rms / sqrt(blind_p2) %.0f: %.3f, output error / sqrt(E_p2) %.1f: spread %.3f, mean %+.3f, rms %.3f; a "
+             "second bootstrap of the output with {2,0,3,1}: %zu wrong, blind rotation %.3f, output spread %.3f, mean %+.3f, rms %.3f", label,
+             spec.empty() ? "(today's layout)" : spec.c_str(), o1.wrong, static_cast<unsigned long>(n), note, sb, r1, sigma, o1.spread,
+             o1.offset, o1.rms, o2.wrong, r2, o2.spread, o2.offset, o2.rms);
+    check((!count || (o1.wrong==0 && o2.wrong==0)) && p2k::acc_band(r1) && p2k::acc_band(r2), msg);
+}
+
+// T7 (two keys): NAND under the dense key F, the blind rotation under f_s (its P2 keys follow the schedule)
+inline void test_p2k_two_key(const char* label, const std::string& spec)
+{
+    const double sigma_e = 40.0;
+    char msg[900], note[96];
+    AmortizedScheme s;
+    s.set_two_key(true);
+    p2k::keygen_schedule(s, spec, sigma_e);
+    std::vector<noise::LayerTerm> terms;
+    noise::Budget b = p2k::schedule_model(s, terms);
+    b.V_2k = noise::two_key_variance(n, sigma_e, q);
+    const double sigma = std::sqrt(b.E_p2);
+    const bool count = p2k::counts_wrong(noise::log2_pfail_nand(b, b.E_p2, q), note, sizeof(note));
+    const uint64_t dq = (q+2)/4;
+    Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+    auto ct_a = s.encrypt(pt_a, dq), ct_b = s.encrypt(pt_b, dq);
+    Poly ct = s.nand(ct_a, ct_b);
+    Poly expect(n, q);
+    for( size_t i=0; i<n; i++ ) expect[i] = (pt_a[i] + pt_b[i])<2 ? 1 : 0;
+    BootContext ctx;
+    ctx.set_threads(s.threads());
+    ctx.sched = s.schedule();
+    std::vector<uint64_t> bits(n);
+    for( size_t i=0; i<n; i++ ) bits[i] = expect[i];
+    Poly c1 = ct;
+    const double r_acc = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c1), s.nand_offset(), bits, 2)/std::sqrt(b.blind_p2);   // under f_s
+    Poly bs = s.bootstrapping_p2(ct);
+    const p2k::OutNoise o = p2k::out_noise(s, bs, expect, 2, sigma);
+    snprintf(msg, sizeof(msg), "T7 two-key P2 NAND (sigma_e = %.0f) under schedule %s %s: %zu of %lu outputs wrong (%s), blind rotation rms / "
+             "sqrt(blind_p2) %.0f: %.3f, output error / sqrt(E_p2) %.1f: spread %.3f, mean %+.3f, rms %.3f", sigma_e, label,
+             spec.empty() ? "(today's layout)" : spec.c_str(), o.wrong, static_cast<unsigned long>(n), note, std::sqrt(b.blind_p2), r_acc,
+             sigma, o.spread, o.offset, o.rms);
+    check((!count || o.wrong==0) && p2k::acc_band(r_acc), msg);
+}
+
+// T7 [p2k] (spec S4 4.1): end to end under the schedules of test_schedules(l_pos): NAND under (a), (b) and (c) decrypts to
+// NAND and to the P0 path's bits (bootstrapping_ntt of the same keys); a p = 4 lookup table that is not symmetric under (a)
+// and a second bootstrap of its output; two-key P2 NAND under (a); in P2_DERIVE_K0 builds every part with (d) and today's
+// layout instead (a skip line for (a)-(c)). "0 wrong" where the model's n p_fail < 2^-10 (otherwise the line says it is not
+// checked and names the value). The noise band [0.8, 1.15] applies to the blind rotation of every bootstrap: the rms of its
+// accumulators' extracted values (p2k::acc_rms) / the schedule's bracket sqrt(blind_p2), which is what a schedule changes.
+// The output error / sqrt(E_p2) (spread around the mean, mean, rms) is printed, not checked: E_p2 adds the modulus switch
+// and the external key switch at q, which no schedule changes and which dominates it where Q is large (95 % of E_p2 at the
+// U32 edge Q = 203,274,241 [Mod]), and one key's key switch carries an offset structure the model leaves out ([lut]'s note
+// above; at the U32 edge one NAND key set of five gave an output spread of 1.170, rms 1.193 [M]). T7b runs on each NAND
+// key set.
+inline void test_p2k_end_to_end()
+{
+    printf("  [p2k] T7/T7b: bootstraps under test_schedules(l_pos) (NAND vs the P0 path, a p = 4 table with a wrap start and a "
+           "chained bootstrap, two keys); each NAND key set's layers under hexl and every back end\n");
+    const TestSchedules* ts = test_schedules(l_pos);
+    if( !ts ) { p2k::no_schedules("T7 and T7b"); return; }
+    std::vector<std::pair<std::string, std::string>> nand, one;
+    if( p2k::kDeriveBuild ) {
+        printf("    skip: schedules (a) %s, (b) %s, (c) %s: a P2_DERIVE_K0 build takes exact 2-bit schedules only (set_p2_schedule "
+               "refuses approximate and 3-bit layers): (d) %s and today's layout instead\n", ts->a, ts->b, ts->c, ts->d);
+        nand = { { "(d)", ts->d }, { "today", "" } };
+        one = nand;
+    } else {
+        nand = { { "(a)", ts->a }, { "(b)", ts->b }, { "(c)", ts->c } };
+        one = { { "(a)", ts->a } };
+    }
+    for( const auto& [label, spec] : nand ) test_p2k_nand(label.c_str(), spec);
+    for( const auto& [label, spec] : one ) test_p2k_lut(label.c_str(), spec);
+    for( const auto& [label, spec] : one ) test_p2k_two_key(label.c_str(), spec);
+}
+
+namespace p2k {
+
+// T8's constants: /home/user/r4_notes/S4a/t8_constants.py on scripts/noise_model.py (%.17g; python.md section 11)
+struct T8Layer { uint32_t k; double units, gsum; uint32_t drop; };
+struct T8Case {
+    size_t n; uint64_t q, Q, h; size_t lpos; uint64_t p, q_ks, ks_B, ks_l, ks_drop;   // q_ks 0: the key switch at q
+    const char* spec; const char* text; bool derived; std::vector<T8Layer> layers; bool tail;
+    double E_layers, E_dropped, blind_p2, E_p2, log2_pfail;
+    size_t encv, rows; uint64_t bsk, transforms, macs;
+};
+
+inline const std::vector<T8Case>& t8_cases()
+{
+    static const std::vector<T8Case> cases = {
+        { 2048, 946177, 25417729, 46, 7, 2, 0, 4, 7, 6, "2/A5,3/A4,3/A5", "2/A5,3/A4,3/A5", false, {{2, 4.0, 342.0, 5}, {3, 8.0, 1024.5, 7}, {3, 8.0, 342.0, 5}}, false,
+          5214106647.0, 579073047.0, 5214108695.0, 21039668.469002567, -123.91524007352984,
+          36, 129, 48611328, 644, 3496 },
+        { 2048, 946177, 25417729, 46, 7, 4, 0, 4, 7, 6, "2/A5,3/A4,3/A5", "2/A5,3/A4,3/A5", false, {{2, 4.0, 342.0, 5}, {3, 8.0, 1024.5, 7}, {3, 8.0, 342.0, 5}}, false,
+          6951113751.0, 2316080151.0, 6951121943.0, 31859843.181235053, -80.90549591049664,
+          36, 129, 48611328, 644, 3496 },
+        { 2048, 946177, 25417729, 46, 7, 4, 67043329, 64, 3, 8, "2/A5,3/A4,3/A5", "2/A5,3/A4,3/A5", false, {{2, 4.0, 342.0, 5}, {3, 8.0, 1024.5, 7}, {3, 8.0, 342.0, 5}}, false,
+          6951113751.0, 2316080151.0, 6951121943.0, 9881911.4131829068, -240.26131182157727,
+          36, 129, 48611328, 644, 3496 },
+        { 2048, 946177, 25417729, 46, 7, 2, 0, 4, 7, 6, "2,3,2,1", "2/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          15310684160.0, 0.0, 15330265088.0, 35057693.092291035, -75.612764976979363,
+          29, 116, 43712512, 736, 3312 },
+        { 2048, 946177, 25417729, 46, 7, 4, 0, 4, 7, 6, "2,3,2,1", "2/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          15310684160.0, 0.0, 15330271232.0, 43470885.606072351, -60.452721162145622,
+          29, 116, 43712512, 736, 3312 },
+        { 2048, 946177, 25417729, 46, 7, 4, 67043329, 64, 3, 8, "2,3,2,1", "2/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          15310684160.0, 0.0, 15330271232.0, 21492953.838020202, -117.04568516953573,
+          29, 116, 43712512, 736, 3312 },
+        { 2048, 946177, 25417729, 46, 7, 2, 0, 4, 7, 6, "", "2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          14410055680.0, 0.0, 14410057728.0, 33782555.685366683, -78.354879150325814,
+          27, 108, 40697856, 736, 3128 },
+        { 2048, 946177, 25417729, 46, 7, 4, 0, 4, 7, 6, "", "2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          14410055680.0, 0.0, 14410063872.0, 42195748.199147999, -62.161795351840333,
+          27, 108, 40697856, 736, 3128 },
+        { 2048, 946177, 25417729, 46, 7, 4, 67043329, 64, 3, 8, "", "2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          14410055680.0, 0.0, 14410063872.0, 20217816.431095846, -123.94125652668666,
+          27, 108, 40697856, 736, 3128 },
+        { 2048, 946177, 25417729, 46, 7, 4, 0, 4, 7, 6, "", "2/E4,2/E4,2/E4,2/E4", true, {{2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}}, false,
+          21615083520.0, 0.0, 21615091712.0, 52179802.78953445, -50.966994847680532,
+          23, 92, 34668544, 736, 2392 },
+        { 4096, 1892353, 25417729, 32, 9, 2, 0, 4, 8, 5, "2/A4,3/A4,3/A4,2/A4", "2/A4,3/A4,3/A4,2/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {2, 4.0, 1024.5, 7}}, false,
+          7877601984.0, 1432005312.0, 7877604032.0, 69537212.938046053, -149.26394207149031,
+          43, 129, 33816576, 512, 2432 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 0, 4, 8, 5, "2/A4,3/A4,3/A4,2/A4", "2/A4,3/A4,3/A4,2/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {2, 4.0, 1024.5, 7}}, false,
+          12173093568.0, 5727496896.0, 12173101760.0, 95468113.885350659, -107.14830389325937,
+          43, 129, 33816576, 512, 2432 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 133857281, 256, 2, 11, "2/A4,3/A4,3/A4,2/A4", "2/A4,3/A4,3/A4,2/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {2, 4.0, 1024.5, 7}}, false,
+          12173093568.0, 5727496896.0, 12173101760.0, 74340678.296811268, -135.78837694876881,
+          43, 129, 33816576, 512, 2432 },
+        { 4096, 1892353, 25417729, 32, 9, 2, 0, 4, 8, 5, "2,3,2,2,1", "2/E4,3/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          13157007360.0, 0.0, 13176588288.0, 98908531.603576079, -105.9231637066885,
+          36, 144, 37748736, 640, 2816 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 0, 4, 8, 5, "2,3,2,2,1", "2/E4,3/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          13157007360.0, 0.0, 13176594432.0, 101030293.65866536, -101.55078680654759,
+          36, 144, 37748736, 640, 2816 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 133857281, 256, 2, 11, "2,3,2,2,1", "2/E4,3/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          13157007360.0, 0.0, 13176594432.0, 79902858.070125967, -126.82459109080439,
+          36, 144, 37748736, 640, 2816 },
+        { 4096, 1892353, 25417729, 32, 9, 2, 0, 4, 8, 5, "", "2/E4,2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          12530483200.0, 0.0, 12530485248.0, 95327298.415891051, -109.78190139772865,
+          34, 136, 35651584, 640, 2688 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 0, 4, 8, 5, "", "2/E4,2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          12530483200.0, 0.0, 12530491392.0, 97449060.470980316, -105.08343172839494,
+          34, 136, 35651584, 640, 2688 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 133857281, 256, 2, 11, "", "2/E4,2/E4,2/E4,2/E4,2/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}}, false,
+          12530483200.0, 0.0, 12530491392.0, 76321624.882440925, -132.45090718313227,
+          34, 136, 35651584, 640, 2688 },
+        { 4096, 1892353, 25417729, 32, 9, 4, 0, 4, 8, 5, "", "2/E4,2/E4,2/E4,2/E4,2/E4", true, {{2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}}, false,
+          18795724800.0, 0.0, 18795732992.0, 132176170.1697443, -78.737707396564147,
+          29, 116, 30408704, 640, 2048 },
+        { 8192, 5767169, 25417729, 26, 10, 2, 0, 16, 4, 7, "2/A4,3/A4,3/A4,3/A4", "2/A4,3/A4,3/A4,3/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}}, false,
+          7273392828.0, 1163504316.0, 7273394876.0, 746349006.94714952, -129.62543989871293,
+          51, 153, 32587776, 416, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 0, 16, 4, 7, "2/A4,3/A4,3/A4,3/A4", "2/A4,3/A4,3/A4,3/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}}, false,
+          10763479740.0, 4653591228.0, 10763487932.0, 959603519.3852458, -99.811009776577549,
+          51, 153, 32587776, 416, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 133857281, 256, 2, 11, "2/A4,3/A4,3/A4,3/A4", "2/A4,3/A4,3/A4,3/A4", false, {{2, 4.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}, {3, 8.0, 1024.5, 7}}, false,
+          10763479740.0, 4653591228.0, 10763487932.0, 660425943.19385791, -142.43412189693868,
+          51, 153, 32587776, 416, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 2, 0, 16, 4, 7, "2,3,3,2,1", "2/E4,3/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          12726272000.0, 0.0, 12745852928.0, 1028079793.2707512, -94.986835693645162,
+          44, 176, 37486592, 520, 2704 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 0, 16, 4, 7, "2,3,3,2,1", "2/E4,3/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          12726272000.0, 0.0, 12745859072.0, 1061659117.5735781, -90.664079403309501,
+          44, 176, 37486592, 520, 2704 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 133857281, 256, 2, 11, "2,3,3,2,1", "2/E4,3/E4,3/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {3, 8.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          12726272000.0, 0.0, 12745859072.0, 762481541.38219011, -124.22972073205443,
+          44, 176, 37486592, 520, 2704 },
+        { 8192, 5767169, 25417729, 26, 10, 2, 0, 16, 4, 7, "", "2/E4,2/E4,2/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          10690068480.0, 0.0, 10709649408.0, 923252819.1115191, -105.41358009970348,
+          35, 140, 29818880, 624, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 0, 16, 4, 7, "", "2/E4,2/E4,2/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          10690068480.0, 0.0, 10709655552.0, 956832143.41434598, -100.08602890789996,
+          35, 140, 29818880, 624, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 133857281, 256, 2, 11, "", "2/E4,2/E4,2/E4,2/E4,2/E4,1/E4", false, {{2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {2, 4.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          10690068480.0, 0.0, 10709655552.0, 657654567.22295797, -143.00504922332451,
+          35, 140, 29818880, 624, 2288 },
+        { 8192, 5767169, 25417729, 26, 10, 4, 0, 16, 4, 7, "", "2/E4,2/E4,2/E4,2/E4,2/E4,1/E4", true, {{2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {2, 6.0, 2390.0, 0}, {1, 1.0, 2390.0, 0}}, true,
+          15780577280.0, 0.0, 15800164352.0, 1218899578.8124263, -79.516898641261818,
+          30, 120, 25559040, 624, 1768 },
+    };
+    return cases;
+}
+
+}  // namespace p2k
+
+// T8 [p2k] (spec S4 4.1): the C++ model against noise_model.py: noise::budget() with explicit inputs (n = 2048 / 4096 / 8192
+// VAR8 sets: q, h, l_pos, N = 1024, Q = 25,417,729, s2 = 8, gadget_Q = aut gadget = {7,6,6,6}, the external key switch's
+// gadget, all built here; three schedules each: the Stack A schedule of test_schedules (a), an exact mixed schedule with a
+// tail (c), today's layout; the key switch at q (p = 2 and 4) and raised (p = 4); today's layout with K_0 derived) against
+// the Python role's constants: the per-layer terms Schedule::parse gives (k, units, gamma2 sum, dropped bits) exactly;
+// E_layers, E_dropped, the bracket, E_p2 and log2 p_fail within 1e-9 relative; EncV and rows per key coefficient, the BSK
+// (h rows N 8 bytes), transforms (h sum_m (1 + g_m.fwd())) and MACs (the C++ profile's convention: K' R per source and
+// layer, K monomial products in the first layer) per message exactly. Independent of the build's parameters.
+inline void test_p2k_model()
+{
+    printf("  [p2k] T8: noise::budget() with explicit inputs == noise_model.py's constants (n = 2048 / 4096 / 8192 VAR8, three schedules, "
+           "KS at q and raised, K_0 derived): 1e-9; EncV, rows, BSK, transforms, MACs exact\n");
+    const uint64_t QV = 25417729;
+    const helper::Gadget gQ = helper::init_gadget_widths({ 7, 6, 6, 6 }, QV), gAut = gQ;
+    char msg[900];
+    for( size_t nn : { size_t(2048), size_t(4096), size_t(8192) } ) {
+        size_t cnt = 0;
+        bool ok = true;
+        double worst = 0;
+        std::string bad;
+        for( const p2k::T8Case& c : p2k::t8_cases() ) {
+            if( c.n!=nn ) continue;
+            cnt++;
+            const char* what = nullptr;
+            std::string err;
+            const bool ran = p2k::runs([&] {
+                const helper::Gadget gq = helper::init_gadget(c.ks_B, c.q_ks ? c.q_ks : c.q, c.ks_drop);
+                const p2::Schedule S = p2::Schedule::parse(c.spec, c.Q, c.lpos, gQ, 0);
+                std::vector<noise::LayerTerm> terms;
+                uint64_t tr = 0, macs = 0;
+                for( const p2::LayerShape& l : S.layers ) {
+                    const helper::Gadget& g = S.gadgets.at(l.gadget);
+                    const bool der = c.derived && !l.tail && l.K==4 && g.kind==helper::Gadget::EXACT && g.drop==0;
+                    noise::LayerTerm t;
+                    t.k = l.k;
+                    t.units = noise::layer_units(l.k, der);
+                    t.gsum = noise::gadget_gamma2_sum(g);
+                    t.drop = static_cast<uint32_t>(g.drop);
+                    terms.push_back(t);
+                    tr += 1 + g.fwd();
+                    macs += (l.K - (der ? 1 : 0))*g.rows() + (l.first ? l.K : 0);
+                }
+                bool lay = gq.L==c.ks_l && terms.size()==c.layers.size() && S.has_tail()==c.tail;
+                for( size_t i=0; lay && i<terms.size(); i++ ) {
+                    lay &= terms[i].k==c.layers[i].k && terms[i].units==c.layers[i].units && terms[i].gsum==c.layers[i].gsum
+                        && terms[i].drop==c.layers[i].drop;
+                }
+                if( !lay ) { what = "the layer terms or the key-switch gadget"; return; }
+                noise::ModelInputs in;
+                in.n = c.n;  in.q = c.q;  in.N = 1024;  in.Q = c.Q;  in.h = c.h;  in.lpos = c.lpos;
+                in.gQ = &gQ;  in.gAut = &gAut;  in.gq = &gq;
+                in.s2 = 8.0;  in.v = 0.5;  in.sigma2 = 0.5;  in.p_msg = c.p;  in.q_ks = c.q_ks;  in.vF = 0.5;
+                in.layers = &terms;
+                in.layers_tail = S.has_tail();
+                const noise::Budget b = noise::budget(in);
+                const double lp = c.p>2 ? noise::log2_pfail_lut(b, b.E_p2, c.q, 1.0) : noise::log2_pfail(b.E_p2, c.q);
+                auto rel = [&](double x, double ref) { const double r = ref!=0 ? std::fabs(x - ref)/std::fabs(ref) : std::fabs(x); worst = std::max(worst, r); return r<=1e-9; };
+                if( !(rel(b.E_layers, c.E_layers) && rel(b.E_dropped, c.E_dropped) && rel(b.blind_p2, c.blind_p2) && rel(b.E_p2, c.E_p2)
+                      && rel(lp, c.log2_pfail)) ) {
+                    what = "the model values";
+                    return;
+                }
+                const size_t encv = S.encv_per_coeff(c.derived), rows = S.rows_per_coeff(c.derived);
+                if( encv!=c.encv || rows!=c.rows || c.h*rows*1024*8!=c.bsk || c.h*tr!=c.transforms || c.h*macs!=c.macs ) what = "the counts";
+            }, err);
+            if( !ran ) what = "an exception";
+            if( what ) {
+                ok = false;
+                if( bad.empty() ) {
+                    bad = "; first difference: ";
+                    bad += c.text;
+                    bad += c.derived ? " (K_0 derived)" : "";
+                    char b[64];
+                    snprintf(b, sizeof(b), " p=%lu%s: ", static_cast<unsigned long>(c.p), c.q_ks ? " raised" : "");
+                    bad += b;
+                    bad += what;
+                    if( !err.empty() ) { bad += " ("; bad += err; bad += ")"; }
+                }
+            }
+        }
+        snprintf(msg, sizeof(msg), "n=%zu: %zu cases (Stack A, exact mixed with a tail, today's layout; KS at q p = 2 / 4, raised p = 4; K_0 "
+                 "derived): layer terms, EncV, rows, BSK, transforms, MACs exact, E_layers, E_dropped, bracket, E_p2, log2 p_fail within 1e-9 "
+                 "(largest relative difference %.2e)%s", nn, cnt, worst, bad.c_str());
+        check(ok && cnt==10, msg);
+    }
+}
+
+// T11 [p2k] (spec S4 4.1): the Stack A shapes as pieces and teams (R4-5's rules for layers of any K): every one-hot layer of
+// the build's schedules (a) and (b) of test_schedules(l_pos) that is no exact K = 4 layer, and a middle K = 4 approximate
+// layer (so: the first layer approximate; middle K = 8 exact and approximate; middle K = 4 approximate), on random
+// accumulators and keys (K_0 stored) at ring_for(g) of the shared scheme: simulated owners P = 1, 3, 7, 64, n/A, forward and
+// reversed, fresh and on stale rows (fresh_then_stale), and real teams T = 2, 3, 4 in OpenMP builds: memcmp-equal to the same
+// body with one owner and to lm::layer_k. Then an exact K = 4 middle layer at a shift today's layouts never use (b = 4: w =
+// 16; today's middle layers sit at odd b) through the shared scheme's ring under every back end with blocks (S3b's blocks at
+// that shift) against the hexl ring and lm::layer_k, K_0 stored and derived, with the same pieces and teams.
+inline void test_p2k_pieces(AmortizedScheme& scheme)
+{
+    printf("  [p2k] T11: the Stack A shapes as pieces (P = 1, 3, 7, 64, n/A, both orders, fresh and stale) and real teams == one owner == "
+           "lm::layer_k; an exact K = 4 layer at b = 4 on S3b's blocks of every back end == the hexl ring\n");
+    char msg[1100];
+    struct ShapeCase { p2::LayerShape sh; helper::Gadget g; std::string label; };
+    std::vector<ShapeCase> shapes;
+    auto add = [&](p2::LayerShape sh, const helper::Gadget& g, const std::string& label) {
+        sh.gadget = 0;
+        const bool exact4 = sh.K==4 && g.kind==helper::Gadget::EXACT;
+        for( const auto& c : shapes ) {
+            if( c.sh.first==sh.first && c.sh.K==sh.K && c.sh.bit_offset==sh.bit_offset && approx::same_gadget(c.g, g) ) return;
+        }
+        if( !exact4 ) shapes.push_back({ sh, g, label });
+    };
+    const TestSchedules* ts = test_schedules(l_pos);
+    if( ts ) {
+        for( const char* spec : { ts->a, ts->b } ) {
+            const p2::Schedule S = p2::Schedule::parse(spec, Q, l_pos, scheme.gadget_Q, 0);
+            for( size_t m=0; m<S.layers.size(); m++ ) {
+                if( S.layers[m].tail ) continue;
+                char lb[96];
+                snprintf(lb, sizeof(lb), "%s layer %zu", spec, m);
+                add(S.layers[m], S.gadgets[S.layers[m].gadget], lb);
+            }
+        }
+    } else {
+        p2k::no_schedules("T11's schedule layers (the fixed Stack A shapes below run)");
+        add(p2k::first_shape(), helper::gadget_tag('A', 4, Q), "first A4");
+        add(p2k::middle_shape(3, 1), helper::gadget_tag('E', 4, Q), "middle K = 8 E4 at b = 1");
+        add(p2k::middle_shape(3, 1), helper::gadget_tag('A', 4, Q), "middle K = 8 A4 at b = 1");
+    }
+    bool k4a = false;
+    for( const auto& c : shapes ) k4a |= !c.sh.first && c.sh.K==4;
+    if( !k4a ) add(p2k::middle_shape(2, 1), helper::gadget_tag('A', 4, Q), "middle K = 4 A4 at b = 1");
+
+    std::mt19937_64 gen(0x70711);
+    intel::hexl::AlignedVector64<uint64_t> src(n*N), ref(n*N), work(n*N);
+    for( auto& x : src ) x = gen() % Q;
+    Poly scaled(n, q);
+    for( size_t s=0; s<n; s++ ) scaled[s] = (s%83==2) ? 0 : gen() % (2*N);
+    for( const ShapeCase& c : shapes ) {
+        const p2::LayerShape& sh = c.sh;
+        const AccRing R = scheme.ring_for(c.g);
+        const bool der = p2k::derived_for(sh, c.g);
+        const AmortizedScheme::P2Layer key = random_p2_layer(sh, c.g.rows(), der, gen, &R);
+        const Poly* sc = sh.first ? &scaled : nullptr;
+        lm::layer_k(R, src.data(), ref.data(), sh, key, sc);
+        const size_t M = n/lm::shape_shift(sh), A = par::layer_align(AmortizedScheme::kBlockS, sh.K, M);
+        const std::vector<ThreadCase> cases = thread_cases({ 1, 3, 7, 64, static_cast<int>(n/A) }, 7, static_cast<int>(n/A));
+        std::string bad, err;
+        bool one = false, ok = true;
+        size_t most = 0;
+        int largest = 0;
+        ok &= p2k::runs([&] {
+            BootContext c1;
+            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+            scheme.p2_layer(R, c1, work.data(), sh, key, sc);
+            one = std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+        }, err);
+        ok &= one;
+        for( const auto& tc : cases ) {
+            BootContext ctx;
+            apply_case(ctx, tc);
+            const char* wrong = nullptr;
+            const bool ran = p2k::runs([&] {
+                wrong = fresh_then_stale(ctx, [&](bool) {
+                    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                    scheme.p2_layer(R, ctx, work.data(), sh, key, sc);
+                    return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                });
+            }, err);
+            if( (!ran || wrong) && bad.empty() ) {
+                bad = "; first difference: ";
+                bad += case_name(tc);
+                bad += ", ";
+                bad += ran ? wrong : "threw";
+            }
+            ok &= ran && !wrong;
+            if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+            largest = std::max(largest, ctx.last_team);
+        }
+        snprintf(msg, sizeof(msg), "%s: %s, %s, K_0 %s: one owner %s lm::layer_k; P = 1, 3, 7, 64, %zu owners (A = %zu), forward and reversed, "
+                 "fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to it%s%s%s", c.label.c_str(), p2k::shape_name(sh).c_str(),
+                 helper::gadget_str(c.g).c_str(), der ? "derived" : "stored", one ? "==" : "!=", n/A, A, most, real_teams_note(largest).c_str(),
+                 bad.c_str(), err.empty() ? "" : "; threw: ", err.c_str());
+        check(ok, msg);
+    }
+
+    // an exact K = 4 middle layer at b = 4 (w = 16) on S3b's blocks of every back end against the hexl ring
+    {
+        const kern::Caps caps = klt::hw_caps();
+        auto rings = klt::backend_rings(scheme, caps);
+        const AccRing ref_ring = klt::reference_ring(scheme);
+        const p2::LayerShape sh = p2k::middle_shape(2, 4);
+        const size_t M = n/lm::shape_shift(sh), A = par::layer_align(AmortizedScheme::kBlockS, sh.K, M);
+        const std::vector<ThreadCase> cases = thread_cases({ 1, 3, 7, 64, static_cast<int>(n/A) }, 7, static_cast<int>(n/A));
+        for( int derived=0; derived<2; derived++ ) {
+            const AmortizedScheme::P2Layer key = random_p2_layer(1, scheme.gadget_Q.L, derived==1, gen);   // panels packed
+            intel::hexl::AlignedVector64<uint64_t> model(n*N);
+            lm::layer_k(ref_ring, src.data(), model.data(), sh, key, nullptr);
+            std::string bad, err, notes;
+            bool ok = true;
+            int largest = 0;
+            size_t most = 0;
+            ok &= p2k::runs([&] {
+                BootContext c1;
+                std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+                scheme.p2_layer(ref_ring, c1, ref.data(), sh, key, nullptr);
+            }, err);
+            const bool ref_model = std::memcmp(ref.data(), model.data(), n*N*sizeof(uint64_t))==0;
+            ok &= ref_model;
+            size_t blocked = 0;
+            for( const auto& r : rings ) {
+                const kern::MacStep* st = r->ring.p2_blocked(sh, *r->ring.g, derived==1);
+                blocked += st ? 1 : 0;
+                notes += notes.empty() ? "" : ", ";
+                notes += kern::name(r->b);
+                notes += " ";
+                if( st ) { notes += kern::name(st->set->arith); notes += "/"; notes += kern::name(st->fwd); }
+                else notes += "reference body";
+                for( const auto& tc : cases ) {
+                    BootContext ctx;
+                    apply_case(ctx, tc);
+                    const char* wrong = nullptr;
+                    const bool ran = p2k::runs([&] {
+                        wrong = fresh_then_stale(ctx, [&](bool) {
+                            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                            scheme.p2_layer(r->ring, ctx, work.data(), sh, key, nullptr);
+                            return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                        });
+                    }, err);
+                    if( (!ran || wrong) && bad.empty() ) {
+                        bad = "; first difference: ";
+                        bad += r->label;
+                        bad += ", ";
+                        bad += case_name(tc);
+                        bad += ", ";
+                        bad += ran ? wrong : "threw";
+                    }
+                    ok &= ran && !wrong;
+                    if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                    largest = std::max(largest, ctx.last_team);
+                }
+            }
+            snprintf(msg, sizeof(msg), "exact K = 4 at a new shift, %s, %s, K_0 %s: the hexl ring %s lm::layer_k; under %s: P = 1, 3, 7, 64, %zu "
+                     "owners, forward and reversed, fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to the hexl ring%s%s%s",
+                     p2k::shape_name(sh).c_str(), helper::gadget_str(scheme.gadget_Q).c_str(), derived ? "derived" : "stored",
+                     ref_model ? "==" : "!=", notes.c_str(), n/A, most, real_teams_note(largest).c_str(), bad.c_str(),
+                     err.empty() ? "" : "; threw: ", err.c_str());
+            check(ok && blocked>0, msg);
+        }
+    }
+}
+
 // Test groups, by the tag each prints. NTRU_TESTS=<tag>[,<tag>...] (case-insensitive) runs only
 // those groups; without it every group runs.
 inline int run_all()
@@ -5152,7 +6519,8 @@ inline int run_all()
         { "p4b-bounds", [&]{ test_p4b_bounds(scheme); } },
         { "seed",   [&]{ test_seed(); }, seed_skip },
         { "approx", [&]{ test_approx_decomposition(scheme); test_approx_ep(scheme); } },   // R4-3, after the existing groups (their key draws stay)
-        { "p2k",    [&]{ test_p2k_default(); test_p2k_rejections(scheme); } },             // R4-3: P2 schedules (T6, T9; phase 2 adds the rest)
+        { "p2k",    [&]{ test_p2k_single_layer(scheme); test_p2k_small_m(scheme); test_p2k_dropped(scheme); test_p2k_default();
+                         test_p2k_end_to_end(); test_p2k_model(); test_p2k_rejections(scheme); test_p2k_pieces(scheme); } },   // R4-3: P2 schedules (T3-T9, T11)
     };
 
     auto lower = [](std::string t) {
