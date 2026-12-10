@@ -5321,6 +5321,29 @@ R4_4B_4C = {
     (8192, 1): ("2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "-107.65", "185.20", "0.678", "0.891", "2.071")}
 
 
+# R4-4 part two C++ cross-check values (spec S5b 5.5 item 11): BITID lines (%.17g) model.sigma, two_key.sigma_e,
+# two_key.log2_pfail_sigma1, model.E_layers and model.E_dropped (and two_key.sigma_min where the row has a floor) of the
+# three bitid.sh rows of R4-4 part two, BOOTSTRAP (the model does not depend on the keys), from the S5b validator's
+# record of 9cd9aa4 (pre-V5: S6 updates them with V5), with the eval flags that mirror each row's CMake line
+R4_4B_CPP_CHECKS = {
+    "2048_lut3_B": ("CONFIG_AMORTIZED_2048",
+                    ("-D", "ACC_PARAM_VAR64", "--p2", "--msg-bits", "3", "--two-key", "--p-fail-claim", "-100",
+                     "--ks-qbits", "26", "--Bq", "64", "--drop", "8", "--schedule", "2/A5,3/A4,3/A4"),
+                    dict(sigma=2293.9421944075448, sigma_e=4.9959388298986394, log2_pfail_sigma1=-107.40045096985837,
+                         E_layers=226415880215.0, E_dropped=18525202455.0)),
+    "2048_lut4_B": ("CONFIG_AMORTIZED_2048",
+                    ("-D", "ACC_PARAM_VAR64", "--p2", "--msg-bits", "4", "--two-key", "--p-fail-claim", "-94",
+                     "--ks-qbits", "26", "--Bq", "32", "--drop", "6", "--schedule", "2/E5,3/A6,3/A6"),
+                    dict(sigma=906.56056403038122, sigma_e=2.2537634686484145, log2_pfail_sigma1=-99.18408667390581,
+                         E_layers=32986373818.0, E_dropped=4124057274.0)),
+    "8192_4c_13": ("CONFIG_AMORTIZED_8192",
+                   ("-D", "ACC_PARAM_VAR8", "-D", "HAMMING_OVERRIDE=23", "-D", "LPOS_OVERRIDE=10", "--p2", "--two-key",
+                    "--qsigma-bits", "15", "--p-fail-claim", "-100", "--ks-qbits", "27", "--schedule", "2/A4,3/A4,3/A4,3/A4"),
+                   dict(sigma=20532.898236524139, sigma_e=185.19507659382987, log2_pfail_sigma1=-226.7492611159399,
+                        E_layers=6434155194.0, E_dropped=1029253818.0, sigma_min=176.00003051757812)),
+}
+
+
 def selftest_r4_4b(expect) -> None:
     """R4-4 part two checks of selftest (spec S5b 5.5), with the frozen design-era costs (SELFTEST_DESIGN_COSTS):
     lutpresets against plan 7.2-7.3 (Phase B and A), design_presets 2.3 / 2.5 at DP's fit prime (C20), the other
@@ -5557,6 +5580,23 @@ def selftest_r4_4b(expect) -> None:
                     "schedule's bit sum, a malformed schedule, no set with the dropped width, ACC_DROP_BITS range; --acc-q "
                     "with --Q, for another s2, not prime; the floor without --two-key, with --sigma-floor, out of 8..22"
            + (f" (not refused as expected: {bad})" if bad else ""))
+    # item 11: the C++ BITID of the three bitid.sh rows of R4-4 part two against eval with the same flags (the counterpart
+    # of C++ two_key.log2_pfail_sigma1 is eval's p_fail at sigma_e = 1, in sums of kappa outputs for a LUT)
+    for row, (config, flags, c) in R4_4B_CPP_CHECKS.items():
+        try:
+            a = build_parser().parse_args(["eval", "--param-h", str(_param_h_path), "--config", config, *flags])
+            p = params_from_args(a)
+            r = noise(p, "p2", odd_ksaut=a.p2_odd_ksaut, k0_derived=a.p2_k0_derived)
+            f = replace(r, V_2k=two_key_variance(p.n, p.q, 1.0))
+            got = dict(sigma=r.sigma, sigma_e=p.tk_sigma,
+                       log2_pfail_sigma1=f.log2_pfail_lut(eval_kappa(a, p)) if p.msg_bits > 1 else f.log2_pfail,
+                       E_layers=r.E_layers, E_dropped=r.E_dropped,
+                       sigma_min=two_key_sigma_floor(p.q, eval_qsigma_bits(a)))
+            worst, detail = max(abs(got[k] - v) / abs(v) for k, v in c.items()), ""
+        except (OSError, ValueError, KeyError, IndexError, SystemExit) as e:   # SystemExit: argparse refused a flag
+            worst, detail = math.inf, f" ({e!r})"
+        expect(worst < 1e-9, f"R4-4 part two bitid row {row}: eval --config {config} {' '.join(flags)} gives the C++ BITID "
+                             + ", ".join(c) + f" (max rel. diff {worst:.1e}, < 1e-9)" + detail)
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
