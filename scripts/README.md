@@ -263,10 +263,9 @@ python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 
 | `c_fixed` | 每個 message 在各層之外的時間（最後的 inverse、modulus switch、轉換、迴圈），不含 external KS 的 digit | n | 其餘 |
 | `c_ks` | external KS 的一個 digit（每個 message） | n | extKS（by stage） |
 
-- Preset（`UNIT_COSTS`）：
+- Preset（`UNIT_COSTS`）：R4-2 b 部分的計時階段（8f34872）已經用它量的 ABAB profile（b5047b3 上 n=2048 對等設定的列，20 對，每個次數取中位數 [M]）依次數推出每個單位的成本，換掉第一輪的兩組；`selftest` 檢查兩組重現 profile 的各段時間（`_R4_2B_PROFILE`）。現在的值：`hexl-vm` 是 c_tr 1.741、c_mac 0.2494、c_dec 0.9075、c_move 0.3255、c_mono 0.5291 µs [M]（c_mac1 0.3338、c_move1 1.317 和 n = 4096／8192 的 c_fixed 是第一輪的值換算的，c_ks 2.0／2.0／3.5 是第一輪的值 [A]）；`kernels-vm` 是 c_tr RAW 1.602／TWO_Q 1.662／CANON 1.689、c_mac IFMA52 0.06072／U32 0.08791／HELPER 0.2494、c_dec 0.8905、c_move 0.3035 µs [M]（每個值的來源見 `noise_model.py` 的 `UNIT_COSTS` 標籤）。下面兩項是第一輪的值，留在 `selftest` 凍結的設計期成本裡；R4-3 一節標「b5047b3 的 preset，S3b 計時更新前」的數字用的就是它們：
   - `hexl-vm`（back end hexl）：design_stacka 4.4 的值，第一輪 P2-VAR8 的 profile（開發 VM），在 R4-5 把工作區對齊到 64 byte 之前量的（pre-alignment；對齊之後 VM 上快約 ×1.15）[M-prev]：c_tr 2.079、c_mac = c_mono 0.2988、c_dec 0.822、c_move 0.309、c_mac1 0.40、c_move1 1.25；c_ks 2.0／2.0／3.5，c_fixed 74.457／73.565／88.014（n = 2048／4096／8192）。design_stacka 的 c_fixed(n) 是在 ℓ_q0 = 7／8／4 量的 88.457／89.565／102.014，這裡扣掉 ℓ_q0·c_ks，總和相同。n=2048 P2-VAR8 L4 算出 2761.5 µs，第一輪量到 2761.6（c_fixed 就是用它推出的）。
   - `kernels-vm`（back end ifma）[Mod]：第一輪的值乘上係數。transform：CANON ×0.97、TWO_Q ×0.95、RAW ×0.91（in situ 量的，`docs/IMPROVEMENTS.md` R4-2 第一部分的「VM 計時」[M]；不是設計熱微基準的 ×0.87–0.91）。乘加：2-bit 層 IFMA52 ×0.235、U32 ×0.305，single key 和單項式 ×0.45／×0.51，都是 design_kernels 9.1 範圍的中點，熱的微基準（R4-2 b 部分「In situ 的乘加」：中間層的 block 在 in situ 是參照的 ×0.275／×0.402）。move ×0.9（design_stacka 4.4 [A]）。HELPER、分解、c_move1、c_fixed、c_ks ×1。結果：三個對等設定 ×0.711／×0.712／×0.747，三個 preset ×0.715／×0.717／×0.746（n = 2048／4096／8192）[Mod]。
-  - R4-2 b 部分的計時階段會用它自己的 ABAB profile 換掉這兩組（依次數推出每個單位的成本）。
 - `eval --p2 --cost segments [--unit-costs X ...]`：取代原本以 C_N 為單位的成本表。印一張每段一列、每組單位成本一欄的表，最後一列是和第一組的比值；表下每組一行，寫出 back end、每種層型的 MAC 路徑和 forward 模式、這組的來源說明。`--unit-costs` 可以重複，預設 `hexl-vm` 和 `kernels-vm`；只能和 `--cost segments` 一起用，`--cost segments` 要 `--p2`。`--json` 多一個 `cost_segments` 陣列（每組：`name`、`backend`、`label`、`plan`、`segments_us`）。
 - `--unit-costs FILE.json`：一個 JSON 物件，例如
 
@@ -290,7 +289,7 @@ python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 
 
 ## R4-3 Stack A：P2 schedule 的模型、計數、成本與搜尋（`--schedule`、`--acc-drop-bits`、`--blocks`、`schedule`）
 
-對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出和 b5047b3（本分支的 base，S3b 的 fixer 之後；它的 `noise_model.py` 和 8ffdd3a、29ddfcf 的相同）逐字相同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項和子指令。本節用 `UNIT_COSTS` 算出的成本和比值都標 [Mod，b5047b3 的 preset，S3b 計時更新前]：S3b 的計時階段已經用它量的 profile 換掉 `hexl-vm` 和 `kernels-vm` 兩組 preset（8f34872，不在本分支的 base）。把那次更新套在本分支的 `noise_model.py` 上算的 what-if：每個點的 winner（schedule、KS gadget、p_fail、σ_e、cmake 行）都不變，比值最多動 1.4 個百分點 [Mod]；合併到新的 base 之後要用新的 preset 重算這些數字。`selftest` 的引擎檢查用凍結的設計期單位成本，不受影響。
+對應 C++ 的 `-DP2_SCHEDULE=...` 和 `-DACC_DROP_BITS=W`（design_stacka §2–§4、S4 spec §3.K）。沒有這些旗標時，`tables`、`eval`（含 `--json`、`--kernels panel32`、`--cost segments`）、`pacc`、`search`、`estimator-inputs`、`lut`、`twokey` 的輸出在 a 部分（9165a66）時和它的 base b5047b3（S3b 的 fixer 之後；它的 `noise_model.py` 和 8ffdd3a、29ddfcf 的相同）逐字相同。合併（18670d0）之後本樹也有 8f34872 的 preset 和 R4-4 a 部分，`--cost segments`、`estimator-inputs` 的輸出和 9165a66 的不同；`selftest` 多了本節最後列的檢查，`--help` 多了新的選項和子指令。本節用 `UNIT_COSTS` 算出的成本和比值是 a 部分在 b5047b3 上算的，都標 [Mod，b5047b3 的 preset，S3b 計時更新前]：S3b 的計時階段已經用它量的 profile 換掉 `hexl-vm` 和 `kernels-vm` 兩組 preset（8f34872，已隨合併進入本樹）。合併前把那次更新套在 a 部分的 `noise_model.py` 上算的 what-if：每個點的 winner（schedule、KS gadget、p_fail、σ_e、cmake 行）都不變，比值最多動 1.4 個百分點 [Mod]。合併後用本樹的 preset 重跑引擎的 12 個點：兩組成本的 24 個 winner 都不變，比值最多動 1.03 個百分點（例如下面 design_stacka 4.6 的 n=2048 2^-100 點是 ×0.786）[Mod，本樹的 preset]；b 部分（S4b）更新 `UNIT_COSTS` 之後會重算本節的數字（R25）。`selftest` 的引擎檢查用凍結的設計期單位成本，不受影響。
 
 **Schedule 的寫法**（和 C++ 的 `p2::Schedule::parse`、CMake 相同）：
 - `layer = k[/(A|E)L]`，逗號分隔，從第一層寫到最後一層；k ∈ {1, 2, 3}，L ∈ 2..15，不能有空白。
@@ -335,8 +334,8 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 ```
 
 - (path, fwd) 來自 `mac_plan_layers`。今天的排法經過這條路算出的每一段，和原本的算法逐 bit 相同（`selftest` 檢查）。
-- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。目前的 `kernels-vm` 沒有 K8 值（S4b 的 in-situ gate 和計時才會量），所以 `blocks="all"` 的 K = 8 層用 0.235 計價，比 S4 spec §0.2 的 0.26–0.35 [E] 樂觀約 1 個百分點（n=2048 2^-100：×0.740 [Mod，b5047b3 的 preset，S3b 計時更新前]，spec 是 ×0.748–0.777 [Mod]）。每單位成本固定不變是假設 [A]。
-- `kernels-vm` 只有一個 c_move（×0.9），參照程式的層也用它，所以這裡 S4a 狀態的數字比 S4 spec §0.2（gains.py 對參照層用 ×1.0）低 0.2–0.5 % [Mod，b5047b3 的 preset，S3b 計時更新前]。
+- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。`kernels-vm` 還沒有 K8 值（S4b 的 in-situ gate 和計時才會量），所以 `blocks="all"` 的 K = 8 層用 K = 4 的值計價（b5047b3 的 preset 是 round 1 的 c_mac × 0.235；本樹 8f34872 的 preset 是 IFMA52 0.06072 µs [M]），比 S4 spec §0.2 的 0.26–0.35 [E] 樂觀約 1 個百分點（n=2048 2^-100：×0.740 [Mod，b5047b3 的 preset，S3b 計時更新前]，spec 是 ×0.748–0.777 [Mod]）。每單位成本固定不變是假設 [A]。
+- `kernels-vm` 只有一個 c_move（b5047b3 的 preset 是 ×0.9；本樹是 0.3035 µs，`hexl-vm` 0.3255 µs [M]），參照程式的層也用它，所以這裡 S4a 狀態的數字比 S4 spec §0.2（gains.py 對參照層用 ×1.0）低 0.2–0.5 % [Mod，b5047b3 的 preset，S3b 計時更新前]。
 
 **`eval --p2 --schedule S [--acc-drop-bits W] [--blocks current|all]`**：
 - 雜訊表的 P2 欄多 `E_layers` 和 `dropped parts` 兩列；`# dE_ep terms` 是 0，`# E_ksaut terms` 有尾層時是 1。
@@ -350,7 +349,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 **`schedule`：schedule 的搜尋（`search_schedules`；S5b 的 `lutpresets` 也包裝它）。**
 
 ```sh
-python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.781 [Mod，b5047b3 的 preset，S3b 計時更新前]
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.781 [Mod，b5047b3 的 preset，S3b 計時更新前]；本樹的 preset 印 ×0.786 [Mod]
 python3 scripts/noise_model.py schedule --n 4096 --claim -120 --two-key --ks-qbits 27    # plan 7.1：2/A4,3/A4,3/A4,2/A4 + (256,2,11)
 python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --target -64 --max-ksk-mib today --json
 python3 scripts/noise_model.py schedule --n 2048 --claim -120 --two-key --ks-qbits 26 --uniform --L 4,5   # 只看 item 1 的列
@@ -362,7 +361,7 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 演算法：每組單位成本（`--unit-costs`，可重複，預設 hexl-vm 和 kernels-vm）各跑一次 Pareto DP（design_stacka §4.5）。中間層的順序不影響成本和雜訊，所以對多重集合做 DP（選項一個一個加入，每個多重集合只產生一次），第一層（k = 2）和尾層之後再加。選項是 L ∈ `--L`（預設 3..7）的 E<L>、A<L>，中間層 k ≤ `--max-k`（3 或 2；K = 16 不支援）。每組的前緣除了 DP 的 schedule（建在 `gadget_Q` 上）之外，也放進均一的排法：今天的排法、每層同一個精確 E<L>（L ∈ `--L`），用 `ACC_WIDTHS=E<L>` build、沒有 `P2_SCHEDULE`（item 1 的列，每組「今天的列」也是其中之一）。DP 裡和某個均一排法層數、gadget 都相同的點（`P2_SCHEDULE` 全標 E<L>、建在 `gadget_Q` 上）雜訊相同，但 `current` 下它的 E<L> 層只有 L ≤ L_Q 才跑 block；兩個 build 只留比較便宜的（一樣時留均一的，也就是不加 `P2_SCHEDULE` 的 build），所以同一個排法不會列兩次，每組的 winner 也不會比同一個 KS gadget 下那組的均一列貴。對每個 external KS gadget（在 q：base 2–32、每個 drop；在 Q′：base 2–1024、ℓ′ ≤ 4，也就是 CMake 和 `init_gadget` 接受的），前緣上能讓 p_fail ≤ 目標的點都是可行的。每個排法取能讓它可行的最短 gadget（同長度取 p_fail 最低的），所以每個排法只有一列，在每組成本下都相同；`--max-ksk-mib today|X` 限制 KSK。
 - 輸出：先印每組成本「今天的列」：今天的排法、精確的 E4 或 E5（`ACC_WIDTHS=E<L>`，沒有 `P2_SCHEDULE`）、一把鑰匙、KS 在 q、達到目標最便宜的 KS gadget。再印各組最便宜的 `--top`（預設 10）列的聯集，每列有：schedule（均一的列標 `(uniform)`）、KS gadget（q 或 Q′）、log2 p_fail（兩把鑰匙時在 σ_e = floor）、σ_e 上限、transform／MAC（profile 算法，括號是 wrap）、EncV／列、BSK MiB（括號是 panel）、KSK、每組的 µs 和相對那組今天的列的比值，以及它是哪幾組的 winner（`winner_of`）。依 `--rank`（預設第一組）的成本排序。每組 winner 印一行 cmake，`--cmake` 每列都印；`--json` 輸出全部欄位。
 - cmake 參數：`-DPARAM`、`-DACC_PARAM`（沒有符合的 preset 時改用 `-DACC_Q`／`-DACC_NOISE`）、`-DENABLE_P2=ON`、`-DMSG_BITS`、和 config 不同時的 `-DHAMMING`／`-DL_POS`、和 preset 不同時的 `-DACC_WIDTHS`／`-DAUT_WIDTHS`、兩把鑰匙（`-DTWO_KEY=ON`；`--claim C` 時 `-DP_FAIL_CLAIM=C`，σ_e 自動取 C − 2；目標不是 C − 2 時再加 `-DTWO_KEY_SIGMA`＝σ_e 上限取到小數兩位，`--two-key-sigma s` 時就是 s）、KS（`-DKS_QBITS`；不是預設 gadget 時加 `-DKS_BQ`／`-DKS_DROP`）、`-DP2_SCHEDULE`（均一的列沒有）、`-DSELECTED_FUNC=BOOTSTRAP`。
-- **S4a 的 `kernels-vm` winner。** `--blocks current` 下，schedule 裡只有 L ≤ L_Q 的精確 K = 4 層跑 S3b 的 block，K = 8、近似層和 L > L_Q 的精確層用參照的乘加計價；均一的列整個照 S3b 的 plan 跑。所以 `kernels-vm` 的 winner 是今天的精確 K = 4 排法，或只混一兩個參照層、又省掉尾層的排法。下面的比值都是 [Mod，b5047b3 的 preset，S3b 計時更新前]（這組 preset 和 `selftest` 凍結的設計期成本目前相同）：
+- **S4a 的 `kernels-vm` winner。** `--blocks current` 下，schedule 裡只有 L ≤ L_Q 的精確 K = 4 層跑 S3b 的 block，K = 8、近似層和 L > L_Q 的精確層用參照的乘加計價；均一的列整個照 S3b 的 plan 跑。所以 `kernels-vm` 的 winner 是今天的精確 K = 4 排法，或只混一兩個參照層、又省掉尾層的排法。下面的比值都是 [Mod，b5047b3 的 preset，S3b 計時更新前]（b5047b3 的 preset 和 `selftest` 凍結的設計期成本相同；本樹的 preset 已換成 8f34872 的）：
   - n=2048／4096：KS 在 q、KSK 上限的 2^-100、2^-120、NAND 2^-64，和兩把鑰匙、claim −120 的點，winner 都是均一的列：n=2048 的 2^-100、2^-120 和 n=4096 的 2^-120 是 E5（`ACC_WIDTHS=5,5,5,5,5`，也就是對等設定的 build，×1.000），其餘是 E4（今天的預設 build；兩把鑰匙的點就是 S1 的 preset，×0.822／×0.824）[Mod，b5047b3 的 preset，S3b 計時更新前]。
   - n=8192：`2/E4,3/A5,2/E4,2/E4,2/E4`（2^-100，×0.990）、`2/E4,3/A4,2/E4,2/E4,2/E4`（2^-120 ×0.924，兩把鑰匙 ×0.916）、`2/E4,3/A4,2/A3,2/E4,2/E4`（NAND，×0.915）：比今天的列便宜，因為沒有尾層（省掉 ksk_aut 的步驟）[Mod，b5047b3 的 preset，S3b 計時更新前]。
   - 為什麼要放均一的列：只有 DP 時，schedule 都建在 preset 的 `gadget_Q`（L_Q = 4）上，E5 層都用參照的乘加計價，n=2048 的 2^-100、2^-120 和 n=4096 的 2^-120，`kernels-vm` 的 winner 會比那組今天的列還貴（×1.040／×1.125／×1.187，n=4096 那個四層全是近似層）[Mod，b5047b3 的 preset，S3b 計時更新前]。`selftest` 用凍結的成本檢查這幾點的 winner 都不比今天的列貴。
