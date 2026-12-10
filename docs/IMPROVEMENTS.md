@@ -733,7 +733,18 @@ VM 上的 FAILURE_PROBABILITY，不是論文數字；這些數字檢查變異數
 
 #### `lutpresets` 和 Python 的其餘部分
 
-〔fixer：併入 Python 實作者筆記裡的 IMPROVEMENTS 文字（`lutpresets` 的子集 today／1／1+3／1+4b／1+3+4b 和 4c 的列、規則、欄位、`--cmake`、`--json`；`twokey --schedule`／`--acc-drop-bits`；`schedule --acc-q`／`--qsigma-bits`；`cmake_args` 新印的參數；R11 的 σ_e；selftest 的新項目；逐 byte 相同的驗證）〕
+
+`python3 scripts/noise_model.py lutpresets` 是 R4-3 的 schedule 搜尋（`search_schedules`，`schedule` 指令用的同一個引擎）外面一層薄薄的包裝（design_presets 2.3、2.7，plan 3.10）：對每個 n 和每一格（訊息位元 : 宣稱，`--cells`，預設是 design_presets 2.5 的 3:-100、4:-94、4:-100），依序列出每個項目組合最便宜的設定：
+- `today`：VAR8、一把鑰匙、KS 在 q、均一的精確排法（L = 3..8），不限 KSK；n=2048 的 3／4-bit 和每個 4-bit 格子都 unreachable，n=4096／8192 3-bit 要 288 MiB 的 KSK（×1.355／×1.206）[Mod，8f34872 的 preset]。
+- `1` = **Phase A**：VAR8、均一排法、兩把鑰匙在 σ_e = 1 可行、KS 在 Q′（`KS_QBITS` 26／27／27）。
+- `1+3` = plan 7.2 的 fallback（VAR8 加 schedule）。
+- `1+4b`、`1+3+4b` = **Phase B**：每個 ς² ∈ {8, 16, 32, 64}（`--s2`；design_presets 2.3 的 {8, …, 2p²}，不含實驗性的 128）且 ς² ≤ 2p² 各搜一次，取最便宜的，0.5 % 以內取最小的 ς²、再取 KS 位數最少的；ς² = 8 也是候選，所以沒有好處的 4b 就是沒有 4b 的那一列（n=2048 3-bit 的 1+4b 印成「= 1: 4b gives no gain」：VAR16 的 E5 ×4 和 VAR8 的一樣貴）。
+- `--items` 加 `4c` 時每個組合再加 `+4c`（h = 35／26／23、σ_e 的下限 σ_min = q/2^15 當可行點）。
+規則：目標 = 宣稱 − 2（`P_FAIL_CLAIM`，`--margin`）；σ_e 上限是目標下最大的 σ_e；一次只用一組單位成本（S4 spec §3.K），預設 `hexl-vm`，因為預設的 back end 是 `KERNELS=HEXL`（S4 U2）；`--blocks current` 下 `kernels-vm` 的 K = 8 和近似層走參照的 MAC，winner 都是均一或精確 K = 4 的排法（例如 n=2048 3-bit `2/E4,2/A4,2/A4,2/E4` ×0.940 [Mod，8f34872 的 preset]），所以文件的 Phase B 行用 `hexl-vm` 排，`kernels-vm --blocks all` 的比值另外列（用 K = 4 的係數算 K = 8 的層，S4b 之後重算）。欄位：schedule、ς² (Q)、KS gadget、σ_e = 1 的 log2 p_fail、σ_e 上限、µs、相對 2-bit 對等設定和 NAND（P2 VAR8 L4）的比值、BSK（panel）、KSK、金鑰合計（F → f_s 的切換金鑰不算）；最後印 Phase A、Phase B 的 cmake 行（`--cmake` 每一列都印），`--json` 輸出全部欄位。預設的一次大約 1.5 秒 [M]（81 次搜尋）。cmake 行（`cmake_args`）現在會印 `-DACC_PARAM=VAR16`…`VAR128`（Q 不是候選的時加 `-DACC_Q`）、CMake 的雜訊名稱（`CBD<η>` η ≤ 1024、`UNIFORM<B>`）、`-DLUT_KAPPA`、`-DTWO_KEY_QSIGMA_BITS`；以前 VAR64 的列印的是 CMake 不能用的 `-DACC_NOISE=?(s2=64: no CMake noise)`。
+
+其餘 Python 的部分：`twokey --schedule S`／`--acc-drop-bits W`（design_presets 4.2）用 schedule 的每層模型算 P2 列的 σ_e（例子見「4c 配 Stack A」）；`schedule --acc-q`、`--qsigma-bits` 讓搜尋用 4b 的 Q 和 4c 的 σ_e 下限；R11：`_sigma_e_max` 對有尾層的均一兩把鑰匙列改成和 C++ 一樣算尾層的 ksk_aut（`odd_ksaut`），例如 n=8192 4-bit 2^-94 （E7 ×5 + 1/E7）的 σ_e 上限從 17.37 變成 16.90，等於 S5a R2c 報表的 C++ 模型 [Mod；M-prev]。只用第 1 項加 4c（`1+4c`）時 n=8192 相對論文的 h 是 ×1.069，沒有好處：n=8192 的 4c 只有配 Stack A 才划算 [Mod，8f34872 的 preset]。
+
+`selftest` 多了 `selftest_r4_4b`（spec S5b 5.5 的 11 項；第 11 項把 bitid 三組新列 `2048_lut3_B`、`2048_lut4_B`、`8192_4c_13` 的 C++ `BITID`（σ、σ_e、σ_e = 1 的 log2 p_fail、E_layers、E_dropped）和同樣旗標的 `eval` 比，相對差 < 10^-9，三列都完全相同），整個 selftest 147 項、0 失敗 [M]。逐 byte 相同 [M]：S5a 和 S4a 的 harness 加上新的指令，18670d0 和這一部分的輸出共 510 個檔案只有 5 個不同，都是預期的（selftest 多的行、`--help` 的新子指令和選項、兩個 winner 的 cmake 行多了 `-DLUT_KAPPA=2`）；`tables` 結束碼 0，`estimator-inputs` 逐 byte 相同。
 
 #### Phase B 的 preset（寫在文件裡的指令，不是新的選項值）
 
