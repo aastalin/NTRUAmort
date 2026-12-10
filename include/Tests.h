@@ -4371,6 +4371,32 @@ inline std::vector<std::unique_ptr<BackendRing>> shape_plans(AmortizedScheme& sc
     return v;
 }
 
+// R4-3b review (coverage): the step a one-hot layer must run under a MAC plan, written out here apart from the dispatch's
+// p2_blocked_rule (an exact K = 4 layer whose gadget fits its layer type's step runs that step, every other one-hot layer
+// its shape's step, a tail neither), and two steps compared by content (they may come from different plans). [kern-layer]
+// (6) and [kern-boot] check every layer with them, so a rule or a plan that silently leaves a layer with a block on the
+// reference body fails a check instead of only lowering a printed count.
+inline const kern::MacStep* expected_p2_step(const kern::MacPlan& mac, const p2::LayerShape& s, const helper::Gadget& g, bool derived)
+{
+    if( s.tail ) return nullptr;
+    const bool exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+    if( !exact && g.kind!=helper::Gadget::APPROX_ACC ) return nullptr;
+    if( exact && s.K==4 ) {
+        const kern::MacLayer l = kern::MacPlan::p2(s.first, derived);
+        if( g.L>=1 && g.L<=mac.at(l).D ) return mac.blocked(l) ? &mac.at(l) : nullptr;
+    }
+    return mac.p2_step(p2_mac_shape(s, g, derived));
+}
+inline bool same_step(const kern::MacStep* a, const kern::MacStep* b)
+{
+    if( !a || !b ) return !a && !b;
+    return a->set==b->set && a->fwd==b->fwd && a->K==b->K && a->exact==b->exact && a->D==b->D && a->generic==b->generic;
+}
+inline std::string step_name(const kern::MacStep* st)
+{
+    return st ? std::string(kern::name(st->set->arith)) + "/" + kern::name(st->fwd) : std::string("the reference body");
+}
+
 // the scheme's ring for the gadget g (ring_for: g's reference plan) under the plan and engine of br (null: the reference
 // bodies and HEXL's NTT)
 inline AccRing shape_ring(const AmortizedScheme& scheme, const helper::Gadget& g, const BackendRing* br)
@@ -4790,7 +4816,12 @@ inline void test_kern_layer(AmortizedScheme& scheme)
                 const klt::BackendRing& br = *plans[bi];
                 const AccRing R = klt::shape_ring(scheme, c.g, &br);
                 const kern::MacStep* st = R.p2_blocked(sh, c.g, c.der);
+                const kern::MacStep* want = klt::expected_p2_step(br.plan.mac, sh, c.g, c.der);   // R4-3b review (coverage)
                 notes += std::string(notes.empty() ? "" : ", ") + kern::name(br.b) + " ";
+                if( !klt::same_step(st, want) ) {
+                    ok = false;
+                    notes += "(dispatch NOT the plan's step " + klt::step_name(want) + ") ";
+                }
                 if( st ) {
                     nblocked[bi]++;
                     const bool f6 = st->K==sh.K && st->exact==exact && st->D==c.g.rows()
@@ -5158,12 +5189,46 @@ inline void test_kern_boot()
             const p2::Schedule& S = s.p2_schedule();
             std::vector<uint64_t> h;
             std::string err, notes;
+            // R4-3b review (coverage): every one-hot layer runs the step of a plan made here with the schedule's shapes
+            // (computed from the layers, not by kernel_shape()): first the production plan (set_p2_schedule's re-plan,
+            // before any rebind; under hexl both sides are the reference body), then each back end after the rebind
+            std::vector<kern::P2Shape> pshapes;
+            for( size_t m=0; m<S.layers.size(); m++ ) {
+                if( S.layers[m].tail ) continue;
+                const AccRing r = s.layer_ring(m);
+                const kern::P2Shape p = p2_mac_shape(S.layers[m], *r.g, s.get_p2_layers()[0][m].k0_derived);
+                if( std::find(pshapes.begin(), pshapes.end(), p)==pshapes.end() ) pshapes.push_back(p);
+            }
+            kern::Shape osh = s.kernel_plan().shape;
+            osh.p2_shapes = pshapes;
+            std::string wrong;
+            auto layers_as_planned = [&](const kern::Plan& op, const std::string& under) {
+                for( size_t m=0; m<S.layers.size() && wrong.empty(); m++ ) {
+                    if( S.layers[m].tail ) continue;
+                    const AccRing r = s.layer_ring(m);
+                    const bool der = s.get_p2_layers()[0][m].k0_derived;
+                    const kern::MacStep* st = r.p2_blocked(S.layers[m], *r.g, der);
+                    const kern::MacStep* want = klt::expected_p2_step(op.mac, S.layers[m], *r.g, der);
+                    if( !klt::same_step(st, want) ) {
+                        wrong = "; " + under + ", layer " + std::to_string(m) + ": dispatch " + klt::step_name(st)
+                              + ", the plan with the schedule's shapes " + klt::step_name(want);
+                    }
+                }
+            };
+            try {
+                const kern::Plan& kp = s.kernel_plan();
+                layers_as_planned(kern::make_plan(kp.requested, "[kern-boot] the schedule's shapes", kp.caps, kp.Q, kp.N, osh),
+                                  std::string("production plan (") + kern::name(kp.resolved) + ")");
+            } catch( const std::exception& e ) {
+                if( err.empty() ) err = std::string(" (production plan check threw: ") + e.what() + ")";
+            }
             for( kern::Backend b : bs ) {
                 try {
                     s.rebind_kernels_for_test(b, &caps);
                     Poly c = ct;
                     const Poly out = s.bootstrapping_p2(c);
                     h.push_back(hash_words(out.data(), n));
+                    layers_as_planned(kern::make_plan(b, "[kern-boot] the schedule's shapes", caps, Q, N, osh), kern::name(b));
                     // the layers this back end's plan runs blocked (the dispatch's predicate), and its shape steps
                     size_t blocked = 0, onehot = 0;
                     for( size_t m=0; m<S.layers.size(); m++ ) {
@@ -5181,12 +5246,13 @@ inline void test_kern_boot()
             bool same = err.empty();
             for( size_t i=1; i<h.size(); i++ ) same &= h[i]==h[0];
             try { s.rebind_kernels_for_test(kern::Backend::HEXL, &caps); } catch( const std::exception& e ) { same = false; err += e.what(); }
-            char m8[900];
+            err = wrong + err;
+            char m8[1100];
             snprintf(m8, sizeof(m8), "R4-3b P2 NAND under schedule %s%s%s (%s, key switch at %s): output hash %016llx under %s (one-hot layers "
                      "blocked: %s)%s", spec.empty() ? "(today's layout)" : spec.c_str(), drop ? ", ACC_DROP_BITS=" : "",
                      drop ? std::to_string(drop).c_str() : "", raised ? "two keys" : "one key", raised ? "Q'" : "q",
                      static_cast<unsigned long long>(h.empty() ? 0 : h[0]), same ? names.c_str() : "SOME back ends differ", notes.c_str(), err.c_str());
-            check(same, m8);
+            check(same && wrong.empty(), m8);
         }
     }
 }
