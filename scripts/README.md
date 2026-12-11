@@ -245,20 +245,20 @@ python3 scripts/noise_model.py lutpresets [--n 2048,4096,8192] [--cells 3:-100,4
 
 | 格子 | schedule | KS (B,l,drop) | σ_e = 1 的 log2 p_fail | σ_e 上限 | ×對等設定 hexl-vm／kernels-vm（`--blocks all`） | BSK MiB（panel）／KSK MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| n=2048 3-bit 2^-100 | `2/A5,3/A4,3/A4` | (64,3,8) | −107.40 | 5.00 | ×0.724／×0.728 | 40.97（20.48）／24 |
-| n=2048 4-bit 2^-94 | `2/E5,3/A6,3/A6` | (32,4,6) | −99.18 | 2.25 | ×0.974／×0.944 | 64.69（32.34）／32 |
-| n=2048 4-bit 2^-100 | `2/A6,3/A6,3/A6` | (32,4,6) | −111.60 | 3.35 | ×1.002／×0.979 | 64.69（32.34）／32 |
-| n=4096 3-bit 2^-100 | `2/A4,3/A4,3/A4,2/A4` | (64,3,9) | −112.87 | 9.40 | ×0.698／×0.718 | 32.25（16.12）／48 |
-| n=4096 4-bit 2^-94 | `2/A6,3/A5,3/A5,2/A6` | (32,4,7) | −97.23 | 2.02 | ×0.931／×0.925 | 46.25（23.12）／64 |
-| n=4096 4-bit 2^-100 | `2/A5,3/A5,3/A6,2/A6` | (32,4,7) | −103.20 | 1.91 | ×0.943／×0.947 | 48.50（24.25）／64 |
-| n=8192 3-bit 2^-100 | `2/A4,3/A4,3/A4,3/A4` | (64,3,9) | −119.51 | 24.06 | ×0.762／×0.733 | 31.08（15.54）／96 |
-| n=8192 4-bit 2^-94 | `2/A6,3/A5,3/A5,3/A5` | (32,4,7) | −96.57 | 2.68 | ×0.976／×0.921 | 42.66（21.33）／128 |
-| n=8192 4-bit 2^-100 | `2/E5,3/A5,3/A5,3/A6` | (32,4,7) | −104.45 | 4.92 | ×1.001／×0.934 | 45.70（22.85）／128 |
+| n=2048 3-bit 2^-100 | `2/A5,3/A4,3/A4` | (64,3,8) | −107.38 | 4.99 | ×0.724／×0.728 | 40.97（20.48）／24 |
+| n=2048 4-bit 2^-94 | `2/E5,3/A6,3/A6` | (32,4,6) | −99.12 | 2.24 | ×0.974／×0.944 | 64.69（32.34）／32 |
+| n=2048 4-bit 2^-100 | `2/A6,3/A6,3/A6` | (32,4,6) | −111.51 | 3.34 | ×1.002／×0.979 | 64.69（32.34）／32 |
+| n=4096 3-bit 2^-100 | `2/A4,3/A4,3/A4,2/A4` | (64,3,9) | −112.85 | 9.39 | ×0.698／×0.718 | 32.25（16.12）／48 |
+| n=4096 4-bit 2^-94 | `2/A6,3/A5,3/A5,2/A6` | (32,4,7) | −97.20 | 2.00 | ×0.931／×0.925 | 46.25（23.12）／64 |
+| n=4096 4-bit 2^-100 | `2/A5,3/A5,3/A6,2/A6` | (32,4,7) | −103.17 | 1.89 | ×0.943／×0.947 | 48.50（24.25）／64 |
+| n=8192 3-bit 2^-100 | `2/A4,3/A4,3/A4,3/A4` | (64,3,9) | −119.50 | 24.05 | ×0.762／×0.733 | 31.08（15.54）／96 |
+| n=8192 4-bit 2^-94 | `2/A6,3/A5,3/A5,3/A5` | (32,4,7) | −96.56 | 2.66 | ×0.976／×0.921 | 42.66（21.33）／128 |
+| n=8192 4-bit 2^-100 | `2/E5,3/A5,3/A5,3/A6` | (32,4,7) | −104.44 | 4.91 | ×1.001／×0.934 | 45.70（22.85）／128 |
 
 - n=2048 的 3-bit 列就是 `cmake -DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DP2_SCHEDULE=2/A5,3/A4,3/A4 -DSELECTED_FUNC=BOOTSTRAP .`（bitid 的 `2048_lut3_B`）。
 - `kernels-vm --blocks all` 只有 n=4096 4-bit 兩格選別的列（上表的 kernels-vm 比值是它自己選的列）：2^-94 是 `2/E5,3/A5,3/A6,2/E5`（2^-99.00、σ_e 2.89；它在 `hexl-vm` 下是第二名，只貴 ×1.0034，在模型 ±3 % 的精度內等價），2^-100 是 `2/A6,3/A5,3/A6,2/A5`。`--blocks current`（S4a 的程式：K = 8 和近似層走參照的 MAC）下 `kernels-vm` 的 winner 都是均一或精確 K = 4 的排法，所以文件的 Phase B 行用 `hexl-vm` 排。K = 8 的層在 S4b 量到 K8 的成本之前用 K = 4 的係數 [A]。
 - 另外三個 `hexl-vm` 的第二名只貴 1.3–1.6 %（n=8192 4-bit 2^-94 `2/A5,3/A5,3/A5,3/A6` ×1.0130、n=4096 4-bit 2^-100 `2/A5,3/A6,3/A6,2/A5` ×1.0133、n=2048 4-bit 2^-100 `2/E6,3/A6,3/A6` ×1.0156），所以更新單位成本時要重跑 `lutpresets`，和文件的九行比對，有變的行重跑閘（`--top 2` 會列出第二名）。
-- 用凍結的設計期成本（plan 的 `hexl-vm`），Phase B 和 Phase A（1）的 18 格（schedule、KS、p_fail、σ_e 上限、比值）都和 plan 7.2–7.3 完全相同（`selftest` 檢查；plan W6 的驗收第 4 項）。用 8f34872 的 preset，Phase A 是 ×0.997／1.512／1.512、×0.998／1.344／1.344、×1.195／1.598／1.598（plan：×0.997／1.535／1.535、×0.999／1.358／1.358、×1.207／1.631／1.631）；n=8192 的 σ_e 上限 41.83／16.90／14.95（見下面 R11）[Mod]。
+- 用凍結的設計期成本（plan 的 `hexl-vm`），Phase B 和 Phase A（1）的 18 格（schedule、KS、p_fail、σ_e 上限、比值）都和 plan 7.2–7.3 相同，只有 σ_e 上限和 σ_e = 1 時的 p_fail 因為 V5 在小數第二位不同（例如 n=2048 3-bit 的 5.00 → 4.99、2^-107.40 → 2^-107.38 [Mod]）（`selftest` 檢查；plan W6 的驗收第 4 項）。用 8f34872 的 preset，Phase A 是 ×0.997／1.512／1.512、×0.998／1.344／1.344、×1.195／1.598／1.598（plan：×0.997／1.535／1.535、×0.999／1.358／1.358、×1.207／1.631／1.631）；n=8192 的 σ_e 上限 41.83／16.89／14.95（見下面 R11；V5 之前 16.90）[Mod]。
 
 **重新推導（plan C20）。** Phase B 是搜尋的輸出，不是常數：estimator 定下 Q 之後重跑，
 
@@ -274,10 +274,10 @@ python3 scripts/noise_model.py lutpresets --s2 16,32                         # V
 | 列 | schedule | KS | σ_min 時的 log2 p_fail | σ_e 上限（q/σ_e） | ×NAND（2-bit：×對等設定） | 相對論文的 h | δ（bit） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | n=2048 h=35 ℓ_pos=7 NAND 2^-100 | `2/A4,3/A4,3/A4` | (256,2,10) | −171.42 | 62.36（2^13.89） | ×0.634 | ×0.771 | 9.444 |
-| n=2048 h=35 ℓ_pos=7 2-bit 2^-100 | `2/A5,3/A4,3/A4` | (64,3,8) | −109.06 | 30.94（2^14.90） | ×0.558 | ×0.820 | 9.444 |
+| n=2048 h=35 ℓ_pos=7 2-bit 2^-100 | `2/A5,3/A4,3/A4` | (64,3,8) | −109.05 | 30.94（2^14.90） | ×0.558 | ×0.820 | 9.444 |
 | n=2048 h=35 ℓ_pos=7 2-bit 2^-120 | `2/A5,3/A4,3/A5` | (64,3,8) | −131.52 | 30.79（2^14.91） | ×0.602 | ×0.884 | 9.444 |
 | n=4096 h=26 ℓ_pos=9 NAND | `2/A4,3/A4,3/A4,2/A4` | (256,2,11) | −159.57 | 92.36（2^14.32） | ×0.690 | ×0.821 | 1.453 |
-| n=8192 h=23 ℓ_pos=10 NAND | `2/A4,3/A4,3/A4,3/A4` | (256,2,11) | −107.65 | 185.20（2^14.93） | ×0.680 | ×0.892 | 2.071 |
+| n=8192 h=23 ℓ_pos=10 NAND | `2/A4,3/A4,3/A4,3/A4` | (256,2,11) | −107.65 | 185.19（2^14.93） | ×0.680 | ×0.892 | 2.071 |
 
 - n=8192 只有配 Stack A 才划算（只用第 1 項時 `1+4c` 是 ×1.069）；n=4096 的 2-bit 沒有好處（×1.31 以上）；3／4-bit 沒有 4c 的列。
 - 第一層固定 k_0 = 2（critique feas §9 第 5 點），所以設計裡用 3-bit 第一層、不付 δ 的 ℓ_pos + 1 列幾乎沒有好處：n=2048 NAND ℓ_pos 8 `2/A4,3/A4,2/A4,2/A4` 61.10、相對論文的 h ×0.914（設計 ×0.84），`--items 1,3,4c --lpos 8` 會列出它。
@@ -289,7 +289,7 @@ python3 scripts/noise_model.py lutpresets --s2 16,32                         # V
 python3 scripts/noise_model.py twokey --n 2048 --msg-bits 1 --h 35 --lpos 7 --qsigma-bits 15 --ks-qbits 26 --targets=-102 --schedule 2/A4,3/A4,3/A4
         # VAR8 的 P2 列：σ_e 62.36（q/s = 2^13.89）≥ σ_min 28.88，和 lutpresets 的 1+3+4c 列相同 [Mod]
 python3 scripts/noise_model.py twokey --n 8192 --msg-bits 1 --h 23 --lpos 10 --qsigma-bits 15 --ks-qbits 27 --targets=-102 --schedule 2/A4,3/A4,3/A4,3/A4
-        # 185.20 ≥ 176.00（C8192 的閘）
+        # 185.19 ≥ 176.00（C8192 的閘）
 python3 scripts/noise_model.py twokey --n 2048 --msg-bits 2 --h 35 --lpos 7 --qsigma-bits 15 --ks-qbits 26 --Bq 64 --drop 8 --targets=-102 --schedule 2/A5,3/A4,3/A4
         # 30.94 ≥ 28.88（C2048-2b 的閘）
 ```
@@ -303,7 +303,7 @@ python3 scripts/noise_model.py twokey --n 2048 --msg-bits 2 --h 35 --lpos 7 --qs
 python3 scripts/noise_model.py schedule --n 2048 --acc 64 --acc-q 64=209651713 --msg-bits 4 --claim -94 --two-key --ks-qbits 26 --unit-costs hexl-vm
         # winner 2/A5,3/A6,3/A6（資訊性的閘 I-B4fit 的指令）：-DACC_PARAM=VAR64 -DACC_Q=209651713 ...
 python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --claim -100 --two-key --qsigma-bits 15 --h 23 --lpos 10 --ks-qbits 27 --unit-costs hexl-vm
-        # winner 2/A4,3/A4,3/A4,3/A4，σ_e 上限 185.20：C8192 的指令
+        # winner 2/A4,3/A4,3/A4,3/A4，σ_e 上限 185.19：C8192 的指令
 ```
 
 **cmake 行（`cmake_args`）的補齊**（S4a merge_notes 第 2 節第 6 項留給這一步的部分）：
@@ -311,27 +311,27 @@ python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --claim -100 --two
 - 其他的 ς² 用 CMake 的雜訊名稱（`cmake_noise_name`）：`TERNARY`（0.5），再來是 `CBD<η>`（η = 2ς²，1..1024），再來是 `UNIFORM<B>`（B(B+1)/3 = ς²，B 是 1..9999）；順序和以前相同，所以以前的每一行不變（ς² = 2 仍是 `CBD4`，不是 `UNIFORM2`）。`UNIFORM` 只出現在沒有 CBD 的變異數：B ≡ 1 mod 3（例如 `UNIFORM10` = 110/3）或 ς² > 512（例如 `UNIFORM42` = 602）；都沒有時照舊印 `?(s2=...: no CMake noise)`。
 - 新的兩個參數：`kappa`（≠ 1 且訊息位元 ≥ 2 時加 `-DLUT_KAPPA=<k>`）和 `qsigma_bits`（加 `-DTWO_KEY_QSIGMA_BITS=<b>`，只能和兩把鑰匙一起），都放在兩把鑰匙的參數之後。`search_schedules` 多一個 `qsigma_bits` 參數，和 `claim` 一樣只影響 cmake 行（搜尋本身用 `sigma_floor`）。所以 `schedule --kappa 2` 的列現在有 `-DLUT_KAPPA=2`（以前沒有，照那一行 build 出來的 σ_e 和列上的不同）。
 
-**σ_e 上限的修正（R11）。** 引擎的 σ_e 上限（`_sigma_e_max`）以前用 `noise(..., "p2")`，沒有 `odd_ksaut=True`，所以有 1-bit 尾層的均一列（n=8192 今天的排法）少算一次 E_ksaut，σ_e 上限偏大：n=8192 Phase A 是 42.02／17.37／15.48，C++ 的模型（S5a 的 R1c／R2c 報表 [M-prev]）是 41.83／16.90，4-bit 2^-100 是 14.95 [Mod]。現在和那一列自己的 p_fail、C++ 一樣算一次；schedule 的列本來就自己算尾層，不變。`schedule` 的輸出只有這種列的 σ_e 上限（以及依它印出的 `-DTWO_KEY_SIGMA=`）會變。
+**σ_e 上限的修正（R11）。** 引擎的 σ_e 上限（`_sigma_e_max`）以前用 `noise(..., "p2")`，沒有 `odd_ksaut=True`，所以有 1-bit 尾層的均一列（n=8192 今天的排法）少算一次 E_ksaut，σ_e 上限偏大：n=8192 Phase A 是 42.02／17.37／15.48，C++ 的模型（S5a 的 R1c／R2c 報表 [M-prev]）是 41.83／16.90，4-bit 2^-100 是 14.95 [Mod]（V5 之後兩邊都是 41.83／16.89／14.95）。現在和那一列自己的 p_fail、C++ 一樣算一次；schedule 的列本來就自己算尾層，不變。`schedule` 的輸出只有這種列的 σ_e 上限（以及依它印出的 `-DTWO_KEY_SIGMA=`）會變。
 
 **`eval`、`lut` 的 Phase B 例子**（R4-3 的 `--schedule` 和 R4-4 第一部分的 `--acc`、`--acc-q`、`--kappa`、`--qsigma-bits` 可以一起用）：
 
 ```sh
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR64 \
         --p2 --msg-bits 3 --two-key --p-fail-claim -100 --ks-qbits 26 --Bq 64 --drop 8 --schedule 2/A5,3/A4,3/A4
-        # B3-2048 的閘：每層的表、σ 2,293.9、σ_e 5.00、σ_e = 1 時 2^-107.40 [Mod]
+        # B3-2048 的閘：每層的表、σ 2,293.9、σ_e 4.99、σ_e = 1 時 2^-107.38 [Mod]
 python3 scripts/noise_model.py eval --acc 64 --acc-q 64=209651713 --msg-bits 3 --p2 --schedule 2/A5,3/A4,3/A4
         # schedule 在 estimator 的 Q 上解析（每層的 gadget 在那個 Q 平衡）
 python3 scripts/noise_model.py lut --n 2048 --acc 64 --msg-bits 3 --schedule 2/A5,3/A4,3/A4 --ks-qbits 26 --targets=-102
 ```
 
 **`selftest` 新增的檢查**（`selftest_r4_4b`，用凍結的設計期成本）：
-- `lutpresets` 的 Phase B 和 Phase A 在 18 格都和 plan 7.2–7.3 相同（schedule、KS、σ_e = 1 的 p_fail 和 σ_e 上限到小數兩位、相對對等設定的比值到小數三位；n=8192 Phase A 的 σ_e 41.83／16.90／14.95）。
+- `lutpresets` 的 Phase B 和 Phase A 在 18 格都和 plan 7.2–7.3 相同（schedule、KS、相對對等設定的比值到小數三位；σ_e = 1 的 p_fail 和 σ_e 上限在 V5 之後只在小數第二位不同；n=8192 Phase A 的 σ_e 41.83／16.89／14.95）。
 - `--acc-q 64=209651713` 時是 design_presets 2.3／2.5 的九格，四行和 203,274,241 的不同（C20）。
 - today、1+3、1+4b 的六格（today n=4096 3-bit E7 ×5 (2,18,3) 2^-104.97 ×1.367、KSK 288 MiB；n=8192 E5 ×5 + 1/E5 (4,9,5) 2^-131.01 ×1.216；n=2048 unreachable；1+3 n=2048 3-bit 2/E5,3/A5,3/A5；1+4b n=2048 3-bit 選 VAR8，n=4096 3-bit 選 VAR64 E4 ×5 ×0.819，n=4096 4-bit 2^-94 選 VAR16 E6 ×5 ×1.179：VAR32／VAR64 便宜 0.06 %，0.5 % 的規則留 VAR16）。
-- 4c 的四列（`1+3+4c`：σ_e 62.36／30.94／92.36／185.20、相對論文的 h ×0.769／×0.821／×0.820／×0.891、δ）。
+- 4c 的四列（`1+3+4c`：σ_e 62.36／30.94／92.36／185.19、相對論文的 h ×0.769／×0.821／×0.820／×0.891、δ）。
 - 4b 的選擇：預設時九格都選 VAR64；列出 128 時 VAR128 在 9 格裡有 7 格更便宜（n=4096、8192 的 3-bit 一樣貴，0.5 % 的規則留 VAR64），所以預設不含它。
 - cmake 行的字串（上面的 Phase B 行、`-DACC_PARAM=VAR64 -DACC_Q=209651713`、`-DLUT_KAPPA=2`、C8192 的 `-DTWO_KEY_QSIGMA_BITS=15`、`CBD96`、`UNIFORM10`，以及每個 CBD 和 UNIFORM 名稱）。
-- R11：n=8192 Phase A 4-bit 2^-94 的 σ_e 上限 16.896；schedule 列的 σ_e 不變。
+- R11：n=8192 Phase A 4-bit 2^-94 的 σ_e 上限 16.894（V5 之前 16.896）；schedule 列的 σ_e 不變。
 - `twokey --schedule` 的 n=2048 例子（62.36）和沒有 `--lpos` 時的說明行。
 - 指令從頭到尾跑一次（文字和 `--json`），以及 `lutpresets`、`twokey --schedule`、`schedule --acc-q`／`--qsigma-bits` 的 34 種錯誤輸入（都是 exit 2）。
 
