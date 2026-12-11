@@ -2331,25 +2331,36 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 
 ## 7. 沒有做、或需要你在目標機器上做的事
 
-- **安全估算（必修 2、3，以及 P1、P2 參數的採用條件）。** 這裡沒有 SageMath，所以 DvW estimator（NTRUFatigue 的 `estimator.sage`）和 Lattice Estimator 都沒有跑。`python3 scripts/noise_model.py estimator-inputs` 會印出每組參數要貼進 Sage 的指令，`docs/estimator_inputs.md` 是要填的紀錄樣板。文件裡的 β（335.x）來自 Python 移植版，採用 VAR2／VAR4／VAR8 之前請用原版重跑。
+- **安全度估算（要用原版 Sage 跑；這裡沒有 SageMath）。** `python3 scripts/noise_model.py estimator-inputs` 會印出每個實例要貼進 Sage 的指令，`docs/estimator_inputs.md` 是要填的紀錄樣板。還沒跑的有：
+  - S4（R4-1：使用者金鑰 F 在 Q′）和 σ_e = 1 的 f_s：`KS_QBITS` 的 preset（也就是所有最後的 preset）要在原版 DvW estimator 和 Lattice Estimator 都通過之後才能宣稱；n=2048 先跑（`docs/estimator_inputs.md` 第 5 節，第 3 節 R4-1 的「安全度的關卡」）。
+  - S5（R4-4：VAR16–VAR128 的 Q 是從 DvW 擬合外推的）和 σ_min = q/2^15 的 f_s（第 6、7 節）。estimator 定下 Q 之後，Phase B 要用 `lutpresets --acc-q` 重新推導，變了的指令在新的 Q 上重跑 16 組金鑰的關卡（第 3 節 R4-4 第二部分「重新推導」）。
+  - VAR8 的 accumulator 用原版 DvW 重跑（Python 移植算的 β 是 335.1，門檻 335）；n = 4096／8192 的 base ring；two-key 的 f_s 和 h 要不要降到 35／26／23（要看這些結果和 δ，第 6 節第 12 點）。
+  - 估算不過時 preset 會換。例如 S4 在 n=2048 不過時，2-bit 的增益從 ×0.673 變成 ×0.842 [Mod]。
+- **c8a 上的實驗。** 論文要用的時間只能來自 c8a；這裡的數字是開發機的比值和換算（第 5 節、`docs/COMPARISON.md`）。指令在 `docs/COMPARISON.md` 第 12 節：
+  - TCHES 原始程式、我們的對等設定和最後的 preset：同一個 binary 交錯 `NTRU_KERNELS=hexl`、`auto` 和 `HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`（`-DBENCH_ITERS=100`）；Phase B 的 3／4-bit；16 組金鑰的 FAILURE_PROBABILITY。
+  - kernel 的關卡 G-K0：在 repository 的根目錄跑 `sh scripts/experiments/kernels/build_and_run.sh > results_c8a.txt 2>&1`（開發 VM 上約 40 秒，含編譯；HEXL 不在 `/usr/local` 時加 `--hexl DIR`），把整個 `results_c8a.txt` 送回來。門檻是 `layer_proto 2048 15 5` 的 C 列 median/A ≤ 0.85。同一次也請送回每次執行的 `kernels:` 行、`perf stat -e cycles,instructions` 和 peak RSS（`/usr/bin/time -v`），以及 n=2048 對等設定的 `-DENABLE_PROFILE=ON` build 在 `hexl` 和 `auto` 下各段的時間（計數必須相同）。
+  - GP25（2026-08-17 `8938ab5` 之後的版本）和 BatchBoot（`bb_fair pub 2`、`fixed 2`、`pub 4`）。
+  - 多執行緒（design_threads 第 13 節）：先看拓撲。c8a.xlarge 的 4 個 vCPU 是不是 SMT 還沒有確認，要用 `lscpu` 看；開發機的 ×3.4–3.8 不能直接搬過去。也記下 `numactl -H` 和 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，執行緒數以報表的 `threads:` 行為準）。每個要報的設定跑 `-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`、`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次；量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）。吞吐量另外用 4 個單執行緒的 process，每個用 `taskset` 綁一個 core。16 vCPU 以上的機器跑 T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）。論文的主要比較仍是單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式和 core time per message。
+  - 沒有 IFMA 的主機（例如 Cascade Lake）：重跑 GP25、BatchBoot `pub 2`，以及我們的 `auto` 和 `hexl`。GCC 14 的 `-march=znver5` 可以另外編一次（選做）。
+- **p_fail 的證據。** R4 有每個 preset 16 組金鑰的關卡（驗證變異數）和 T1–T3 在 2^-10–2^-14 的尾巴測試。論文還需要每個 n 更大的尾巴測試，以及最高位 digit 對個別金鑰的偏差（第 3 節 R4-1）。
+- **金鑰生成的亂數。** 目前是 256-bit 種子的 mt19937_64，不是 CSPRNG，下一輪改。
+- **R4 計畫裡沒有做的程式項目。** `BENCH_MODE=THROUGHPUT` 和 `freeze()`、`P2_SCHEDULE_ALT`：決定不做。profile 的計數器分執行緒：profile build 只用一個執行緒。in-place 的 1-bit 尾層：最後的 preset 都沒有尾層。`PORTABLE`（給沒有 IFMA 的主機的 binary）：沒有做。`LUT_PRESET`：沒有做，`lutpresets --cmake` 會印出 cmake 行；等 G-S4／G-S5 之後再決定。k = 4 的層：要先過 G-k4。`TWO_KEY_DIST`：備案，沒有用到。
+- **還沒調的效能項目。**
+  - R-R2（第 3 節 R4-2 b 部分）：block 的工作列在頁內錯開的方向，和每個 slot vector 前進的方向相同，可能有 4K aliasing；只影響速度，還沒量過【推論】。R4-3 b 部分的計時目標都達到，沒有跑調校的那一輪，所以還是原樣；要在 c8a 上量。
+  - R-R8：K_0 推出的 IFMA52 D = 4／5 body 每個 slot vector 有 2／4 次 stack 存取。沒有 preset 推出 K_0。
+  - VM-VM-1：沒有 AVX-512 的 CPU 上 `auto` 選 scalar block，比 `hexl` 慢（scatter／split ×1.8–2.3，single ×4.3–4.7 [M，熱的微基準]）。`KERNELS=AUTO` 選的是硬體支援的最寬指令集，不是最快的；這種 CPU 請用 `hexl`。
+- **由你決定的事**（括號裡是 R4 最後一步的預設）：
+  - `KERNELS` 的 build 預設（維持 `HEXL`；文件裡每個 preset 指令都加 `-DKERNELS=AUTO`）。改成 `AUTO` 只要改一行 CMake，最好在 c8a 的 G-K0 之後。
+  - `LUT_PRESET`（沒有做）。
+  - estimator 的結果（在你那邊跑）：結果出來之後要改 Param.h 的 Q、重新推導 Phase B、重跑關卡、記一份新的 golden。
+  - `auto` 在沒有 AVX-512 的 CPU 上（維持 scalar block，文件寫明改用 `hexl`）。也可以讓 `auto` 在只有 scalar 時改選 `hexl`：程式改動小、輸出不變，最好先在這種 CPU 上量過。
+  - F4 的門檻（K ≥ 4 組金鑰時，用金鑰之間的標準誤差，門檻 r + 2·SE_gate；K = 16 時單邊涵蓋 0.968，K = 4 時 0.930 [Exact]）。
+  - c8a 的實驗和哪些數字進論文（`docs/COMPARISON.md` 第 12 節；GCC 13 和開發機一樣，GCC 14 選做）。
+  - 其他預設：執行緒排程 `dynamic`、`FIXED_SEED` 是選項、VAR128 是實驗性的、4c 的設定是候選、CSPRNG 下一輪。
+  - n=4096、l_pos = 10 的 4c 列（第 3 節 R4-4 第二部分，×0.866 [Mod]）：不是 preset，沒有關卡，只記成候選。改成 preset 要多一條關卡和一列計時。
 - **n=1024**：只加了警告，沒有刪掉。要刪掉或重新選 q、h，由你決定。
-- **時間**：這台機器不是 c8a.xlarge，第 5 節只看倍數。論文格式的 100 次平均、batch latency，要在原機器上重量；GP25 基準也要用 2026-08-17 `8938ab5` 之後的版本重跑。
-- **失敗機率**：程式預設 `FAIL_TRIALS=100`；第 5 節的雜訊表為了時間只跑了 3 到 10 次（第一輪每組 6k 到 25k 個樣本，第二輪 2 萬到 3.3 萬個）。
-- **Joint search**：`scripts/noise_model.py search` 已經照文件改了三處（成本、雜訊、Q 和 ς² 的候選）。沒有安全度表時，安全度會標成 UNCHECKED；有了 Lattice Estimator 的 λ0 表（`--security-csv`），搜尋會檢查 base ring 的 λ0 − δ ≥ 128。Base ring 和 accumulator 的 DvW 條件仍要另外用原版 `estimator.sage` 檢查。
-- **P3-A 的安全度**：two-key 需要用 Lattice Estimator 確認稀疏金鑰 f_s 的參數（secret 權重 h、error σ_e；只用 K_0 時樣本數是 n，用上全部 K_l 時最多 ℓ·n），並用 DvW estimator 檢查 F 和 f_s。Sage 片段和紀錄表在 `docs/estimator_inputs.md` 第 3、4 節，報表也會印出每次執行的輸入。h 要不要降到 35／26／23，要看這些結果和 δ（第 6 節第 12 點）。
-- **P3-C 與 GP25 的比較**：2-bit LUT 的功能已經對等，比較表要在論文機器上用同一組 2-bit 參數重跑。3-bit 除了 n=8192 VAR8 換長 KS gadget 之外，都需要更大的 q，這裡沒有做。
-- **R4-1 的安全度（S4 與 f_s）**：`KS_QBITS` 的 preset 只有在原版 DvW estimator 和 Lattice Estimator 對 S4（使用者金鑰 F 在 Q′）和 f_s（σ_e = 1）都通過之後才能宣稱；輸入見第 3 節 R4-1 的「安全度的關卡」和 `docs/estimator_inputs.md`。n=2048 的 S4 先跑。
-- **R4-4 的安全度（S5 與 σ_min 的 f_s）**：`VAR16`–`VAR128` 的 Q 是從 DvW 擬合外推的（instance S5），f_s 的下限 σ_min = q/2^15 也還沒有估算；用之前要跑 `docs/estimator_inputs.md` 第 6 節（DvW 和 f′ 的 LWE 看法）和第 7 節（f_s 在 σ_min），紀錄 λ0 − δ ≥ 128（第 3 節 R4-4「安全度的關卡」）。
-- **R4-4 Phase B 的重新推導**：Phase B 要在 estimator 定下 Q 之後用 `lutpresets --acc-q` 重新推導（R4-4 第二部分）；變了的指令在新的 Q 上重跑 16 組金鑰的關卡（第 3 節 R4-4 第二部分「重新推導」）。
-- **R4-5 多執行緒的速度**：開發 VM 上只有成對的倍數，論文要用的數字要在 c8a 上量（design_threads 第 13 節）：
-  - 先看拓撲：`lscpu`（每個 core 幾個執行緒；如果 c8a.xlarge 的 4 個 vCPU 是 2 個 core 各 2 個 SMT 執行緒，T = 4 預期只有 ×2–2.6 [A]）、`numactl -H`，紀錄裡加上 `OMP_DISPLAY_ENV=true` 的輸出（GCC 13 對沒設的變數印的是預設值，例如 `OMP_NUM_THREADS = '1'`；執行緒數以報表的 `threads:` 行為準。報表的 `affinity` 從 R4-2 起是整個 team 可以用的 CPU 數，用 `OMP_PROC_BIND` 綁定時也正確，見第 3 節 R4-2「報表的 CPU 數」）。
-  - 每個要報的設定：`-DTHREADS=4 -DBENCH_THREADS=1,2,3,4 -DBENCH_ITERS=20`，`OMP_PROC_BIND=close OMP_PLACES=cores`，`NTRU_THREAD_SCHED=dynamic` 和 `static` 各一次（第 3 節 R4-5「怎麼量速度」）。量的時候機器上不能有其他工作（`OMP_WAIT_POLICY` 用預設值時，有其他負載的 T = 4 可能比 T = 1 還慢）；報表的 `threads:` 行要寫出 T 個執行緒，沒有「OpenMP gives ... a team of」的註記。
-  - 吞吐量：4 個單執行緒的 process 同時跑，每個用 `taskset` 綁一個 core。
-  - 16 vCPU 以上的機器：T = 1、2、4、8、12、16，n=2048 和 8192（對照 BatchBoot 的 Boot8 表）；n=8192 在多執行緒時可能受記憶體頻寬限制（design_threads 8.2 [Inf]）。
-  - 論文的主要比較仍是單執行緒的列；多執行緒另外列表，寫明 T、排程、綁定方式，並報 core-time per message。
-
-- **R4-3 Stack A（a 部分）**：沒有計時，第 3 節 R4-3 的效益都是模型 [Mod，± 3 個百分點]；a 部分單獨時 Stack A 的設定只在 `hexl` 上變快，`NTRU_KERNELS=auto` 下不比 R4-2 b 部分的列快。b 部分把 K = 8 和近似層接上 block（第 3 節 R4-3 b 部分），`auto` 下也走 block；它的 VM 計時是之後的階段。安全度：accumulator 的實例 (N, Q, ς²) 不變，但同一個 f_Q 下的 NTRU 樣本數變了（對今天同一個點的列 −5 % 到 +13 %）；這個個數重不重要還沒有定論，要不要放進 estimator 的紀錄由你決定。two-key 的 preset 自動選的 σ_e 跟著 schedule 的模型（8.72／17.47／43.31 [Mod]），f_s 的關卡 G-f_s 照舊在 σ_e = 1 跑（涵蓋每個 preset，plan §5 C4）。
-- **R4-2 kernel 的關卡 G-K0（c8a.xlarge，plan 8.2）**：在 repository 的根目錄跑 `sh scripts/experiments/kernels/build_and_run.sh > results_c8a.txt 2>&1`（開發 VM 上約 40 秒，含編譯；HEXL 不在 `/usr/local` 時加 `--hexl DIR`），把整個 `results_c8a.txt` 送回來（`scripts/README.md` 的 `experiments/` 一節）。門檻是 `layer_proto 2048 15 5` 的 C 列 median/A ≤ 0.85。乘加的 block 已接進 bootstrap（第 3 節 R4-2 b 部分），所以同一次也請跑整合之後的量測（design_kernels 11.3）：三個對等設定的 BOOTSTRAP（`-DBENCH_ITERS=100`），同一個 binary 交錯 `NTRU_KERNELS=hexl`、`auto`、`avx512` 和 `HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`，送回每次的 `kernels:` 行、平均 ± 標準差、`perf stat -e cycles,instructions` 和 peak RSS（`/usr/bin/time -v`）；再加 n=2048 對等設定的 `-DENABLE_PROFILE=ON` build 在 `hexl` 和 `auto` 下各段的時間（計數必須相同）。這些決定 `KERNELS` 的預設要不要改成 `AUTO`（plan 8.3 第 1 點，你決定）。
+- **Joint search**：`scripts/noise_model.py search` 沒有安全度表時，安全度會標成 UNCHECKED；有了 Lattice Estimator 的 λ0 表（`--security-csv`），搜尋會檢查 base ring 的 λ0 − δ ≥ 128。Base ring 和 accumulator 的 DvW 條件仍要另外用原版 `estimator.sage` 檢查。
+- **和 GP25、BatchBoot 的比較**：見 `docs/COMPARISON.md`（R4 之後的版本）。
 
 ## 8. Commit 清單
 
