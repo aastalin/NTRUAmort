@@ -962,9 +962,10 @@ inline void test_lut_binary(AmortizedScheme& scheme)
 // does not) is held to the model without the digit mean's part D = n N l_q sigma^2 / 4 (the model
 // counts E[d^2] = gamma2 = 1/4 + the digits' variance in its KSK-noise term: one sixth of that term at
 // base 4, half at base 2; D = 0 when the key switch runs at a raised Q', which scales it by (q/Q')^2),
-// so it reads about 1 at any base. The mean is bounded below 1 sigma; the pattern's variance over the
-// slots, whose own mean is about (2/3) D, below 10 D / E + 0.1 sigma^2 (15 times that mean plus room
-// for the estimate's sampling error when D is 0; the 1.19 key set needed about 9 times) and below 1.
+// so it reads about 1 at any base. The other two are bounded relative to their own size: the pattern's
+// variance over the slots (mean about (2/3) D) below 10 D / E + 0.1 sigma^2 (15 times that mean plus
+// room for the estimate's sampling error when D is 0; the 1.19 key set needed about 9 times), and the
+// mean (key-to-key sd sqrt(D / 3E): 0.16 sigma at base 4, 0.38 at base 2) below max(1, 5 sqrt(D / 3E)).
 inline void test_lut_end_to_end(uint64_t p)
 {
     printf("  [lut] end to end, p=%lu: f_Q = 1 + %lu f', P0 == original path, P2, chained bootstrap\n",
@@ -994,14 +995,15 @@ inline void test_lut_end_to_end(uint64_t p)
     const double spread  = std::sqrt(std::max(0.0, rms1*rms1 - mean1*mean1))/sigma;
     const double slot    = step1/std::sqrt(model.E_corrected - d_mean);             // slot to slot, against E - D
     const double pattern = std::sqrt(std::max(0.0, spread*spread - step1*step1/model.E_corrected));   // the key set's
-    const double pat_cap = std::min(1.0, std::sqrt(10.0*d_mean/model.E_corrected + 0.1));             // slot pattern
+    const double pat_cap = std::sqrt(10.0*d_mean/model.E_corrected + 0.1);                            // slot pattern
+    const double off_cap = std::max(1.0, 5.0*std::sqrt(d_mean/(3.0*model.E_corrected)));
     const double offset  = mean1/sigma;
     char msg[320];
     snprintf(msg, sizeof(msg), "P0 path: %zu/%lu outputs wrong (p=%lu); slot-to-slot spread / sqrt(E - D) %.3f; over sqrt(E): the "
-             "key's slot pattern %.3f (cap %.2f), mean %+.3f, spread around the mean %.3f, rms %.3f (sqrt(E) %.0f, D/E %.3f, half box %.0f)",
-             wrong1, static_cast<unsigned long>(n), static_cast<unsigned long>(p), slot, pattern, pat_cap, offset, spread, rms1/sigma,
-             sigma, d_mean/model.E_corrected, q/(4.0*p));
-    check(wrong1==0 && slot>0.8 && slot<1.15 && pattern<pat_cap && std::fabs(offset)<1.0, msg);
+             "key's slot pattern %.3f (cap %.2f), mean %+.3f (cap %.2f), spread around the mean %.3f, rms %.3f (sqrt(E) %.0f, D/E %.3f, "
+             "half box %.0f)", wrong1, static_cast<unsigned long>(n), static_cast<unsigned long>(p), slot, pattern, pat_cap, offset, off_cap,
+             spread, rms1/sigma, sigma, d_mean/model.E_corrected, q/(4.0*p));
+    check(wrong1==0 && slot>0.8 && slot<1.15 && pattern<pat_cap && std::fabs(offset)<off_cap, msg);
 
     Poly out_legacy = s.bootstrapping_legacy(ct, L1);
     check(hash_words(static_cast<const Poly&>(out_legacy).data(), n)==hash_words(static_cast<const Poly&>(out).data(), n),
