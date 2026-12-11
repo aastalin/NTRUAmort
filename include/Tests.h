@@ -30,6 +30,7 @@ inline bool check(bool ok, const char* what) {
     ++checks;
     if( ok ) printf("    [ ok ] %s\n", what);
     else   { ++failures; printf("    [FAIL] %s\n", what); }
+    std::fflush(stdout);   // R4-3b: every check line reaches a log before whatever runs next (a crash loses none)
     return ok;
 }
 
@@ -2217,12 +2218,13 @@ inline AmortizedScheme::P2Layer random_layer_k(const p2::LayerShape& s, size_t r
 }  // namespace lm
 
 // R4-3 (spec S4 4.1): random keys of a one-hot layer of any shape at the build's Q (random_p2_layer above: today's layers),
-// packed as panels where `ring` runs the layer blocked (its p2_blocked: exact K = 4 layers only), as make_p2_layer packs
+// packed as panels where `ring` runs the layer blocked (its p2_blocked), as make_p2_layer packs (R4-3b: the panels of the
+// layer's shape, K keys)
 inline AmortizedScheme::P2Layer random_p2_layer(const p2::LayerShape& s, size_t rows, bool k0_derived, std::mt19937_64& gen,
                                                 const AccRing* ring = nullptr)
 {
     AmortizedScheme::P2Layer key = lm::random_layer_k(s, rows, k0_derived, Q, gen);
-    if( ring && ring->p2_blocked(s, *ring->g, k0_derived) ) AmortizedScheme::pack_p2_layer(key, s.first ? 0 : 1, Q);
+    if( ring && ring->p2_blocked(s, *ring->g, k0_derived) ) AmortizedScheme::pack_p2_layer(key, s, Q);
     return key;
 }
 
@@ -4371,6 +4373,68 @@ inline AccRing reference_ring(const AmortizedScheme& scheme)
     return r;
 }
 
+// R4-3b: the [p2k] schedules of this build's l_pos that the [kern-*] groups run (test_schedules, defined with the [p2k]
+// tests further down): (a) Stack A and (b) with K = 8 layers, or with exact2 (exact 2-bit schedules only, for
+// P2_DERIVE_K0 builds) (d). Empty for a bit count test_schedules does not cover.
+inline std::vector<std::string> p2k_specs(bool exact2);
+
+// R4-3b: one plan per back end with blocks like backend_rings, made for the scheme's shape plus the P2 shapes `shapes`
+// (kern::Shape::p2_shapes: the per-shape steps a schedule's plan has); the rings are built per gadget (shape_ring)
+inline std::vector<std::unique_ptr<BackendRing>> shape_plans(AmortizedScheme& scheme, const kern::Caps& caps,
+                                                             const std::vector<kern::P2Shape>& shapes)
+{
+    std::vector<std::unique_ptr<BackendRing>> v;
+    kern::Shape sh = scheme.kernel_plan().shape;
+    sh.p2_shapes = shapes;
+    for( kern::Backend b : block_backends(caps) ) {
+        auto r = std::make_unique<BackendRing>();
+        r->b = b;
+        r->plan = kern::make_plan(b, "[kern-layer] R4-3b shapes", caps, Q, N, sh);
+        if( r->plan.ntt!=kern::NttEngine::HEXL ) {
+            r->eng = std::make_unique<kern::AccNtt>(scheme.get_engine_Q(), r->plan.ntt==kern::NttEngine::IFMA52 ? kern::Arith::IFMA52 : kern::Arith::U32, caps);
+        }
+        r->label = std::string(kern::name(b)) + " (NTT " + kern::name(r->plan.ntt) + ")";
+        v.push_back(std::move(r));
+    }
+    return v;
+}
+
+// R4-3b review (coverage): the step a one-hot layer must run under a MAC plan, written out here apart from the dispatch's
+// p2_blocked_rule (an exact K = 4 layer whose gadget fits its layer type's step runs that step, every other one-hot layer
+// its shape's step, a tail neither), and two steps compared by content (they may come from different plans). [kern-layer]
+// (6) and [kern-boot] check every layer with them, so a rule or a plan that silently leaves a layer with a block on the
+// reference body fails a check instead of only lowering a printed count.
+inline const kern::MacStep* expected_p2_step(const kern::MacPlan& mac, const p2::LayerShape& s, const helper::Gadget& g, bool derived)
+{
+    if( s.tail ) return nullptr;
+    const bool exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+    if( !exact && g.kind!=helper::Gadget::APPROX_ACC ) return nullptr;
+    if( exact && s.K==4 ) {
+        const kern::MacLayer l = kern::MacPlan::p2(s.first, derived);
+        if( g.L>=1 && g.L<=mac.at(l).D ) return mac.blocked(l) ? &mac.at(l) : nullptr;
+    }
+    return mac.p2_step(p2_mac_shape(s, g, derived));
+}
+inline bool same_step(const kern::MacStep* a, const kern::MacStep* b)
+{
+    if( !a || !b ) return !a && !b;
+    return a->set==b->set && a->fwd==b->fwd && a->K==b->K && a->exact==b->exact && a->D==b->D && a->generic==b->generic;
+}
+inline std::string step_name(const kern::MacStep* st)
+{
+    return st ? std::string(kern::name(st->set->arith)) + "/" + kern::name(st->fwd) : std::string("the reference body");
+}
+
+// the scheme's ring for the gadget g (ring_for: g's reference plan) under the plan and engine of br (null: the reference
+// bodies and HEXL's NTT)
+inline AccRing shape_ring(const AmortizedScheme& scheme, const helper::Gadget& g, const BackendRing* br)
+{
+    AccRing r = scheme.ring_for(g);
+    r.mac = br ? &br->plan.mac : nullptr;
+    r.eng = br ? br->eng.get() : nullptr;
+    return r;
+}
+
 }  // namespace klt
 
 // T4 [kern-layer]: the same accumulators and the same keys through the reference body and the blocked body of each back
@@ -4380,7 +4444,9 @@ inline AccRing reference_ring(const AmortizedScheme& scheme)
 // keys, K_0 stored and derived, as pieces: simulated owners P = 1, 3, 7, 64, n/A forward and reversed, fresh and on
 // stale rows, and real teams T = 2, 3, 4 in OpenMP builds; (3) the odd 1-bit layer (cmux_layer_ntt, rows j < rot
 // through ksk_aut) by row ranges; (4) the P0 path: the sign step and every CMux layer of two key coefficients, the
-// array hashed after each layer.
+// array hashed after each layer; (5) ep_ntt with both extra terms. R4-3b (spec S4 4.2): (6) the Stack A shapes (K = 8,
+// approximate gadgets, exact K = 4 with more digits) on the per-shape steps of every back end, the same way, and against
+// lm::layer_k; (7) the per-shape plan's choices (exactness in the bounds, null table entries, the generic-D flag).
 inline void test_kern_layer(AmortizedScheme& scheme)
 {
     printf("  [kern-layer] T4: the blocked bodies of every back end == the reference bodies (same accumulators, same keys, memcmp)\n");
@@ -4682,11 +4748,260 @@ inline void test_kern_layer(AmortizedScheme& scheme)
                  seen.c_str());
         check(ok, msg);
     }
+
+    // (6) R4-3b (spec S4 4.2): the Stack A layers on the blocks of every back end (the per-shape steps of spec S4 3.N). Shapes:
+    // every one-hot layer of the [p2k] schedules of this l_pos, (a) Stack A and (b) with K = 8 layers (klt::p2k_specs), and the
+    // fixed shapes of [p2k] T3 / T4: the first layer A5; middle K = 4 A4 at b = 1 and E5 / A4 at b = l_pos - 2; K = 8 E4 / A4 at
+    // b = 1 and E4 / A5 at b = l_pos - 3; M = K: K = 8 at w = n/8 and K = 4 at w = n/4, E4 / A4 each; all but the exact K = 4
+    // layers with at most L_acc digits (the layer types' steps: (1), (2) above). K_0 stored (an exact K = 4 shape also derived),
+    // random keys and their panels, the same for every back end. One plan per back end made with these shapes
+    // (klt::shape_plans: the per-shape steps of a schedule's plan), the ring of each shape's gadget under it. Per shape: the
+    // reference body (no MAC plan, HEXL's NTT) == lm::layer_k; under every back end the step the dispatch takes has the shape's
+    // K, exactness and D (critique F6 of the S4b review) and is the plan's step of that shape, and the layer, as a whole class
+    // and as pieces (P = 1, 3, 7, 64, n/A owners, forward and reversed, fresh and on stale rows; real teams in OpenMP builds),
+    // gives the reference body's n x N words (memcmp)
+    {
+        struct SC { p2::LayerShape sh; helper::Gadget g; bool der; std::string label; };
+        std::vector<SC> cases;
+        auto add = [&](p2::LayerShape sh, const helper::Gadget& g, const std::string& label) {
+            sh.gadget = 0;
+            const bool exact = g.kind==helper::Gadget::EXACT && g.drop==0;
+            if( exact && sh.K==4 && g.L<=L ) return;   // the layer types' steps: (1), (2)
+            for( int der=0; der<(exact && sh.K==4 ? 2 : 1); der++ ) {
+                bool dup = false;
+                for( const SC& c : cases ) {
+                    dup |= c.sh.first==sh.first && c.sh.K==sh.K && c.sh.bit_offset==sh.bit_offset && c.der==(der==1)
+                         && p2::detail::same_gadget(c.g, g);
+                }
+                if( !dup ) cases.push_back({ sh, g, der==1, label });
+            }
+        };
+        auto shape = [](bool first, uint32_t k, uint32_t b) {
+            p2::LayerShape s;
+            s.first = first;
+            s.k = k;
+            s.K = uint32_t(1) << k;
+            s.bit_offset = first ? 0 : b;
+            return s;
+        };
+        for( const std::string& spec : klt::p2k_specs(false) ) {
+            const p2::Schedule S = p2::Schedule::parse(spec, Q, l_pos, scheme.gadget_Q, 0);
+            for( size_t m=0; m<S.layers.size(); m++ ) {
+                if( !S.layers[m].tail ) add(S.layers[m], S.gadgets[S.layers[m].gadget], "schedule " + spec + " layer " + std::to_string(m));
+            }
+        }
+        const uint32_t lp = static_cast<uint32_t>(l_pos), nb = static_cast<uint32_t>(std::bit_width(n)) - 1;
+        auto tag = [](char kind, size_t Lt) { return helper::gadget_tag(kind, Lt, Q); };
+        add(shape(true, 2, 0), tag('A', 5), "T3 first A5");
+        add(shape(false, 2, 1), tag('A', 4), "T3 K = 4 A4 at b = 1");
+        if( lp>=3 ) {
+            add(shape(false, 2, lp-2), tag('E', 5), "T3 K = 4 E5 at b = l_pos - 2");
+            add(shape(false, 2, lp-2), tag('A', 4), "T3 K = 4 A4 at b = l_pos - 2");
+        }
+        add(shape(false, 3, 1), tag('E', 4), "T3 K = 8 E4 at b = 1");
+        add(shape(false, 3, 1), tag('A', 4), "T3 K = 8 A4 at b = 1");
+        if( lp>=4 ) {
+            add(shape(false, 3, lp-3), tag('E', 4), "T3 K = 8 E4 at b = l_pos - 3");
+            add(shape(false, 3, lp-3), tag('A', 5), "T3 K = 8 A5 at b = l_pos - 3");
+        }
+        add(shape(false, 3, nb-3), tag('E', 4), "T4 K = 8 E4 at M = 8");
+        add(shape(false, 3, nb-3), tag('A', 4), "T4 K = 8 A4 at M = 8");
+        add(shape(false, 2, nb-2), tag('E', 4), "T4 K = 4 E4 at M = 4");
+        add(shape(false, 2, nb-2), tag('A', 4), "T4 K = 4 A4 at M = 4");
+
+        std::vector<kern::P2Shape> pshapes;
+        for( const SC& c : cases ) {
+            const kern::P2Shape p = p2_mac_shape(c.sh, c.g, c.der);
+            if( std::find(pshapes.begin(), pshapes.end(), p)==pshapes.end() ) pshapes.push_back(p);
+        }
+        const auto plans = klt::shape_plans(scheme, caps, pshapes);
+        std::vector<size_t> nblocked(plans.size(), 0);
+        for( const SC& c : cases ) {
+            const p2::LayerShape& sh = c.sh;
+            const bool exact = c.g.kind==helper::Gadget::EXACT && c.g.drop==0;
+            AmortizedScheme::P2Layer key = lm::random_layer_k(sh, c.g.rows(), c.der, Q, gen);
+            AmortizedScheme::pack_p2_layer(key, sh, Q);
+            const Poly* sc = sh.first ? &scaled : nullptr;
+            const size_t w = lm::shape_shift(sh), M = n/w, A = par::layer_align(AmortizedScheme::kBlockS, sh.K, M);
+            const auto tcs = thread_cases({ 1, 3, 7, 64, static_cast<int>(n/A) }, 7, static_cast<int>(n/A));
+            std::string err, bad, notes;
+            auto runs = [&](auto&& f) {
+                try { f(); return true; }
+                catch( const std::exception& e ) { if( err.empty() ) err = e.what(); return false; }
+            };
+            const AccRing R0 = klt::shape_ring(scheme, c.g, nullptr);
+            lm::layer_k(R0, src.data(), src2.data(), sh, key, sc);
+            bool ok = runs([&] {
+                BootContext c0;
+                std::memcpy(ref.data(), src.data(), n*N*sizeof(uint64_t));
+                scheme.p2_layer(R0, c0, ref.data(), sh, key, sc);
+            });
+            const bool ref_model = ok && std::memcmp(ref.data(), src2.data(), n*N*sizeof(uint64_t))==0;
+            ok &= ref_model;
+            size_t most = 0;
+            int largest = 0;
+            for( size_t bi=0; bi<plans.size(); bi++ ) {
+                const klt::BackendRing& br = *plans[bi];
+                const AccRing R = klt::shape_ring(scheme, c.g, &br);
+                const kern::MacStep* st = R.p2_blocked(sh, c.g, c.der);
+                const kern::MacStep* want = klt::expected_p2_step(br.plan.mac, sh, c.g, c.der);   // R4-3b review (coverage)
+                notes += std::string(notes.empty() ? "" : ", ") + kern::name(br.b) + " ";
+                if( !klt::same_step(st, want) ) {
+                    ok = false;
+                    notes += "(dispatch NOT the plan's step " + klt::step_name(want) + ") ";
+                }
+                if( st ) {
+                    nblocked[bi]++;
+                    const bool f6 = st->K==sh.K && st->exact==exact && st->D==c.g.rows()
+                                 && st==br.plan.mac.p2_step(p2_mac_shape(sh, c.g, c.der));
+                    ok &= f6;
+                    notes += std::string(kern::name(st->set->arith)) + "/" + kern::name(st->fwd) + (st->generic ? " (generic D)" : "")
+                           + (f6 ? "" : " (step NOT of this shape)");
+                } else {
+                    notes += "reference body";
+                }
+                const bool whole = runs([&] {
+                    BootContext c1;
+                    std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                    scheme.p2_layer(R, c1, work.data(), sh, key, sc);
+                }) && std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                if( !whole && bad.empty() ) bad = "; first difference: " + br.label + ", whole classes";
+                ok &= whole;
+                for( const auto& tc : tcs ) {
+                    BootContext ctx;
+                    apply_case(ctx, tc);
+                    const char* wrong = nullptr;
+                    const bool ran = runs([&] {
+                        wrong = fresh_then_stale(ctx, [&](bool) {
+                            std::memcpy(work.data(), src.data(), n*N*sizeof(uint64_t));
+                            scheme.p2_layer(R, ctx, work.data(), sh, key, sc);
+                            return std::memcmp(work.data(), ref.data(), n*N*sizeof(uint64_t))==0;
+                        });
+                    });
+                    if( (!ran || wrong) && bad.empty() ) bad = "; first difference: " + br.label + ", " + case_name(tc) + ", " + (ran ? wrong : "threw");
+                    ok &= ran && !wrong;
+                    if( !ctx.plans.empty() ) most = std::max(most, ctx.plans.back().seams);
+                    largest = std::max(largest, ctx.last_team);
+                }
+            }
+            char m6[1500];
+            snprintf(m6, sizeof(m6), "R4-3b %s: %s, %s, K_0 %s: the reference body %s lm::layer_k; %s; whole classes and P = 1, 3, 7, 64, "
+                     "%zu owners (A = %zu), forward and reversed, fresh and on stale rows (up to %zu split pieces)%s: memcmp-equal to the "
+                     "reference body%s%s%s", c.label.c_str(), kern::name(p2_mac_shape(sh, c.g, c.der)).c_str(), helper::gadget_str(c.g).c_str(),
+                     c.der ? "derived" : "stored", ref_model ? "==" : "!=", notes.c_str(), n/A, A, most, real_teams_note(largest).c_str(),
+                     bad.c_str(), err.empty() ? "" : "; threw: ", err.c_str());
+            check(ok, m6);
+        }
+        std::string counts;
+        for( size_t bi=0; bi<plans.size(); bi++ ) {
+            counts += std::string(counts.empty() ? "" : ", ") + kern::name(plans[bi]->b) + " " + std::to_string(nblocked[bi]) + "/"
+                    + std::to_string(cases.size());
+        }
+        printf("    R4-3b shapes run blocked (the rest on the reference body, as their plans' bounds say): %s\n", counts.c_str());
+    }
+
+    // (7) R4-3b: the per-shape plan (kern::plan_mac over Shape::p2_shapes; the S4b review's F1, F2, F6). Exactness reaches the
+    // bound checks: an approximate K = 8 layer sums D digit products per source, so at Q = 108,986,369 with D = 3 it takes TWO_Q
+    // where the exact one takes the engine's RAW (ifma: U32 + Split52, avx512: U32 + DoubleMullo; 504 Q^2 > 2^62 > 344 Q^2), and at
+    // 203,274,241 under scalar with D = 4 CANON where the exact one takes HEXL's RAW (A = 4; 128 Q^2 > 2^62 > 104 Q^2) [Exact]. A null
+    // table entry refuses a set instead of failing at the lookup: K = 8 or approximate with K_0 derived plan the reference body,
+    // naming the missing entry (F1). MacStep::generic says when the table has no body of the shape's own D (F2): it equals "the
+    // MIDDLE (first layer: split) entry is the generic slot's" of the chosen set, for K = 8 and approximate D = 2..5 and K = 4
+    // exact D = 4, 5. A plan without shapes has no shape step and its kernels: line text has no schedule part (today's layout).
+    {
+        bool ok = true;
+        std::string seen;
+        auto steps_of = [&](kern::Backend b, kern::NttEngine e, uint64_t Qx, const std::vector<kern::P2Shape>& ps) {
+            kern::Shape sh;
+            sh.L_acc = L; sh.L_aut = scheme.gadget_aut.L; sh.K = 4;
+            sh.p2_shapes = ps;
+            return kern::plan_mac(b, caps, Qx, kern::kNttN, sh, e);
+        };
+        auto mid = [](size_t K, size_t D, bool exact, bool derived = false) {
+            kern::P2Shape p;
+            p.first = false; p.K = K; p.D = D; p.exact = exact; p.derived = derived;
+            return p;
+        };
+        auto is = [](const kern::MacStep* st, kern::MacArith a, kern::FwdMode f, uint64_t A) {
+            return st && st->path==kern::MacPath::BLOCKED && st->set->arith==a && st->fwd==f && st->A==A;
+        };
+        // F6 at the U32 edge under scalar (HEXL's NTT: RAW = 4, CANON)
+        {
+            const kern::MacPlan m = steps_of(kern::Backend::SCALAR, kern::NttEngine::HEXL, 203274241, { mid(8, 4, false), mid(8, 4, true) });
+            const bool f = is(m.p2_step(mid(8, 4, false)), kern::MacArith::SCALAR, kern::FwdMode::CANON, 1)
+                        && is(m.p2_step(mid(8, 4, true)), kern::MacArith::SCALAR, kern::FwdMode::RAW, 4);
+            ok &= f;
+            seen += std::string("scalar at 203274241, K = 8 D = 4: approximate CANON, exact RAW (A = 4)") + (f ? "" : " NOT");
+        }
+        // F6 at F3 under ifma / avx512 (the engines' RAW = 21)
+        if( caps.ifma() ) {
+            const kern::MacPlan m = steps_of(kern::Backend::IFMA, kern::NttEngine::IFMA52, 108986369, { mid(8, 3, false), mid(8, 3, true) });
+            const bool f = is(m.p2_step(mid(8, 3, false)), kern::MacArith::U32, kern::FwdMode::TWO_Q, 2)
+                        && is(m.p2_step(mid(8, 3, true)), kern::MacArith::U32, kern::FwdMode::RAW, kern::bounds::kFwdRawBound);
+            ok &= f;
+            seen += std::string("; ifma at 108986369, K = 8 D = 3: approximate U32 TWO_Q, exact U32 RAW") + (f ? "" : " NOT");
+        }
+        if( caps.avx512() ) {
+            const kern::MacPlan m = steps_of(kern::Backend::AVX512, kern::NttEngine::U32, 108986369, { mid(8, 3, false), mid(8, 3, true) });
+            const bool f = is(m.p2_step(mid(8, 3, false)), kern::MacArith::U32, kern::FwdMode::TWO_Q, 2)
+                        && is(m.p2_step(mid(8, 3, true)), kern::MacArith::U32, kern::FwdMode::RAW, kern::bounds::kFwdRawBound);
+            ok &= f;
+            seen += std::string("; avx512 at 108986369: the same") + (f ? "" : " NOT");
+        }
+        // F1: null entries (K = 8 with K_0 derived; approximate with K_0 derived) plan the reference body, naming the entry
+        {
+            const kern::MacPlan m = steps_of(kern::Backend::SCALAR, kern::NttEngine::HEXL, Q, { mid(8, 3, true, true), mid(4, 3, false, true) });
+            const kern::MacStep* d8 = m.shape_step(mid(8, 3, true, true));
+            const kern::MacStep* da = m.shape_step(mid(4, 3, false, true));
+            const bool f = d8 && d8->path==kern::MacPath::HELPER && d8->why.find("no K=8 exact PanelU32 derived")!=std::string::npos
+                        && d8->why.find("block in the table")!=std::string::npos && !m.p2_step(mid(8, 3, true, true))
+                        && da && da->path==kern::MacPath::HELPER && da->why.find("no K=4 approximate PanelU32 derived")!=std::string::npos;
+            ok &= f;
+            seen += std::string("; K = 8 and approximate with K_0 derived: the reference body (no block in the table)") + (f ? "" : " NOT");
+        }
+        // F2: generic against the table's entries, for the set each step chose
+        {
+            std::vector<kern::P2Shape> ps;
+            for( size_t D=2; D<=5; D++ ) { ps.push_back(mid(8, D, true)); ps.push_back(mid(8, D, false)); ps.push_back(mid(4, D, false)); }
+            ps.push_back(mid(4, 5, true));
+            kern::P2Shape fa;   // the first layer, approximate, D = 2 and 4 (split entries)
+            fa.first = true; fa.K = 4; fa.exact = false;
+            for( size_t D : { 2, 4 } ) { fa.D = D; ps.push_back(fa); }
+            const kern::MacPlan m = steps_of(kern::Backend::SCALAR, kern::NttEngine::HEXL, Q, ps);
+            size_t agree = 0, gen_n = 0, blocked_n = 0;
+            for( const auto& [p, st] : m.shape_steps ) {
+                if( st.path!=kern::MacPath::BLOCKED ) continue;
+                blocked_n++;
+                const unsigned ks = p.K==8 ? 1u : 0u, ex = p.exact ? 0u : 1u, ka = static_cast<unsigned>(kern::KeyAccess::PanelU32);
+                const unsigned mi = kern::mode_index(kern::MIDDLE);
+                const bool tab_generic = p.first ? st.set->split[ks][ex][ka][0][mi][kern::d_slot(p.D)]==st.set->split[ks][ex][ka][0][mi][kern::kDGeneric]
+                                                 : st.set->scatter[ks][ex][ka][0][mi][kern::d_slot(p.D)]==st.set->scatter[ks][ex][ka][0][mi][kern::kDGeneric];
+                agree += st.generic==tab_generic ? 1 : 0;
+                gen_n += st.generic ? 1 : 0;
+            }
+            const bool f = agree==blocked_n && blocked_n>0 && m.shape_steps.size()==ps.size();
+            ok &= f;
+            seen += "; MacStep::generic agrees with the table for " + std::to_string(agree) + " of the " + std::to_string(blocked_n)
+                  + " blocked of " + std::to_string(ps.size()) + " shapes (" + std::to_string(gen_n) + " on the generic body)";
+        }
+        // today's layout: no shape steps, no schedule part in the line
+        {
+            const kern::MacPlan m0 = steps_of(kern::Backend::SCALAR, kern::NttEngine::HEXL, Q, {});
+            const kern::MacPlan m1 = steps_of(kern::Backend::SCALAR, kern::NttEngine::HEXL, Q, { mid(8, 3, false) });
+            const bool f = m0.shape_steps.empty() && m0.line(true, false).find("schedule shapes")==std::string::npos
+                        && m1.line(true, false).find("schedule shapes (R4-3b): middle K=8 D=3 approximate: scatter blocks")!=std::string::npos;
+            ok &= f;
+            seen += std::string("; a plan without shapes has no schedule part in its line, one with a K = 8 shape lists it") + (f ? "" : " NOT");
+        }
+        snprintf(msg, sizeof(msg), "R4-3b per-shape plan: %s", seen.c_str());
+        check(ok, msg);
+    }
 }
 
 // T5 [kern-boot]: per mode one key generation with keep_poly_keys (P0 NAND and P2 NAND on one key set, p = 4 LUT on P2,
 // two-key P2 NAND), then the same ciphertexts bootstrapped under hexl and every back end with blocks (rebind_kernels_for_test:
-// a new plan and NTT engine over the kept keys, panels packed from them): the output ciphertexts are hash-identical
+// a new plan and NTT engine over the kept keys, panels packed from them): the output ciphertexts are hash-identical.
+// R4-3b (spec S4 4.2): the same for one key set per Stack A schedule (the build's, then [p2k]'s (a) and (b))
 inline void test_kern_boot()
 {
     printf("  [kern-boot] T5: the same ciphertexts bootstrapped under hexl and every back end (rebind_kernels_for_test): identical outputs\n");
@@ -4856,6 +5171,117 @@ inline void test_kern_boot()
                  rule_differs ? "DISAGREES" : "agrees on every layer", both ? "all" : "none", s3b_same ? "the same" : "DIFFERENT",
                  bytes.panels/1048576.0, bytes.poly/1048576.0, refusals.c_str(), wrong, static_cast<size_t>(n));
         check(ok, msg1);
+    }
+
+    // R4-3b (spec S4 4.2): one key set per Stack A schedule, bootstrapped under hexl and every back end with blocks
+    // (rebind_kernels_for_test: the plan of each back end made with the schedule's shapes, panels of each layer's own shape
+    // packed from the kept Poly keys): identical outputs. The schedules: the build's own (P2_SCHEDULE / ACC_DROP_BITS) when it
+    // sets one, then the [p2k] schedules (a) Stack A and (b) with K = 8 layers of this l_pos (P2_DERIVE_K0 builds, which refuse
+    // approximate and 3-bit layers: (d), an exact 2-bit schedule whose first layer has more digits than the build's gadget, a
+    // derived exact K = 4 shape step). Two keys and the key switch at the raised Q' where the build sets KS_QBITS, else one key
+    // and the key switch at q. These key generations draw from the RNG: in FIXED_SEED builds the groups after [kern-boot]
+    // draw other keys than before R4-3b (their checks do not depend on which).
+    {
+        std::vector<std::pair<std::string, uint32_t>> scheds;
+        if( *p2_schedule_spec || acc_drop_bits ) scheds.push_back({ p2_schedule_spec, acc_drop_bits });
+#ifdef P2_DERIVE_K0
+        const std::vector<std::string> specs = klt::p2k_specs(true);
+#else
+        const std::vector<std::string> specs = klt::p2k_specs(false);
+#endif
+        for( const std::string& sp : specs ) {
+            if( std::find(scheds.begin(), scheds.end(), std::make_pair(sp, uint32_t(0)))==scheds.end() ) scheds.push_back({ sp, 0 });
+        }
+        if( scheds.empty() ) {
+            printf("    skip: R4-3b key sets: no schedule for l_pos = %zu (test_schedules covers 7..11 bits) and none set by the build\n", l_pos);
+        }
+        const bool raised = ks_qbits!=0;
+        for( const auto& [spec, drop] : scheds ) {
+            AmortizedScheme s;
+            if( raised ) {
+                s.set_two_key(true);
+                s.set_ks_modulus(ks_mod_for_bits(static_cast<int>(ks_qbits)));
+            }
+            s.set_keep_poly_keys(true);
+            fit_test_noise(s);   // R4-4
+            KeygenSteps steps;
+            steps.p2_keys = true;
+            const std::string sp = spec;
+            const uint32_t db = drop;
+            steps.p2_schedule = [sp, db](AmortizedScheme& t) { t.set_p2_schedule(sp, db); };
+            if( raised ) steps.two_key = [](AmortizedScheme& t) { t.gen_two_key_ksk(40.0); };
+            gen_amortized_keys(s, steps);
+            Poly pt_a = generate_random_binary(n, q), pt_b = generate_random_binary(n, q);
+            auto ct_a = s.encrypt(pt_a, delta_q), ct_b = s.encrypt(pt_b, delta_q);
+            const Poly ct = s.nand(ct_a, ct_b);
+            const p2::Schedule& S = s.p2_schedule();
+            std::vector<uint64_t> h;
+            std::string err, notes;
+            // R4-3b review (coverage): every one-hot layer runs the step of a plan made here with the schedule's shapes
+            // (computed from the layers, not by kernel_shape()): first the production plan (set_p2_schedule's re-plan,
+            // before any rebind; under hexl both sides are the reference body), then each back end after the rebind
+            std::vector<kern::P2Shape> pshapes;
+            for( size_t m=0; m<S.layers.size(); m++ ) {
+                if( S.layers[m].tail ) continue;
+                const AccRing r = s.layer_ring(m);
+                const kern::P2Shape p = p2_mac_shape(S.layers[m], *r.g, s.get_p2_layers()[0][m].k0_derived);
+                if( std::find(pshapes.begin(), pshapes.end(), p)==pshapes.end() ) pshapes.push_back(p);
+            }
+            kern::Shape osh = s.kernel_plan().shape;
+            osh.p2_shapes = pshapes;
+            std::string wrong;
+            auto layers_as_planned = [&](const kern::Plan& op, const std::string& under) {
+                for( size_t m=0; m<S.layers.size() && wrong.empty(); m++ ) {
+                    if( S.layers[m].tail ) continue;
+                    const AccRing r = s.layer_ring(m);
+                    const bool der = s.get_p2_layers()[0][m].k0_derived;
+                    const kern::MacStep* st = r.p2_blocked(S.layers[m], *r.g, der);
+                    const kern::MacStep* want = klt::expected_p2_step(op.mac, S.layers[m], *r.g, der);
+                    if( !klt::same_step(st, want) ) {
+                        wrong = "; " + under + ", layer " + std::to_string(m) + ": dispatch " + klt::step_name(st)
+                              + ", the plan with the schedule's shapes " + klt::step_name(want);
+                    }
+                }
+            };
+            try {
+                const kern::Plan& kp = s.kernel_plan();
+                layers_as_planned(kern::make_plan(kp.requested, "[kern-boot] the schedule's shapes", kp.caps, kp.Q, kp.N, osh),
+                                  std::string("production plan (") + kern::name(kp.resolved) + ")");
+            } catch( const std::exception& e ) {
+                if( err.empty() ) err = std::string(" (production plan check threw: ") + e.what() + ")";
+            }
+            for( kern::Backend b : bs ) {
+                try {
+                    s.rebind_kernels_for_test(b, &caps);
+                    Poly c = ct;
+                    const Poly out = s.bootstrapping_p2(c);
+                    h.push_back(hash_words(out.data(), n));
+                    layers_as_planned(kern::make_plan(b, "[kern-boot] the schedule's shapes", caps, Q, N, osh), kern::name(b));
+                    // the layers this back end's plan runs blocked (the dispatch's predicate), and its shape steps
+                    size_t blocked = 0, onehot = 0;
+                    for( size_t m=0; m<S.layers.size(); m++ ) {
+                        if( S.layers[m].tail ) continue;
+                        onehot++;
+                        const AccRing r = s.layer_ring(m);
+                        blocked += r.p2_blocked(S.layers[m], *r.g, s.get_p2_layers()[0][m].k0_derived) ? 1 : 0;
+                    }
+                    notes += std::string(notes.empty() ? "" : ", ") + kern::name(b) + " " + std::to_string(blocked) + "/" + std::to_string(onehot);
+                } catch( const std::exception& e ) {
+                    if( err.empty() ) err = std::string(" (") + kern::name(b) + " threw: " + e.what() + ")";
+                    h.push_back(0);
+                }
+            }
+            bool same = err.empty();
+            for( size_t i=1; i<h.size(); i++ ) same &= h[i]==h[0];
+            try { s.rebind_kernels_for_test(kern::Backend::HEXL, &caps); } catch( const std::exception& e ) { same = false; err += e.what(); }
+            err = wrong + err;
+            char m8[1100];
+            snprintf(m8, sizeof(m8), "R4-3b P2 NAND under schedule %s%s%s (%s, key switch at %s): output hash %016llx under %s (one-hot layers "
+                     "blocked: %s)%s", spec.empty() ? "(today's layout)" : spec.c_str(), drop ? ", ACC_DROP_BITS=" : "",
+                     drop ? std::to_string(drop).c_str() : "", raised ? "two keys" : "one key", raised ? "Q'" : "q",
+                     static_cast<unsigned long long>(h.empty() ? 0 : h[0]), same ? names.c_str() : "SOME back ends differ", notes.c_str(), err.c_str());
+            check(same && wrong.empty(), m8);
+        }
     }
 }
 
@@ -6135,6 +6561,15 @@ inline const TestSchedules* test_schedules(size_t lpos)
     };
     const size_t bits = lpos + 1;
     return bits>=7 && bits<=11 ? &rows[bits-7] : nullptr;
+}
+
+// R4-3b: the [kern-*] groups' schedules (declared in namespace klt, above the groups)
+inline std::vector<std::string> klt::p2k_specs(bool exact2)
+{
+    const TestSchedules* ts = test_schedules(l_pos);
+    if( !ts ) return {};
+    if( exact2 ) return { ts->d };
+    return { ts->a, ts->b };
 }
 
 namespace p2k {

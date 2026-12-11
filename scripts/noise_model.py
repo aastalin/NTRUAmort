@@ -793,8 +793,9 @@ def bsk_bytes(p: Params, scheme: str, k0_derived: bool = False, word_bytes: int 
     (legacy, p0a: bsk_sgn / bsk_pos) and the keys of an odd last 1-bit layer (p2_last) stay 8-byte Poly rows
     under every back end (spec R4-2b A5), so word_bytes changes only the 2-bit layers' share.
     R4-3, with a P2 schedule: h N sum_m EncV_m R_m words (R_m rows per EncV of layer m's gadget); word_bytes = 4
-    applies to the one-hot layers that run blocked (layer_blocked: S4a "current" exact K = 4 layers with
-    L <= L_Q; blocks = "all", S4b: every one-hot layer), the tail stays 8-byte rows."""
+    applies to the one-hot layers that run blocked (layer_blocked: since R4-3b every one-hot layer, the back end's
+    bounds not consulted, as for today's layout; S4a's rule: exact K = 4 layers with L <= L_Q), the tail stays
+    8-byte rows."""
     if scheme not in SCHEMES:
         raise ValueError(scheme)
     if word_bytes not in (4, 8):
@@ -1025,6 +1026,18 @@ _ROUND1_VM = dict(c_tr=8.317 / 4, c_mac=0.2988, c_dec=0.822, c_move=0.309, c_mon
 #     Split52 0.483; the scatter and split blocks' in-situ ratios were within 0-6 % of their hot ones that day) [M, hot
 #     micro-benchmark]; HELPER (a layer type whose bounds fail runs the reference body) = hexl-vm's; c_move1 =
 #     hexl-vm's [A].
+#   R4-3b (spec S4 3.N, 6.3): kernels-vm's c_mac "IFMA52/K8" and "U32/K8", one key-digit product of a K = 8 one-hot
+#     layer on its blocks (K slot 1, S = 8), from S4b's timing: the profile build of the n=2048 2^-100 point
+#     (2/A5,3/A4,3/A5 + KS(4,8,4); layer 0 K = 4, layers 1-2 K = 8), 16 two-process ABAB pairs of one binary, hexl
+#     against auto (IFMA52 + Split52 blocks) and against HEXL_DISABLE_AVX512IFMA=1 (the avx512 back end's U32 +
+#     DoubleMullo blocks, the proxy the K = 4 U32 values came from), the same counts under every back end: the
+#     medians of the pairs' MAC-segment ratios r = 0.22695 (IFMA52) and 0.32327 (U32) [M] (_R4_3B_MAC_RATIO).  Per key
+#     coefficient the point's MAC is 72 c_mac + 4 c_mono on the reference body (hexl-vm's, = kernels-vm's HELPER)
+#     and 16 c_mac + 4 c_mono (layer 0, priced at the set's K = 4 values [A]) + 56 c_mac["<path>/K8"] on the blocks,
+#     so c_mac["<path>/K8"] = (r (72 x 0.2494 + 4 x 0.5291) - 16 c_mac - 4 c_mono) / 56: IFMA52 0.04929 (x0.198 of
+#     the reference product; the S4b gate's in-situ harness had 0.218), U32 0.07319 (x0.293; the gate's U32 +
+#     Split52 0.314).  They differ from the K = 4 values by -18.8 % and -16.7 %, more than 10 %, so the variants
+#     stay (spec S4 6.3).  No K = 4 value and no label changed: schedule-free outputs stay byte-identical.
 UNIT_COSTS = {
     "hexl-vm": dict(name="hexl-vm", backend="hexl",
                     label="dev VM, hexl back end: R4-2b ABAB profile of the n=2048 parity row (b5047b3, 20 pairs, "
@@ -1040,7 +1053,7 @@ UNIT_COSTS = {
               "(HEXL_DISABLE_AVX512IFMA=1), single key from the hot bench line, HELPER = hexl-vm's [M]; c_move1, "
               "c_fixed(4096/8192), c_ks as hexl-vm [A]",
         c_tr={"RAW": 1.602, "TWO_Q": 1.662, "CANON": 1.689},
-        c_mac={"IFMA52": 0.06072, "U32": 0.08791, "HELPER": 0.2494},
+        c_mac={"IFMA52": 0.06072, "U32": 0.08791, "HELPER": 0.2494, "IFMA52/K8": 0.04929, "U32/K8": 0.07319},
         c_dec=0.8905, c_move=0.3035,
         c_mono={"IFMA52": 0.206, "U32": 0.2459, "HELPER": 0.5291},
         c_mac1={"IFMA52": 0.1584, "U32": 0.1612, "HELPER": 0.3338},
@@ -1051,6 +1064,9 @@ UNIT_COSTS = {
 # = sign + cmux; outside = conversion, external KS stage and untimed), which the presets reproduce (selftest)
 _R4_2B_PROFILE = {"hexl-vm": dict(transforms=1601.4, MAC=1015.0, decomposition=167.0, move=59.9, outside=95.9),
                   "kernels-vm": dict(transforms=1528.7, MAC=261.4, decomposition=163.9, move=55.8, outside=93.6)}
+# The R4-3b timing's MAC-segment ratios (medians of 16 ABAB pairs of the profile build at the n=2048 2^-100 point, the
+# blocks against hexl; spec S4 6.3), from which kernels-vm's "<path>/K8" values come (selftest)
+_R4_3B_MAC_RATIO = {"IFMA52": 0.22695, "U32": 0.32327}
 DEFAULT_COST_SETS = ("hexl-vm", "kernels-vm")
 
 
@@ -1217,8 +1233,9 @@ def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_der
 
 SCHED_MIN_L, SCHED_MAX_L = 2, 15   # E<L> / A<L>: L in 2..15 (CMake P2_SCHEDULE; L + 1 <= helper::kMaxTerms = 16)
 ACC_DROP_BITS_MAX = 20             # CMake ACC_DROP_BITS: ^[1-9][0-9]?$ and <= 20
-STACKA_BLOCKS = False              # S4a: S3b's blocks run only exact K = 4 layers ("current" is the S4a rule); S4b
-                                   # sets True and "current" becomes "all" (every layer on its own blocks)
+STACKA_BLOCKS = True               # R4-3b (S4b): the C++ blocks run K = 8 and approximate layers too, so "current" (the
+                                   # rule of the C++ code) is "all" (_layer_step); False gives back S4a's rule, in which
+                                   # only exact K = 4 layers with L <= L_Q ran S3b's blocks
 BLOCK_MODES = ("current", "all")
 _HELPER = ("HELPER", "CANON")      # the reference body (digit rows CANON)
 _K0_REASON = ("the derivation needs <g^-1(c), g> = c, false for an approximate gadget, and a derived 3-bit layer "
@@ -1476,56 +1493,82 @@ def resolve_blocks(blocks: str) -> str:
 
 
 def layer_blocked(p: Params, m: int, blocks: str = "current") -> bool:
-    """Whether one-hot layer m of p.schedule runs on blocks (and stores 32-bit panels): S4a ("current"): an exact
-    K = 4 layer with L <= L_Q (the P2 type step's D = L_acc of gadget_Q, C++ AccRing::p2_blocked); "all" (S4b): every
-    one-hot layer.  The back end's bounds are not consulted (as bsk_bytes(word_bytes=4) for today's layout)."""
+    """Whether one-hot layer m of p.schedule runs on blocks (and stores 32-bit panels), for bsk_bytes(word_bytes=4):
+    "all" (R4-3b, S4b; "current" since STACKA_BLOCKS): every one-hot layer; S4a's rule ("current" with STACKA_BLOCKS
+    False): an exact K = 4 layer with L <= L_Q (the P2 type step's D = L_acc of gadget_Q).  The back end's bounds
+    are not consulted, as bsk_bytes(word_bytes=4) does for today's layout: a layer whose every block fails its bounds
+    on a back end runs the reference body there, and C++ keeps its keys as 8-byte rows (mac_plan_layers gives the
+    plan of a back end)."""
     s = p.schedule[m]
     if s.k == 1:
         return False
     return resolve_blocks(blocks) == "all" or (s.exact and s.K == 4 and s.L <= p.L_Q)
 
 
-def _layer_step(p: Params, s: LayerSpec, role: str, backend: str, mode: str, types, k0_derived: bool = False):
-    """(MAC path, forward mode) of one layer; role 'first' | 'middle' | 'tail'; types = mac_plan(p, backend, ...)."""
-    if backend == "hexl":
+def _own_step(p: Params, backend: str, **shape) -> tuple[str, str]:
+    """The first (block set, forward mode) whose every bound holds for a block of this shape (block_bounds_ok), block
+    sets in the back end's order and modes from the laziest (as kern::plan_mac's shape steps), or the reference body.
+    A shape the block tables lack (include/kernels/abi.h: no K = 8 split, no K = 8 or approximate derived K_0) runs the
+    reference body, as plan_mac refuses a set with a null entry; no schedule has such a layer (k_0 = 2, and K_0 is
+    derived only in exact 2-bit layers)."""
+    if shape.get("K", 4) == 8 and (shape["kind"] == "split" or shape.get("derived", False)):
         return _HELPER
-    if mode == "current":          # the S4a rule of C++ AccRing::p2_blocked / blocked(l, L)
-        if role == "tail":
-            return types["odd"] if (s.exact and s.L <= max(p.L_Q, p.L_aut)) else _HELPER
-        return types[role] if (s.exact and s.K == 4 and s.L <= p.L_Q) else _HELPER
-    if role == "tail":
-        shape = dict(kind="single", D=s.rows, extra=1, exact=s.exact)
-    elif role == "first":
-        shape = dict(kind="split", D=s.rows, K=s.K, exact=s.exact)
-    else:
-        shape = dict(kind="scatter", D=s.rows, K=s.K, derived=k0_derived and s.k == 2 and s.exact, exact=s.exact)
     return next(((arith, md) for arith, sum_bits in _BACKEND_MACS[backend] for md, A in fwd_modes(p.Q, backend)
                  if block_bounds_ok(arith, p.Q, A=A, sum_bits=sum_bits, **shape)), _HELPER)
 
 
+def _layer_step(p: Params, s: LayerSpec, role: str, backend: str, mode: str, types, k0_derived: bool = False):
+    """(MAC path, forward mode) of one layer; role 'first' | 'middle' | 'tail'; types = mac_plan(p, backend, ...).
+    The rule of the C++ code: p2_blocked_rule (include/NTRU.h) for a one-hot layer, blocked_step (src/NTRU.cpp) for
+    the tail's CMux step.
+      tail      an exact gadget with L <= max(L_Q, L_aut) (the single steps' D) takes mac_plan's "odd" step, any other
+                tail the reference body (C++ has no single blocks of an approximate gadget)
+      one-hot   an exact K = 4 layer with L <= L_Q (the P2 type step's D = L_acc) takes its type's step of mac_plan
+                (first or middle: S3b's blocks, or the reference body where that step is refused); every other one-hot
+                layer (K = 8, approximate, exact with L > L_Q): mode "all" (R4-3b, S4b: MacPlan::p2_step, the plan's
+                shape step) its own shape (K, D = rows, exact, K_0 derived) through block_bounds_ok, mode "current"
+                (S4a's rule, STACKA_BLOCKS False) the reference body.
+    The shapes the C++ tables lack (a K = 8 first layer, K = 8 or approximate with K_0 derived: _own_step refuses them)
+    never occur: k_0 = 2, and check_schedule_k0 derives K_0 only in exact 2-bit layers."""
+    if backend == "hexl":
+        return _HELPER
+    if role == "tail":
+        return types["odd"] if (s.exact and s.L <= max(p.L_Q, p.L_aut)) else _HELPER
+    if s.exact and s.K == 4 and s.L <= p.L_Q:
+        return types[role]
+    if mode == "current":
+        return _HELPER
+    if role == "first":
+        return _own_step(p, backend, kind="split", D=s.rows, K=s.K, exact=s.exact)
+    return _own_step(p, backend, kind="scatter", D=s.rows, K=s.K, derived=k0_derived and s.k == 2 and s.exact,
+                     exact=s.exact)
+
+
 def mac_plan_layers(p: Params, backend: str = "ifma", *, k0_derived: bool = False,
                     blocks: str = "current") -> list[tuple[str, str]]:
-    """(MAC path, forward mode) per layer of p.schedule (today's layout without one), first to last.
-    blocks = "current" mirrors the C++ rule of this commit (STACKA_BLOCKS = False, S4a): a one-hot layer takes its
-    type's entry of mac_plan(p, backend, k0_derived) (first or middle) iff its gadget is exact, K = 4 and
-    L <= len(p.acc_widths) (the type step's D = L_acc); every other one-hot layer (K = 8, approximate, exact with
-    L > L_Q) runs the reference body ("HELPER", "CANON"); the tail takes the "odd" entry iff its gadget is exact and
-    L <= max(L_Q, L_aut) (the single step's D).  blocks = "all" is the S4b plan: every layer through block_bounds_ok
-    with its own shape (K, D = rows, exact, derived), block sets in the back end's order and modes laziest first (as
-    mac_plan).  The ksk_aut steps of a tail keep mac_plan(...)["aut"].  hexl: every layer HELPER CANON."""
+    """(MAC path, forward mode) per layer of p.schedule (today's layout without one), first to last, by the rule of
+    _layer_step.  blocks = "current" is the rule of the C++ code, since R4-3b (STACKA_BLOCKS) the same as "all": an
+    exact K = 4 one-hot layer with L <= len(p.acc_widths) (the type step's D = L_acc) takes its type's entry of
+    mac_plan(p, backend, k0_derived) (first or middle); every other one-hot layer (K = 8, approximate, exact with
+    L > L_Q) its own shape through block_bounds_ok (K, D = rows, exact, derived), block sets in the back end's order
+    and modes laziest first (as mac_plan; C++ MacPlan::p2_step); the tail takes the "odd" entry iff its gadget is
+    exact and L <= max(L_Q, L_aut) (the single step's D), else the reference body ("HELPER", "CANON").  With
+    STACKA_BLOCKS False "current" is S4a's rule: the own-shape layers run the reference body.  The ksk_aut steps of a
+    tail keep mac_plan(...)["aut"].  hexl: every layer HELPER CANON."""
     sched = p.schedule if p.schedule is not None else today_schedule(p)
     check_schedule_k0(sched, k0_derived)
     mode = resolve_blocks(blocks)
     if backend != "hexl" and backend not in _BACKEND_MACS:
         raise ValueError(f"unknown kernel back end {backend!r} (one of {', '.join(BACKENDS)})")
-    types = mac_plan(p, backend, k0_derived=k0_derived) if (backend != "hexl" and mode == "current") else None
+    types = mac_plan(p, backend, k0_derived=k0_derived) if backend != "hexl" else None
     return [_layer_step(p, s, "tail" if s.k == 1 else "first" if m == 0 else "middle", backend, mode, types, k0_derived)
             for m, s in enumerate(sched)]
 
 
 def _unit_mac(C: dict, path: str, K: int) -> float:
     """c_mac of a layer with K one-hot keys: the set's "<path>/K8" variant for K = 8 when it has one, else the
-    path's value (until S4b's timing measures K = 8 blocks, a K = 8 layer is priced at the K = 4 factor)."""
+    path's value (a set without K8 variants prices a K = 8 layer at the K = 4 factor; kernels-vm has IFMA52/K8 and
+    U32/K8 since R4-3b, from S4b's timing profile)."""
     v = C["c_mac"]
     if K == 8 and isinstance(v, dict) and f"{path}/K8" in v:
         return v[f"{path}/K8"]
@@ -1650,7 +1693,7 @@ def schedule_front(p: Params, C: dict, opts, *, max_k: int = 3, blocks: str = "c
     the first layer (k = 2: E/A of opts) and an optional 1-bit tail are added after.  Noise: the per-layer bracket
     with K_0 stored (E_ACC0 + h sum(digit + dropped) + E_ksaut with a tail)."""
     mode, backend = resolve_blocks(blocks), C["backend"]
-    types = mac_plan(p, backend) if (backend != "hexl" and mode == "current") else None
+    types = mac_plan(p, backend) if backend != "hexl" else None
     fv = 4 * p.p_msg * p.p_msg * p.v
 
     def cost(s, role):
@@ -1770,15 +1813,17 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
                      claim: int | None = None, fixed_sigma: bool = False, qsigma_bits: int = 0) -> list[dict]:
     """The Stack A schedule search (design_stacka 4.5; spec S4 3.K), the one engine of R4 (S5b's lutpresets passes
     exactly one cost set).  Inputs only from p: n, q, h, l_pos, Q, s2, msg_bits, the default gadget (acc_widths: the
-    build's gadget_Q, whose L_acc decides which exact K = 4 layers run blocked under blocks="current") and the aut
-    gadget (preset or explicit, critique F4); p's KS gadget and two-key fields are ignored.
+    build's gadget_Q, whose L_acc decides which exact K = 4 layers take S3b's type steps, L <= L_acc, and which their
+    own shapes; under S4a's rule only the former ran blocked) and the aut gadget (preset or explicit, critique F4);
+    p's KS gadget and two-key fields are ignored.
     One DP per cost set (schedule_front): for each external-KS gadget (at q: KS_BASES and every drop; ks_qbits = b:
     at Q', KS_BASES_RAISED with l' <= 4), and each front point the gadget admits, a feasible row: log2 p_fail <=
     target with one key, or with two keys at sigma_e = sigma_floor (NAND E_out + V_2k/4; LUT kappa E_out + E_round
     + V_2k).  The front of a set holds the DP's schedules on p's gadget_Q and the uniform layouts (today's layout
     with one exact E<L> per L of Ls, built with ACC_WIDTHS = E<L> and no P2_SCHEDULE: item 1's rows, today's row
     among them; row field uniform), so a set's winner never costs more than its uniform rows at the same KS gadget,
-    although under blocks = "current" the DP prices E<L> layers with L > L_Q at the reference MAC.  Per set its
+    even where the DP prices an E<L> layer above the uniform build's (S4a's rule: L > L_Q at the reference MAC; since
+    R4-3b: L < L_Q on the type step checked at D = L_Q, whose forward mode can be less lazy than at D = L).  Per set its
     `top` cheapest rows (Pareto front points x KS gadgets; per layout and digit count the gadget with the lowest
     p_fail); the set's cheapest is its winner (row field winner_of).  The returned rows are the union over the sets
     (deduplicated), each with its cost and ratio (to that set's today_row) under every set, ordered by the rank set's
@@ -1842,9 +1887,10 @@ def search_schedules(p: Params, target: float, *, cost_sets=DEFAULT_COST_SETS, r
             front = _pareto(upts)
         else:
             # the DP's schedules on p's gadget_Q and the uniform layouts.  A DP point with a uniform layout's layers is
-            # that layout built on gadget_Q (P2_SCHEDULE of E<L> tags): the same noise, but under blocks = "current"
-            # its E<L> layers run blocked only if L <= L_Q.  Of the two builds the cheaper stays (on a tie the uniform
-            # one, the plain build), so no layout is listed twice and no set's winner costs more than its uniform rows.
+            # that layout built on gadget_Q (P2_SCHEDULE of E<L> tags): the same noise, but its plan can differ (S4a's
+            # rule: E<L> layers ran blocked only if L <= L_Q; since R4-3b an E<L> layer with L < L_Q takes the type step
+            # checked at D = L_Q).  Of the two builds the cheaper stays (on a tie the uniform one, the plain build), so
+            # no layout is listed twice and no set's winner costs more than its uniform rows.
             dp = schedule_front(p, C, opts, max_k=max_k, blocks=blocks)
             ucost = {lay: c for c, _, lay, _ in upts}
             dcost = {lay: c for c, _, lay in dp if lay in ucost}
@@ -3328,8 +3374,9 @@ def cmd_eval(a) -> int:
                                             else "") + ")")
             if sched:                # R4-3: panels only for the layers that run blocked
                 print(f"  R4-3: 32-bit panels for the one-hot layers that run blocked ({resolve_blocks(blocks)}: "
-                      + ("every one-hot layer" if resolve_blocks(blocks) == "all" else "exact K = 4 layers with "
-                         f"L <= L_Q = {p.L_Q}") + "); the other layers and a tail stay 8-byte rows")
+                      + ("every one-hot layer, the back end's bounds not consulted); a tail stays 8-byte rows"
+                         if resolve_blocks(blocks) == "all" else
+                         f"exact K = 4 layers with L <= L_Q = {p.L_Q}); the other layers and a tail stay 8-byte rows"))
 
     if segs is not None:             # R4-2b: --cost segments
         print(f"\n-- segment cost model per message, us (P2: "
@@ -4607,8 +4654,10 @@ def cmd_schedule(a) -> int:
     print(f"blocks: {resolve_blocks(blocks)} ("
           + ("S4a: in a schedule, exact K = 4 layers with L <= L_Q run S3b's blocks, K = 8 and approximate layers the "
              "reference MAC; a uniform row (ACC_WIDTHS = E<L>) runs S3b's plan, so no set's winner costs more than its "
-             "uniform rows" if resolve_blocks(blocks) == "current" else "S4b: every layer on its own blocks; K = 8 "
-             "layers priced at c_mac '<path>/K8', else at the K = 4 value") + ")")
+             "uniform rows" if resolve_blocks(blocks) == "current" else "R4-3b: exact K = 4 layers with L <= L_Q on "
+             "S3b's type steps, every other one-hot layer on its own blocks where their bounds hold, a tail on the "
+             "single blocks if exact with L <= max(L_Q, L_aut); K = 8 layers priced at c_mac '<path>/K8', else at the "
+             "K = 4 value") + ")")
     for C in sets:
         print(f"cost set {C['name']} (back end {C['backend']}): {C['label']}")
     for n, t in todays.items():
@@ -5920,6 +5969,15 @@ def selftest_stacka(expect) -> None:
 
     def sched(p, spec, drop=0):
         return replace(p, schedule=parse_schedule(spec, p.Q, p.l_pos, p.acc_widths, drop), acc_drop=drop)
+
+    def s4a_rule(fn):
+        """fn() under S4a's rule (STACKA_BLOCKS False: "current" runs no K = 8 / approximate blocks), flag restored."""
+        global STACKA_BLOCKS
+        old, STACKA_BLOCKS = STACKA_BLOCKS, False
+        try:
+            return fn()
+        finally:
+            STACKA_BLOCKS = old
     # 1. today's layout through the schedule path == today's functions (12 named configurations x K_0 stored / derived)
     ok, worst, cnt = True, 0.0, 0
     for n in NS_DOC:
@@ -6037,23 +6095,80 @@ def selftest_stacka(expect) -> None:
                 ok &= sum(x.k for x in s) == bits and all(x.rows + 1 <= 16 for x in s)
     expect(ok, "spec S4 4's test_schedules(l_pos) (l_pos + 1 = 7..11, columns a-d) parse at Q = 25,417,729, "
                "108,986,369, 203,274,241 and 403,150,849")
-    # 5. the MAC plan per layer ("current" = the C++ rule of this commit; "all" = S4b) and the K_0 refusal
+    # 5. the MAC plan per layer: the C++ rule (p2_blocked_rule, blocked_step; since R4-3b blocks "current" == "all"),
+    # S4a's rule behind the flag, the Stack A shapes at VAR8 and at the U32 moduli, and the K_0 refusal
     pq = replace(p8, msg_bits=2)
-    tp = mac_plan(pq, "ifma")
+    tp, tpd = mac_plan(pq, "ifma"), mac_plan(pq, "ifma", k0_derived=True)
+    i2 = ("IFMA52", "TWO_Q")
     m1 = mac_plan_layers(sched(pq, "2/E5,2,2,2"), "ifma")
     m2 = mac_plan_layers(sched(pq, "2,2/E3,2,2"), "ifma")
     m3 = mac_plan_layers(pt, "ifma")
+    m5 = mac_plan_layers(sched(pq, "2,2/E5,2,2"), "ifma", k0_derived=True)
     p81 = replace(p1_params(8192, 8.0), msg_bits=2)
     m4 = [mac_plan_layers(sched(p81, f"2,2,2,2,2,1/E{L}"), "ifma")[-1] for L in (3, 4, 5)]
-    expect(m1 == [_HELPER, tp["middle"], tp["middle"], tp["middle"]] and tp["middle"] == ("IFMA52", "TWO_Q")
-           and m2 == [tp["first"], tp["middle"], tp["middle"], tp["middle"]] and m3 == [_HELPER] * 3
-           and m4 == [mac_plan(p81, "ifma")["odd"]] * 2 + [_HELPER]
-           and mac_plan_layers(pt, "ifma", blocks="all") == [("IFMA52", "TWO_Q")] * 3
-           and mac_plan_layers(pt, "hexl", blocks="all") == [_HELPER] * 3
+    m6 = mac_plan_layers(sched(p81, "2,2,2,2,2,1/A4"), "ifma")[-1]
+    same = all(mac_plan_layers(x, be, blocks="all") == mac_plan_layers(x, be) for be in BACKENDS
+               for x in (pt, sched(pq, "2/E5,2,2,2"), sched(p81, "2,3,3,2,1")))
+    expect(STACKA_BLOCKS and resolve_blocks("current") == "all" and same and tp["middle"] == i2 and tpd["middle"] == i2
+           and m1 == [i2] + [tp["middle"]] * 3 and m2 == [tp["first"], tp["middle"], tp["middle"], tp["middle"]]
+           and m3 == [i2] * 3 and m5 == [tpd["first"], i2, tpd["middle"], tpd["middle"]]
+           and m4 == [mac_plan(p81, "ifma")["odd"]] * 2 + [_HELPER] and m6 == _HELPER
+           and mac_plan_layers(pt, "hexl") == [_HELPER] * 3
            and mac_plan_layers(replace(pq, schedule=None), "ifma") == [tp["first"]] + [tp["middle"]] * 3,
-           "MAC plan per layer, n=2048 VAR8 L4, kernels-vm, blocks current: 2/E5,2,2,2 -> layer 0 HELPER CANON (L = 5 > "
-           "L_Q = 4), the rest IFMA52 TWO_Q; 2,2/E3,2,2 -> every layer the type's blocked entry; K = 8 / approximate "
-           "-> HELPER; a tail E3 / E4 takes the odd entry, E5 HELPER (L > max(L_Q, L_aut)); blocks all: IFMA52 TWO_Q")
+           "MAC plan per layer (R4-3b: the C++ rule, blocks current == all), n=2048 VAR8 L4, ifma: 2/E5,2,2,2 -> "
+           "layer 0 on its own split block (L = 5 > L_Q = 4) IFMA52 TWO_Q, the rest the middle type step; 2,2/E3,2,2 "
+           "-> every layer its type's step (L <= L_Q); 2/A5,3/A4,3/A5 (approximate, K = 8) -> IFMA52 TWO_Q; K_0 "
+           "derived: 2,2/E5,2,2's E5 on its own derived scatter block; a tail E3 / E4 takes the odd step, E5 (L > "
+           "max(L_Q, L_aut)) and A4 (no approximate single blocks) HELPER; hexl HELPER")
+    s4a = s4a_rule(lambda: (resolve_blocks("current"), mac_plan_layers(sched(pq, "2/E5,2,2,2"), "ifma"),
+                            mac_plan_layers(pt, "ifma"), mac_plan_layers(pt, "ifma", blocks="all"),
+                            bsk_bytes(sched(pq, "2,3,2,1"), "p2", word_bytes=4)))
+    expect(STACKA_BLOCKS and resolve_blocks("current") == "all"
+           and s4a == ("current", [_HELPER] + [tp["middle"]] * 3, [_HELPER] * 3, [i2] * 3,
+                       46 * 1024 * 4 * (6 * 4 + 15 * 8 + 7 * 4 + 1 * 8))
+           and raises(lambda: resolve_blocks("each"), "blocks must be one of current, all"),
+           "the blocks flag: STACKA_BLOCKS False gives back S4a's rule under blocks current (2/E5,2,2,2 -> layer 0 "
+           "HELPER, K = 8 / approximate layers HELPER, the K = 8 layer of 2,3,2,1 as 8-byte rows) and blocks all the "
+           "R4-3b plan; the flag is restored; an unknown mode refused")
+    # every one-hot layer of the Stack A schedules at VAR8 (Q = 25,417,729, gadget_Q = aut 7,6,6,6) runs blocked
+    specs = {n: sorted({x[0] for k, x in STACKA_4_6.items() if k[0] == n} | {STACKA_PRESETS[n][1]}
+                       | set(TEST_SCHEDULES[bits][:2])) for n, bits in ((2048, 8), (4096, 10), (8192, 11))}
+    want = {"ifma": i2, "avx512": ("U32", "RAW"), "scalar": ("SCALAR", "RAW")}
+    bad = [f"n={n} {s} {be}" for n, ss in specs.items() for s in ss for be, w in want.items()
+           if set(mac_plan_layers(sched(replace(p1_params(n, 8.0), msg_bits=2), s), be)) != {w}]
+    expect(not bad, f"VAR8: every layer of the {sum(map(len, specs.values()))} Stack A schedules (design_stacka "
+                    "4.6, plan 7.1, test_schedules (a) and (b) at n = 2048 / 4096 / 8192) on blocks: ifma IFMA52 TWO_Q "
+                    "(RAW: 21 Q^2 >= 2^52), avx512 U32 RAW, scalar SCALAR RAW (HEXL's factor 4)"
+                    + (f" (differ: {bad})" if bad else ""))
+    # the U32 moduli: F3 (Q = 108,986,369, ACC_WIDTHS = AUT_WIDTHS = 7,7,7,6) and the U32 edge (203,274,241, 7,7,7,7)
+    u, sc = "U32", "SCALAR"
+    u32 = {(108_986_369, "2/A5,3/A4,3/A5"): ([(u, "RAW"), (u, "TWO_Q"), (u, "TWO_Q")], [(sc, "RAW")] * 3),
+           (108_986_369, "2,3,3/A4"): ([(u, "RAW"), (u, "TWO_Q"), (u, "TWO_Q")], [(sc, "RAW")] * 3),
+           (108_986_369, "2,2/E2,2,2"): ([(u, "RAW")] * 4, [(sc, "RAW")] * 4),
+           (203_274_241, "2/A5,3/A4,3/A5"): ([(u, "RAW"), (u, "TWO_Q"), (u, "TWO_Q")],
+                                             [(sc, "RAW"), (sc, "RAW"), (sc, "CANON")]),
+           (203_274_241, "2/A4,3/A4,3/A4"): ([(u, "RAW"), (u, "TWO_Q"), (u, "TWO_Q")], [(sc, "RAW")] * 3),
+           (203_274_241, "2,2/E2,2,2"): ([(u, "RAW")] + [(u, "TWO_Q")] * 3, [(sc, "RAW")] * 4)}
+    bad = []
+    for (Q, spec), (wu, ws) in u32.items():
+        w = (7, 7, 7, 6) if Q == 108_986_369 else (7, 7, 7, 7)
+        pu = sched(replace(p1_params(2048, 8.0), msg_bits=2, Q=Q, acc_widths=w, aut_widths=w), spec)
+        got = [mac_plan_layers(pu, be) for be in ("ifma", "avx512", "scalar")]
+        if got != [wu, wu, ws]:
+            bad.append(f"Q={Q} {spec}: {got}")
+    w = (7, 7, 7, 6)
+    pu = sched(replace(p1_params(2048, 8.0), msg_bits=2, Q=108_986_369, acc_widths=w, aut_widths=w), "2,2/E5,2,2")
+    got = mac_plan_layers(pu, "ifma", k0_derived=True)
+    if got != [(u, "RAW")] + [(u, "TWO_Q")] * 3:
+        bad.append(f"Q=108986369 2,2/E5,2,2 K_0 derived: {got}")
+    expect(not bad, "U32 moduli (n=2048, 2-bit): Q = 108,986,369 (7,7,7,6): 2/A5,3/A4,3/A5 and 2,3,3/A4 -> ifma / "
+                    "avx512 U32 RAW, TWO_Q, TWO_Q (K = 8 D = 3 approximate: RAW 504 Q^2 >= 2^62 > 48 Q^2; exact D = 4: "
+                    "512 Q^2), scalar SCALAR RAW; 2,2/E2,2,2 U32 RAW; Q = 203,274,241 (7,7,7,7): 2/A5,3/A4,3/A5 and "
+                    "2/A4,3/A4,3/A4 -> U32 RAW, TWO_Q, TWO_Q, scalar 2/A5's K = 8 D = 4 approximate layer CANON (HEXL "
+                    "RAW 128 Q^2 >= 2^62 > 32 Q^2); 2,2/E2,2,2 -> the E2 layer takes the middle type step U32 TWO_Q "
+                    "(D = L_Q = 4: RAW 256 Q^2 >= 2^63), not its own shape's RAW (88 Q^2); K_0 derived at 108,986,369: "
+                    "2,2/E5,2,2's E5 layer on its own derived scatter block U32 TWO_Q (RAW: 315 Q^2 + 3 x 85 Q^2 = "
+                    "570 Q^2 >= 2^62; stored it would be RAW, 340 Q^2)" + (f" (differ: {bad})" if bad else ""))
     # a tail's ksk_aut steps keep mac_plan's "aut" step whatever the tail's gadget: C++ cmux_layer_ntt runs the CMux step
     # and its ksk_aut steps in multi-row single blocks only when both are blocked, but otherwise cmux_layer_rows calls
     # ep_ring per step, and each ep_ring takes its own single block (blocked_step; the aut gadget is exact)
@@ -6105,20 +6220,31 @@ def selftest_stacka(expect) -> None:
     expect(worst < 1e-12 and f"{cost_segments(pt, 'p2', SELFTEST_DESIGN_COSTS)['total']:.1f}" == "2630.2",
            f"cost_segments per layer == design_stacka 4.4's formula (layer_cost, aut_cost) at 8 schedules (max rel. diff "
            f"{worst:.1e}); 2/A5,3/A4,3/A5 + KS(4,8,4): 2630.2 us (design 4.6) [Mod]")
+    kv, hv = UNIT_COSTS["kernels-vm"], UNIT_COSTS["hexl-vm"]
     k8 = unit_cost_set({"name": "k8", "base": "kernels-vm", "c_mac": {"IFMA52/K8": 0.1}})
-    nok8 = unit_cost_set({"name": "nok8", "base": "kernels-vm"})
-    d_all = cost_segments(pt, "p2", k8, blocks="all")["MAC"] - cost_segments(pt, "p2", nok8, blocks="all")["MAC"]
-    expect(rel(d_all, 46 * (8 * 3 + 8 * 4) * (0.1 - _unit(nok8, "c_mac", "IFMA52"))) < 1e-12
-           and cost_segments(pt, "p2", k8) == cost_segments(pt, "p2", nok8)
+    nok8 = unit_cost_set(dict(kv, name="nok8", c_mac={x: v for x, v in kv["c_mac"].items() if not x.endswith("/K8")}))
+    d_all = cost_segments(pt, "p2", k8)["MAC"] - cost_segments(pt, "p2", nok8)["MAC"]
+    want_mac = 46 * (4 * 4 * kv["c_mac"]["IFMA52"] + 4 * kv["c_mono"]["IFMA52"]
+                     + (8 * 3 + 8 * 4) * kv["c_mac"]["IFMA52/K8"])
+    expect(rel(d_all, 46 * (8 * 3 + 8 * 4) * (0.1 - kv["c_mac"]["IFMA52"])) < 1e-12
+           and cost_segments(pt, "p2", k8) == cost_segments(pt, "p2", k8, blocks="all")
+           and rel(cost_segments(pt, "p2", "kernels-vm")["MAC"], want_mac) < 1e-12
+           and all(abs(kv["c_mac"][f"{x}/K8"] - (r * (72 * hv["c_mac"] + 4 * hv["c_mono"])
+                                                 - 16 * kv["c_mac"][x] - 4 * kv["c_mono"][x]) / 56) < 5e-6
+                   for x, r in _R4_3B_MAC_RATIO.items())
+           and hv["c_mac"] == kv["c_mac"]["HELPER"]
+           and kv["c_mac"]["IFMA52/K8"] < kv["c_mac"]["IFMA52"] and kv["c_mac"]["U32/K8"] < kv["c_mac"]["U32"]
            and raises(lambda: unit_cost_set({"name": "x", "base": "kernels-vm", "c_mac": {"IFMA52/K4": 0.1}}), "K4"),
-           "c_mac['<path>/K8'] prices the K = 8 layers (blocks all; K = 4 layers and blocks current unchanged); "
-           "without it a K = 8 layer takes the path's value; other variants refused")
+           "c_mac['<path>/K8'] prices the K = 8 layers, a set without it the path's K = 4 value; kernels-vm's "
+           "IFMA52/K8 0.04929 and U32/K8 0.07319 us from S4b's profile MAC ratios 0.22695 / 0.32327 at 2/A5,3/A4,3/A5 "
+           "less layer 0 at the K = 4 values (below them: 0.06072 / 0.08791): 2/A5,3/A4,3/A5's MAC = 46 (16 c_mac + "
+           "4 c_mono + 56 c_mac['IFMA52/K8']); other variants refused")
     pm = sched(pq, "2,3,2,1")
-    expect(bsk_bytes(pm, "p2", word_bytes=4) == 46 * 1024 * 4 * (6 * 4 + 15 * 8 + 7 * 4 + 1 * 8)
-           and bsk_bytes(pm, "p2", word_bytes=4, blocks="all") == 46 * 1024 * 4 * (6 * 4 + 15 * 4 + 7 * 4 + 1 * 8)
+    expect(bsk_bytes(pm, "p2", word_bytes=4) == 46 * 1024 * 4 * (6 * 4 + 15 * 4 + 7 * 4 + 1 * 8)
+           and bsk_bytes(pm, "p2", word_bytes=4, blocks="all") == bsk_bytes(pm, "p2", word_bytes=4)
            and bsk_bytes(pm, "p2") == 46 * 1024 * 4 * 8 * (6 + 15 + 7 + 1),
-           "BSK with panels per layer (2,3,2,1 at VAR8 L4): exact K = 4 layers 4-byte panels, the K = 8 layer 8-byte "
-           "rows until S4b (blocks all: panels), the tail 8-byte rows")
+           "BSK with panels per layer (2,3,2,1 at VAR8 L4): every one-hot layer (the K = 8 one too since R4-3b) 4-byte "
+           "panels, the tail 8-byte rows")
     # 7. the engine: design_stacka 4.6 and plan 7.1 with the frozen design-era costs
     bad = []
     for (n, mb, target), (spec, ks, ratio) in STACKA_4_6.items():
@@ -6157,54 +6283,71 @@ def selftest_stacka(expect) -> None:
            and u[0]["ratio"]["design-era hexl-vm"] == 1.0 and "-DACC_WIDTHS=5,5,5,5,5" in u[0]["cmake"]
            and not any(x.startswith("-DP2_SCHEDULE") for x in u[0]["cmake"]),
            "engine --uniform (item 1's rows): today's parity row at 2^-120 (E5, KS(4,8,4), ACC_WIDTHS, no P2_SCHEDULE)")
-    # 8. the ranking rule: one DP per set, rows ordered by the rank set, each set's winner flagged
+    # 8. the ranking rule: one DP per set, rows ordered by the rank set, each set's winner flagged.  Under the C++ rule
+    # (R4-3b) both frozen sets pick the 2^-100 point's schedule; under S4a's rule (the flag) the kernels set did not.
     sets = (SELFTEST_DESIGN_COSTS, SELFTEST_DESIGN_KERNELS)
     names = [C["name"] for C in sets]
     pr = replace(p1_params(2048, 8.0), msg_bits=2)
-    ok = True
-    for rk in names:
-        rows = search_schedules(pr, -100.0, cost_sets=sets, rank=rk, max_ksk_mib="today", top=4)
-        ok &= all(rows[i]["cost_us"][rk] <= rows[i + 1]["cost_us"][rk] for i in range(len(rows) - 1))
-        ok &= rk in rows[0]["winner_of"]
-        for x in names:
-            w = [r for r in rows if x in r["winner_of"]]
-            ok &= len(w) == 1 and w[0]["cost_us"][x] == min(r["cost_us"][x] for r in rows)
-        win = {x: next(r["schedule"] + (" (uniform)" if r["uniform"] else "") for r in rows if x in r["winner_of"])
-               for x in names}
-        ok &= win[names[0]] == "2/A5,3/A4,3/A5" and win[names[0]] != win[names[1]]
-    expect(ok, f"ranking: rows ordered by the rank set's cost (either set), each set's winner flagged once and cheapest "
-               f"under its set; n=2048 2^-100: {win[names[0]]} (hexl) vs {win[names[1]]} (kernels, blocks current)")
-    # 9. the uniform rows compete: under blocks = "current" the DP on the preset gadget_Q (L_Q = 4) prices E5 layers at
-    # the reference MAC, so before they were candidates a kernel set's winner could cost more than its own today's row
-    # (L5 points: x1.040 / x1.125 / x1.187 with the frozen kernels set [Mod])
-    bad, seen = [], []
-    for n, target in ((2048, -100.0), (2048, -120.0), (4096, -100.0), (4096, -120.0), (8192, -100.0)):
-        pn = replace(p1_params(n, 8.0), msg_bits=2)
-        rows = search_schedules(pn, target, cost_sets=sets, max_ksk_mib="today", top=3)
-        for x in names:
-            w = next(r for r in rows if x in r["winner_of"])
-            seen.append(f"{w['schedule']}{' (uniform)' if w['uniform'] else ''} x{w['ratio'][x]:.3f}")
-            if not w["ratio"][x] <= 1.0:
-                bad.append(f"n={n} 2^{target:g} {x}: {seen[-1]}")
-        if len({r["schedule"] for r in rows}) != len(rows):
-            bad.append(f"n={n} 2^{target:g}: a layout listed twice")
-        for r in rows:                     # today's layout with one exact gadget: the uniform build (never dearer)
-            ls = r["layers"]
-            if ([x["k"] for x in ls] == [2] * (pn.bits // 2) + [1] * (pn.bits % 2) and not r["uniform"]
-                    and all(x["drop"] == 0 and x["gadget"] == ls[0]["gadget"] for x in ls)):
-                bad.append(f"n={n} 2^{target:g}: {r['schedule']} listed with P2_SCHEDULE, not as the uniform build")
-        if (n, target) == (4096, -120.0):
-            w = next(r for r in rows if names[1] in r["winner_of"])
-            if not (w["schedule"] == "2/E5,2/E5,2/E5,2/E5,2/E5" and w["uniform"] and w["p2_schedule"] is None
-                    and w["ratio"][names[1]] == 1.0 and w["macs"] == 3328 and "-DACC_WIDTHS=5,5,5,5,5" in w["cmake"]
-                    and not any(c.startswith("-DP2_SCHEDULE") for c in w["cmake"])):
-                bad.append(f"n=4096 2^-120 kernels winner: {w['schedule']} {w['cmake']}")
-    expect(not bad, "uniform rows compete (blocks current, frozen sets, KS at q, KSK <= today's): no winner costs more "
-                    "than its set's today's row at n=2048 2^-100 / 2^-120, n=4096 2^-100 / 2^-120 and n=8192 2^-100 "
-                    f"(hexl / kernels: {'; '.join(seen)}); at n=4096 2^-120 the kernels winner is today's row (uniform "
-                    "E5, ACC_WIDTHS=5,5,5,5,5, no P2_SCHEDULE); no layout listed twice; today's layout with one exact "
-                    "gadget always as the uniform build" + (f" (differ: {bad})" if bad else ""))
 
+    def ranking():
+        ok, win = True, {}
+        for rk in names:
+            rows = search_schedules(pr, -100.0, cost_sets=sets, rank=rk, max_ksk_mib="today", top=4)
+            ok &= all(rows[i]["cost_us"][rk] <= rows[i + 1]["cost_us"][rk] for i in range(len(rows) - 1))
+            ok &= rk in rows[0]["winner_of"]
+            for x in names:
+                w = [r for r in rows if x in r["winner_of"]]
+                ok &= len(w) == 1 and w[0]["cost_us"][x] == min(r["cost_us"][x] for r in rows)
+            win = {x: next(r["schedule"] + (" (uniform)" if r["uniform"] else "") for r in rows if x in r["winner_of"])
+                   for x in names}
+        return ok, win
+    ok, win = ranking()
+    ok_a, win_a = s4a_rule(ranking)
+    expect(ok and ok_a and win[names[0]] == win[names[1]] == win_a[names[0]] == "2/A5,3/A4,3/A5"
+           and win_a[names[1]] != win_a[names[0]],
+           f"ranking: rows ordered by the rank set's cost (either set), each set's winner flagged once and cheapest "
+           f"under its set; n=2048 2^-100: {win[names[0]]} under both sets (R4-3b); S4a's rule: {win_a[names[0]]} "
+           f"(hexl) vs {win_a[names[1]]} (kernels)")
+    # 9. the uniform rows compete.  Under S4a's rule the DP on the preset gadget_Q (L_Q = 4) priced E5 layers at the
+    # reference MAC, so before they were candidates a kernel set's winner could cost more than its own today's row (L5
+    # points: x1.040 / x1.125 / x1.187 with the frozen kernels set [Mod]); since R4-3b the kernels set's winner is the
+    # Stack A schedule the hexl set picks.
+
+    def uniform_rows(s4b):
+        bad, seen = [], []
+        for n, target in ((2048, -100.0), (2048, -120.0), (4096, -100.0), (4096, -120.0), (8192, -100.0)):
+            pn = replace(p1_params(n, 8.0), msg_bits=2)
+            rows = search_schedules(pn, target, cost_sets=sets, max_ksk_mib="today", top=3)
+            win = {x: next(r for r in rows if x in r["winner_of"]) for x in names}
+            for x, w in win.items():
+                seen.append(f"{w['schedule']}{' (uniform)' if w['uniform'] else ''} x{w['ratio'][x]:.3f}")
+                if not w["ratio"][x] <= 1.0:
+                    bad.append(f"n={n} 2^{target:g} {x}: {seen[-1]}")
+            if len({r["schedule"] for r in rows}) != len(rows):
+                bad.append(f"n={n} 2^{target:g}: a layout listed twice")
+            for r in rows:                     # today's layout with one exact gadget: the uniform build (never dearer)
+                ls = r["layers"]
+                if ([x["k"] for x in ls] == [2] * (pn.bits // 2) + [1] * (pn.bits % 2) and not r["uniform"]
+                        and all(x["drop"] == 0 and x["gadget"] == ls[0]["gadget"] for x in ls)):
+                    bad.append(f"n={n} 2^{target:g}: {r['schedule']} listed with P2_SCHEDULE, not as the uniform build")
+            w = win[names[1]]
+            if s4b and not (names[0] in w["winner_of"] and not w["uniform"] and w["ratio"][names[1]] < 1.0):
+                bad.append(f"n={n} 2^{target:g}: the kernels winner {w['schedule']} is not the hexl winner")
+            if not s4b and (n, target) == (4096, -120.0):
+                if not (w["schedule"] == "2/E5,2/E5,2/E5,2/E5,2/E5" and w["uniform"] and w["p2_schedule"] is None
+                        and w["ratio"][names[1]] == 1.0 and w["macs"] == 3328 and "-DACC_WIDTHS=5,5,5,5,5" in w["cmake"]
+                        and not any(c.startswith("-DP2_SCHEDULE") for c in w["cmake"])):
+                    bad.append(f"n=4096 2^-120 kernels winner: {w['schedule']} {w['cmake']}")
+        return bad, seen
+    bad, seen = uniform_rows(True)
+    bad_a, seen_a = s4a_rule(lambda: uniform_rows(False))
+    expect(not bad and not bad_a,
+           "uniform rows compete (frozen sets, KS at q, KSK <= today's): no winner costs more than its set's today's "
+           "row at n=2048 2^-100 / 2^-120, n=4096 2^-100 / 2^-120 and n=8192 2^-100, no layout listed twice, "
+           "today's layout with one exact gadget always as the uniform build; R4-3b: the kernels set's winner is the "
+           f"hexl set's (Stack A) at every point (hexl / kernels: {'; '.join(seen)}); S4a's rule: at n=4096 2^-120 "
+           f"the kernels winner is today's row (uniform E5, ACC_WIDTHS=5,5,5,5,5, no P2_SCHEDULE) (hexl / kernels: "
+           f"{'; '.join(seen_a)})" + (f" (differ: {bad + bad_a})" if bad or bad_a else ""))
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -6289,7 +6432,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "lowest digit (W = its width); alone: today's layout with every layer approximate")
     e.add_argument("--blocks", choices=BLOCK_MODES,
                    help="R4-3: which schedule layers run on the kernels' blocks (--cost segments, --kernels panel32): "
-                        "current (S4a: exact K = 4 layers with L <= L_Q; default) or all (S4b)")
+                        "current (the rule of the C++ code; default; since R4-3b the same as all) or all (exact K = 4 "
+                        "layers with L <= L_Q on S3b's type steps, every other one-hot layer on its own blocks)")
     e.add_argument("--json", action="store_true")
     e.set_defaults(func=cmd_eval)
 
@@ -6395,14 +6539,17 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--Q", type=int, help="accumulator modulus (with --s2: any (Q, s2) pair)")
     sc.add_argument("--s2", type=float, help="noise variance of bsk / ksk_aut")
     sc.add_argument("--widths", help="the default gadget gadget_Q (CMake ACC_WIDTHS): its L decides which exact K = 4 "
-                                     "layers run blocked under --blocks current; the aut gadget is not changed")
+                                     "layers take S3b's type steps (L <= L_Q) and which their own blocks; the aut "
+                                     "gadget is not changed")
     sc.add_argument("--aut-widths", help="automorphism gadget (default: the preset's, critique F4)")
     sc.add_argument("--unit-costs", action="append", metavar="NAME|FILE",
                     help="unit-cost set (repeatable; one Pareto DP each): a preset (" + ", ".join(UNIT_COSTS)
                          + ") or a JSON file; default " + " and ".join(DEFAULT_COST_SETS))
     sc.add_argument("--rank", metavar="SET", help="order the rows by this set's cost (default: the first set)")
-    sc.add_argument("--blocks", choices=BLOCK_MODES, help="current (S4a: exact K = 4 layers with L <= L_Q on blocks; "
-                                                          "default) or all (S4b)")
+    sc.add_argument("--blocks", choices=BLOCK_MODES, help="current (the rule of the C++ code; default; since R4-3b the "
+                                                          "same as all) or all (exact K = 4 layers with L <= L_Q on "
+                                                          "S3b's type steps, every other one-hot layer on its own "
+                                                          "blocks)")
     sc.add_argument("--max-k", type=int, default=3, help="largest middle-layer k: 3 (default) or 2")
     sc.add_argument("--L", default="3,4,5,6,7", help="digit counts L of the E<L> / A<L> gadgets (default 3,4,5,6,7)")
     sc.add_argument("--max-ksk-mib", metavar="today|X", help="KSK cap: 'today' (today's row's KSK) or X MiB")
