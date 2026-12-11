@@ -340,8 +340,8 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 ```
 
 - (path, fwd) 來自 `mac_plan_layers`。今天的排法經過這條路算出的每一段，和原本的算法逐 bit 相同（`selftest` 檢查）。
-- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。R4-3 b 部分起 `kernels-vm` 有 `"IFMA52/K8"` 0.05437 µs 和 `"U32/K8"` 0.07831 µs [E]：本樹 preset 的參照乘積成本（`hexl-vm` 的 c_mac ＝ `kernels-vm` 的 HELPER ＝ 0.2494 µs [M]）乘上 S4b 的 in-situ gate 量到的 K = 8 block 對參照 MAC 的比（IFMA52 + Split52 0.218、ifma back end 的 U32 + Split52 0.314 [M]，n=2048 2^-100 點的兩個 K = 8 層）。不用 round 1 的 c_mac：0.2988 × 0.218 = 0.0651 比 K = 4 的 IFMA52 值 0.06072 還貴，和 gate 量到 K = 8 比 K = 4 便宜相反。S4b 的計時（S4 spec §6.3）會用自己的 profile 重算，和 K = 4 差不到 10 % 時拿掉。`kernels-vm` 的 label 沒改（`eval --cost segments` 會印它）：沒有 schedule 的輸出逐字不變。
-- 用這組值，n=2048 2^-100 點（`2/A5,3/A4,3/A5` + KS(4,8,4)）在 `kernels-vm` 下是對等設定的 ×0.737，MAC 那一段 kernels-vm ÷ hexl-vm 是 ×0.241 [Mod，本樹的 preset]；S4 spec §0.2 用 K = 8 係數 0.26–0.35 [E] 估的是 ×0.74–0.78，gate 量到的 0.218 比那個範圍低。每單位成本固定不變是假設 [A]；K = 8 和近似層的 block 只有 D = 3、4 有自己的 body，其他 D 跑 runtime-D 的 body（C++ 的 plan 會警告），模型不分這兩種 [A]。
+- K = 8 的乘積：`c_mac` 可以多給 `"<path>/K8"`（例如 `"IFMA52/K8"`）；沒給時 K = 8 層用該路徑 K = 4 的值。R4-3 b 部分起 `kernels-vm` 有 `"IFMA52/K8"` 0.04929 µs 和 `"U32/K8"` 0.07319 µs [M, A]，來自 S4b 的計時（S4 spec §6.3）：n=2048 2^-100 點的 profile build（第 0 層 K = 4，第 1、2 層 K = 8），同一個 binary 的 16 對 ABAB，MAC 段對 `hexl` 的比 r = 0.22695（`auto`，IFMA52 + Split52）和 0.32327（`HEXL_DISABLE_AVX512IFMA=1`，avx512 back end 的 U32 + DoubleMullo；K = 4 的 U32 值也是用這個代理）[M]。這個點每個金鑰係數的 MAC：參照 body 是 72 c_mac + 4 c_mono，block 是第 0 層的 16 c_mac + 4 c_mono（用 K = 4 的值計價 [A]）加上 56 c_mac["<path>/K8"]，所以 c_mac["<path>/K8"] = (r × (72 × 0.2494 + 4 × 0.5291) − 16 c_mac − 4 c_mono) ÷ 56，是參照乘積的 ×0.198／×0.293。之前用 S4b in-situ gate 的係數（0.218／0.314），是 0.05437／0.07831 µs。新的值比 K = 4 的值（0.06072／0.08791）低 18.8 %／16.7 %，超過 10 %，所以保留。兩個 r 放在 `_R4_3B_MAC_RATIO`，selftest 檢查兩個值是從它們算的。`kernels-vm` 的 label 沒改（`eval --cost segments` 會印它）：沒有 schedule 的輸出逐字不變。
+- 用這組值，n=2048 2^-100 點（`2/A5,3/A4,3/A5` + KS(4,8,4)）在 `kernels-vm` 下是對等設定的 ×0.731，MAC 那一段 kernels-vm ÷ hexl-vm 是 ×0.227（就是 S4b 計時量到的 r，因為 K = 8 的值是從它反推的）[Mod，本樹的 preset]；S4 spec §0.2 用 K = 8 係數 0.26–0.35 [E] 估的是 ×0.74–0.78，量到的 K = 8 係數（×0.198）比那個範圍低。每單位成本固定不變是假設 [A]；K = 8 和近似層的 block 只有 D = 3、4 有自己的 body，其他 D 跑 runtime-D 的 body（C++ 的 plan 會警告），模型不分這兩種 [A]。
 - `kernels-vm` 每條路徑共用一個 c_move（0.3035 µs；`hexl-vm` 0.3255 µs），跑參照程式的層也用它計價 [A]。
 
 **`eval --p2 --schedule S [--acc-drop-bits W] [--blocks current|all]`**：
@@ -356,7 +356,7 @@ E_out   = (q/Q)² bracket + E_ms + E_ks           （E_ms、E_ks 不變；R4-1 �
 **`schedule`：schedule 的搜尋（`search_schedules`；S5b 的 `lutpresets` 也包裝它）。**
 
 ```sh
-python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.786（hexl-vm）／×0.737（kernels-vm）[Mod，本樹的 preset]
+python3 scripts/noise_model.py schedule --n 2048 --target -100 --max-ksk-mib today        # design_stacka 4.6：2/A5,3/A4,3/A5，×0.786（hexl-vm）／×0.731（kernels-vm）[Mod，本樹的 preset]
 python3 scripts/noise_model.py schedule --n 4096 --claim -120 --two-key --ks-qbits 27    # plan 7.1：2/A4,3/A4,3/A4,2/A4 + (256,2,11)
 python3 scripts/noise_model.py schedule --n 8192 --msg-bits 1 --target -64 --max-ksk-mib today --json
 python3 scripts/noise_model.py schedule --n 2048 --claim -120 --two-key --ks-qbits 26 --uniform --L 4,5   # 只看 item 1 的列
@@ -369,11 +369,11 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 - 輸出：先印每組成本「今天的列」：今天的排法、精確的 E4 或 E5（`ACC_WIDTHS=E<L>`，沒有 `P2_SCHEDULE`）、一把鑰匙、KS 在 q、達到目標最便宜的 KS gadget。再印各組最便宜的 `--top`（預設 10）列的聯集，每列有：schedule（均一的列標 `(uniform)`）、KS gadget（q 或 Q′）、log2 p_fail（兩把鑰匙時在 σ_e = floor）、σ_e 上限、transform／MAC（profile 算法，括號是 wrap）、EncV／列、BSK MiB（括號是 panel）、KSK、每組的 µs 和相對那組今天的列的比值，以及它是哪幾組的 winner（`winner_of`）。依 `--rank`（預設第一組）的成本排序。每組 winner 印一行 cmake，`--cmake` 每列都印；`--json` 輸出全部欄位。
 - cmake 參數：`-DPARAM`、`-DACC_PARAM`（沒有符合的 preset 時改用 `-DACC_Q`／`-DACC_NOISE`）、`-DENABLE_P2=ON`、`-DMSG_BITS`、和 config 不同時的 `-DHAMMING`／`-DL_POS`、和 preset 不同時的 `-DACC_WIDTHS`／`-DAUT_WIDTHS`、兩把鑰匙（`-DTWO_KEY=ON`；`--claim C` 時 `-DP_FAIL_CLAIM=C`，σ_e 自動取 C − 2；目標不是 C − 2 時再加 `-DTWO_KEY_SIGMA`＝σ_e 上限取到小數兩位，`--two-key-sigma s` 時就是 s）、KS（`-DKS_QBITS`；不是預設 gadget 時加 `-DKS_BQ`／`-DKS_DROP`）、`-DP2_SCHEDULE`（均一的列沒有）、`-DSELECTED_FUNC=BOOTSTRAP`。
 - **`kernels-vm` 的 winner（R4-3 b 部分之後）。** K = 8 和近似層也跑 block 之後，`kernels-vm` 在每個點選的 schedule 和 KS gadget 都和 `hexl-vm` 相同（design_stacka 4.6 的九個點、plan 7.1 的三個 preset）。比值相對那組成本自己「今天的列」，前面是 `hexl-vm`、後面是 `kernels-vm` [Mod，本樹的 preset]：
-  - n=2048：2^-100 `2/A5,3/A4,3/A5` ×0.786／×0.737；2^-120 `2/A5,3/A5,3/A5` ×0.844／×0.783；NAND 2^-64 `2/A4,3/A4,3/A4` ×0.826／×0.780；兩把鑰匙、claim −120（KS_QBITS 26）`2/A4,3/A4,3/A4` + (64,3,8) ×0.681／×0.645。
-  - n=4096：`2/A4,3/A4,3/A4,2/A4` ×0.846／×0.819；`2/A5,3/A5,3/A5,2/A5` ×0.862／×0.822；NAND ×0.845／×0.819；兩把鑰匙 ×0.697／×0.679。
-  - n=8192：`2/A5,3/A4,3/A4,3/A4` ×0.801／×0.726；`2/A4,3/A4,3/A4,3/A4` ×0.767／×0.695；NAND `2/A3,3/A4,3/A4,3/A4` ×0.731／×0.661；兩把鑰匙 ×0.760／×0.686。
-  - plan 7.1 的三個 preset 對 S1 的升高 preset（今天的排法、同一個 KS）：`hexl-vm` ×0.826／×0.845／×0.765，`kernels-vm` ×0.779／×0.818／×0.692；對今天的對等設定：×0.681／×0.697／×0.760 和 ×0.645／×0.679／×0.686 [Mod，本樹的 preset]。S4 spec §0.2 的「auto after S4b」是 ×0.78–0.82／×0.82–0.85／×0.70–0.74（K = 8 係數 0.26–0.35 [E]）。
-  - `--widths 5,5,5,5,5`（n=2048 2^-100）和只有 DP（不放均一的列）時，`kernels-vm` 的 winner 也一樣（×0.737；2^-120 ×0.783，n=4096 2^-120 ×0.822）[Mod，本樹的 preset]。
+  - n=2048：2^-100 `2/A5,3/A4,3/A5` ×0.786／×0.731；2^-120 `2/A5,3/A5,3/A5` ×0.844／×0.776；NAND 2^-64 `2/A4,3/A4,3/A4` ×0.826／×0.773；兩把鑰匙、claim −120（KS_QBITS 26）`2/A4,3/A4,3/A4` + (64,3,8) ×0.681／×0.640。
+  - n=4096：`2/A4,3/A4,3/A4,2/A4` ×0.846／×0.814；`2/A5,3/A5,3/A5,2/A5` ×0.862／×0.817；NAND ×0.845／×0.814；兩把鑰匙 ×0.697／×0.675。
+  - n=8192：`2/A5,3/A4,3/A4,3/A4` ×0.801／×0.720；`2/A4,3/A4,3/A4,3/A4` ×0.767／×0.689；NAND `2/A3,3/A4,3/A4,3/A4` ×0.731／×0.655；兩把鑰匙 ×0.760／×0.680。
+  - plan 7.1 的三個 preset 對 S1 的升高 preset（今天的排法、同一個 KS）：`hexl-vm` ×0.826／×0.845／×0.765，`kernels-vm` ×0.772／×0.813／×0.686；對今天的對等設定：×0.681／×0.697／×0.760 和 ×0.640／×0.675／×0.680 [Mod，本樹的 preset]。S4 spec §0.2 的「auto after S4b」是 ×0.78–0.82／×0.82–0.85／×0.70–0.74（K = 8 係數 0.26–0.35 [E]）。
+  - `--widths 5,5,5,5,5`（n=2048 2^-100）和只有 DP（不放均一的列）時，`kernels-vm` 的 winner 也一樣（×0.731；2^-120 ×0.776，n=4096 2^-120 ×0.817）[Mod，本樹的 preset]。
 - **S4a 的規則（`STACKA_BLOCKS = False`）下的 `kernels-vm` winner**（S4a 的程式；只留作比較）。schedule 裡只有 L ≤ L_Q 的精確 K = 4 層跑 S3b 的 block，K = 8、近似層和 L > L_Q 的精確層用參照的乘加計價；均一的列整個照 S3b 的 plan 跑。所以 `kernels-vm` 的 winner 是今天的精確 K = 4 排法，或只混一兩個參照層、又省掉尾層的排法 [Mod，本樹的 preset]：
   - n=2048／4096：KS 在 q、KSK 上限的 2^-100、2^-120、NAND 2^-64，和兩把鑰匙、claim −120 的點，winner 都是均一的列：n=2048 的 2^-100、2^-120 和 n=4096 的 2^-120 是 E5（`ACC_WIDTHS=5,5,5,5,5`，也就是對等設定的 build，×1.000），其餘是 E4（今天的預設 build；兩把鑰匙的點就是 S1 的 preset，×0.829／×0.830）。
   - n=8192：`2/E4,3/A5,2/E4,2/E4,2/E4`（2^-100，×0.979）、`2/E4,3/A4,2/E4,2/E4,2/E4`（2^-120 ×0.917，兩把鑰匙 ×0.908）、`2/E4,3/A4,2/A3,2/E4,2/E4`（NAND，×0.908）：比今天的列便宜，因為沒有尾層（省掉 ksk_aut 的步驟）。
