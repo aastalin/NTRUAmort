@@ -84,9 +84,11 @@ LUT p_fail = erfc( (q/(4p)) / sqrt(2 (κ E_out + E_round)) )
 P3-A（two-key）：bootstrap 的輸入先從 F 換到 f_s，多一項
 
 ```
-V_2k = n · W · σ_e²       W = Σ_l E[d_l²]；base 2 用 NAF digit，W 是置中均勻 x mod q 的平均 NAF weight（約 ℓ/3）
+V_2k = n · W · (σ_e² + 1/12)       W = Σ_l E[d_l²]；base 2 用 NAF digit，W 是置中均勻 x mod q 的平均 NAF weight（約 ℓ/3）
 NAND：p_fail = erfc((q/16 − 5/4) / sqrt(2 (E_out + V_2k/4)))      LUT：分母的變異數加上 V_2k
 ```
+
+1/12 是 switching key 的雜訊捨入成整數多出來的變異數：Var(round N(0, σ_e²)) = σ_e² + 1/12（σ_e ≥ 1 時相對誤差 ≤ 10^-8 [Exact]；R4 最後一步加進模型，之前只有 σ_e²）。由目標反推 σ_e 時用 σ_e = √(max(0, V/(nW) − 1/12))。
 
 NAND 用 V_2k/4，是因為論文的公式把兩個輸入的和當成 4·E_out（每個輸出 q/16），獨立的 key switch 雜訊加在這個和上。base 2 不用一般的平衡 digit {−1, 0}：它的平均是 −1/2，乘上固定的 e_l 之後，每個係數會留下隨金鑰而定的偏移（單一金鑰下 RMS 可以差到 ±35%）。NAF 的 digit 在 {−1, 0, 1}、平均 0，W 也從 ℓ/2 降到約 ℓ/3。更大的 base 一樣有這個問題，而且最高位 digit 很不均勻（平均可到 −B/4），所以程式只用 base 2。
 
@@ -129,7 +131,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - 表裡每個 Q′ 是質數、≡ 1 mod 2^14、bit_length(Q′−1) = b，而且是 2^b 以下最大的這種質數；用 CMake `param_h_case` 的 regex 讀 case 行，得到相同的值。
   - 預設 gadget 符合 w′ = ⌊(b−1)/3⌋、drop′ = b − 2w′，ℓ′ = 2。
   - `ks_qbits = 0` 時 `noise()` 的每一項都是原本的式子（v_F 不影響），`tables` 沒有 MISMATCH。
-  - 三個 preset 的 σ、σ_e（2^-122）、σ_e = 1 時的 p_fail、E_ms1、E_ms2 和兩個 E_ks 項，和 C++ 報表的 `BITID` 值相對誤差 < 10^-9（實際 ≤ 2·10^-16）。印出的位數：σ 4496.4／8736.2／25644.8，σ_e 4.97／15.40／43.82（2^-122）和 7.15／16.96／46.25（2^-120），KSK 的位元組數。
+  - 三個 preset 的 σ、σ_e（2^-122）、σ_e = 1 時的 p_fail、E_ms1、E_ms2 和兩個 E_ks 項，和 C++ 報表的 `BITID` 值相對誤差 < 10^-9（實際 ≤ 2·10^-16）。印出的位數：σ 4496.4／8736.2／25644.8，σ_e 4.97／15.40／43.82（2^-122）和 7.14／16.95／46.25（2^-120），KSK 的位元組數。
   - `-D KS_QBITS_OVERRIDE` 的讀法（補上預設 gadget），以及 `check()` 的三種拒絕。
 
 ## R4-4：依訊息寬度的 accumulator 雜訊與 two-key 的下限（`accvar`、`--acc`、`--acc-q`、`--kappa`、`--qsigma-bits`）
@@ -190,7 +192,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
   - σ_min：q/2^15 = 28.875030517578125／57.750030517578125／176.000030517578125（n = 2048／4096／8192），b = 0 和 q/2^22 < 1 時是 1；`--kappa`、`--qsigma-bits` 的檢查。
   - κ 的恆等式：在 R4-1 的 n=2048 preset（bitid 的 `2048_kappa2` 那一列）、目標 −58，σ_e = 42.59（κ = 1）／18.97（κ = 2），σ(1)² − σ(2)² = E_out/(n·W) = 1454.354928（相對誤差 10^-9，design_presets 4.2）；NAND 不受 κ 影響 [Mod]。
   - design_presets 1.1 的參考值：2-bit 對等設定 2^-146.63／−124.74／−136.13，NAND 錨點 2^-78.35／−109.78／−105.41 [Mod]。
-  - Phase A 的 σ（S1 的 C++ 報表印的模型值 [Mod]）：3-bit L5 (64,3,8) 在 2^26 是 1982.0、σ_e 11.00（−102，E2）；4-bit L8 (32,4,6) 在 2^26 是 780.2、4.52（−96）；(128,3,6) 在 2^27 是 851.5、3.47（−96，E3）。
+  - Phase A 的 σ（S1 的 C++ 報表印的模型值 [Mod]）：3-bit L5 (64,3,8) 在 2^26 是 1982.0、σ_e 10.99（−102，E2）；4-bit L8 (32,4,6) 在 2^26 是 780.2、4.51（−96）；(128,3,6) 在 2^27 是 851.5、3.46（−96，E3）。
   - 三個新 bitid 列（`2048_var64_lut3`、`2048_qsigma_h35`、`2048_kappa2`）的 C++ `BITID` 交叉檢查（`R4_4_CPP_CHECKS`）：`model.sigma`、`two_key.sigma_e`、`two_key.log2_pfail_sigma1`（`2048_qsigma_h35` 另有 `two_key.sigma_min`），用和那一列 CMake 旗標對應的 `eval` 旗標算，相對誤差 < 10^-9（目前是 0，逐位元相同）。
 - **例子：**
 
@@ -198,7 +200,7 @@ E_ks = s [n N ℓ′ γ²(log2 B′) σ²  +  N 4^drop′/12 · fv]     KSK 雜�
 python3 scripts/noise_model.py accvar                     # 擬合、候選 Q、kernel 界限、MAC plan（不是安全估算）
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_4096 -D ACC_PARAM_VAR64 \
         --p2 --msg-bits 3 --two-key --p-fail-claim -100 --ks-qbits 27 --Bq 64 --drop 9
-        # 4b 的 B64 閘：σ 4566.8、σ_e 9.40、σ_e = 1 時 2^-112.87 [Mod]
+        # 4b 的 B64 閘：σ 4566.8、σ_e 9.39、σ_e = 1 時 2^-112.85 [Mod]
 python3 scripts/noise_model.py eval --acc 64 --msg-bits 3 --p2 --acc-q 64=209651713   # 改用 estimator 給的 Q
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
         --p2 --msg-bits 2 --two-key --p-fail-claim -56 --ks-qbits 26 --Bq 64 --drop 8 --kappa 2
@@ -206,7 +208,7 @@ python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AM
 python3 scripts/noise_model.py eval --param-h include/Param.h --config CONFIG_AMORTIZED_2048 -D ACC_PARAM_VAR8 \
         -D HAMMING_OVERRIDE=35 -D LPOS_OVERRIDE=8 --p2 --p2-odd-ksaut --two-key --qsigma-bits 15 \
         --p-fail-claim -100 --ks-qbits 26
-        # 4c 的 C2048 閘（bitid 的 2048_qsigma_h35）：σ 4312.0、σ_e 45.25 ≥ σ_min 28.88、δ 0.506 [Mod]
+        # 4c 的 C2048 閘（bitid 的 2048_qsigma_h35）：σ 4312.0、σ_e 45.24 ≥ σ_min 28.88、δ 0.506 [Mod]
 python3 scripts/noise_model.py lut --n 4096 --acc 8,64 --msg-bits 3,4 --ks-qbits 27 --targets=-100
 python3 scripts/noise_model.py twokey --n 2048 --ks-qbits 26 --targets=-102 --h 35 --qsigma-bits 15
 ```
@@ -372,12 +374,12 @@ python3 scripts/noise_model.py lut --n 2048 --acc 64 --msg-bits 3 --schedule 2/A
   + c_fixed(n) + ℓ_q c_ks(n)          （升高模式的 ℓ_q 是 Q′ 上的 ℓ′）
 ```
 
-- c_tr 依那種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑取值（上面的 plan，用這組單位成本的 back end）。和 `macs_per_msg` 一樣，不算第一層繞回的 source 的合併金鑰乘積（每個金鑰係數 2L 個）。每個單位的成本固定不變是假設 [A]；D 不在 2..8 時 block 跑通用的 body（較慢），模型不反映。另一個模型不反映的情況：c_tr 只依 forward 模式取值，不分是哪一個 NTT。back end 是 avx512、21Q ≥ 2^32 時（例如 VAR128 的 Q = 403,150,849），C++ 改用 HEXL 的 NTT（`kernels:` 行寫 `NTT HEXL (U32 engine refused ...)`），模型卻仍用這組單位成本的 c_tr 的 RAW、CANON。這些值通常是在 U32 engine 能用的 Q 上量的（例如像 preset 那樣在 VAR8 的對等設定上量）：R4-2 a 部分在 VAR8 的 Q 量到沒有 IFMA 時 U32 engine 約是 HEXL 的 ×0.70 [M]，所以這時 transform 約被低估 1.4 倍 [Inf]；`eval` 的 plan 行（例如 `first U32 RAW`）也沒有寫出是哪一個 NTT。兩個 preset 不受影響：`hexl-vm` 只有一個 c_tr，`kernels-vm` 是 ifma（IFMA52 engine 在 21Q < 2^52 時都能用）。
+- c_tr 依那種層型的 forward 模式取值，c_mac、c_mono、c_mac1 依它的 MAC 路徑取值（上面的 plan，用這組單位成本的 back end）。和 `macs_per_msg` 一樣，不算第一層繞回的 source 的合併金鑰乘積（每個金鑰係數 2L 個）。每個單位的成本固定不變是假設 [A]；D 不在 2..8 時 block 跑通用的 body（較慢），模型不反映。c_tr 依實際跑的 NTT 取值（R4 最後一步，S5m-R1）：back end 是 ifma 或 avx512、而且它的 NTT engine 在這個 Q 能用（21Q < 2^β，β = 52／32）時，用這組單位成本 c_tr 的 RAW、TWO_Q、CANON（engine 的價錢）；engine 在這個 Q 被拒絕時（例如 avx512 在 VAR128 的 Q = 403,150,849：21Q ≥ 2^32），C++ 改用 HEXL 的 NTT（`kernels:` 行寫 `NTT HEXL (U32 engine refused ...)`），模型也改用這組的 `HEXL/RAW`、`HEXL/CANON`（HEXL 的 NTT 每次 transform 的 µs）。沒有這兩個值（或 c_tr 只給一個數）的單位成本組在這種 Q 會被拒絕，`eval --cost segments` 和 `schedule` 都一樣，錯誤訊息寫出要補哪一個值。不管那一層的 MAC 路徑是什麼（走參考 body 的 HELPER 層、尾層和它的 ksk_aut 步驟也一樣），每一個 c_tr 都經過同一個函式 `_unit_tr`。這時 `eval --cost segments` 那組成本的 plan 行寫出 `NTT HEXL (U32 engine refused at Q = ...: 21 Q >= 2^32; c_tr HEXL/RAW, HEXL/CANON)`，`--json` 的那組成本多一個 `"ntt"` 鍵，`schedule` 的 cost set 行也會寫。hexl 和 scalar 一直跑 HEXL 的 NTT，它們的 RAW、CANON 就是 HEXL 的價錢。兩個 preset 不受影響：`hexl-vm` 的 back end 是 hexl，`kernels-vm` 是 ifma（IFMA52 engine 在 21Q < 2^52 時都能用）。R4-2 a 部分在 VAR8 的 Q 量到沒有 IFMA 時 U32 engine 約是 HEXL 的 ×0.70 [M]，所以修正前這種 Q 的 transform 約被低估 1.4 倍 [Inf]：S45 驗證的 review 用 ×0.70 的假設組算出 VAR128 的總和低 13.6–20.4 % [Mod]，引擎選出的第一名也會換。
 - 單位成本的鍵（design_stacka 4.4 的鍵；µs）：
 
 | 鍵 | 一個單位 | 可以分開給的值 | profile 報表裡的段 |
 | --- | --- | --- | --- |
-| `c_tr` | 一次 N 點 transform（forward 或 inverse） | forward 模式：`RAW`、`TWO_Q`、`CANON` | transform |
+| `c_tr` | 一次 N 點 transform（forward 或 inverse） | forward 模式：`RAW`、`TWO_Q`、`CANON`；engine 在這個 Q 被拒絕、改跑 HEXL 的 NTT 時：`HEXL/RAW`、`HEXL/CANON` | transform |
 | `c_mac` | 2-bit 層一個長度 N 的金鑰列 × 運算元列（含它分攤的取模） | MAC 路徑：`IFMA52`、`U32`、`SCALAR`、`HELPER` | pointwise mult-acc |
 | `c_dec` | 一次 gadget 分解 | — | digit decomposition |
 | `c_move` | 2-bit 層一個 source 的移動（旋轉、automorphism、單項式、複製） | — | rotation / move |
@@ -508,7 +510,7 @@ python3 scripts/noise_model.py schedule --n 2048 --target -100 --unit-costs hexl
 **`selftest` 新增的檢查（R4-3）：**
 - 今天的排法寫成 schedule（n = 2048／4096／8192 × NAND L4、2-bit L4、L5 KS(4,·,4)、L5 KS(8,·,6) × K_0 存或推出，共 24 組）：log2 p_fail 和 `noise(p, "p2", odd_ksaut=True)` 相同（schedule 這條路在有尾層時算一次 E_ksaut，和 C++ 相同；預設的 `odd_ksaut=False` 在 n=8192 差 0.10 到 2.93 bit [Mod]），MAC = `macs_per_msg` + 4h（wrap 另列），transform、EncV、BSK（8 byte 和 panel）、`cost_terms`、`cost_segments` 完全相同。
 - 每層的 digit／捨去項和 n=2048 2^-100 點的數字（2^-110.0832、σ 4790.30 [Mod]；644／3,496（+0.1797）、36 EncV／129 列、BSK 48,611,328 B、KSK 64 MiB [Exact]）。
-- 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0815／-135.7380／-142.4214，2^-122 時 σ_e 上限 8.7158／17.4705／43.3064 [Mod]，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）[Exact]。
+- 三個 preset（plan 7.1）：σ_e = 1 時 2^-128.0744／-135.7338／-142.4203，2^-122 時 σ_e 上限 8.7110／17.4681／43.3055 [Mod]，計數、EncV／列、BSK 40,697,856／33,816,576／32,587,776 B（panel 剛好一半）[Exact]。
 - S4 spec §5 統計跑的模型：2^-107.1483、-135.6168、-98.4957、-105.0822，以及 bitid 的 `2048_stacka_exact`（NAND `2,3,3`）2^-68.64 [Mod]。
 - EncV（3-bit 中間層 15 [Exact]），parser 的每一種拒絕（訊息和 C++ 相同，包括 tag 分不開 Q 的位元時 C++ `balanced_widths` 的字頭），`--acc-drop-bits` 只接受 CMake 的 1..20，S4 spec §4 的 `test_schedules` 每一格在 25,417,729、108,986,369、203,274,241、403,150,849 都解析得出來。
 - 每層的 MAC plan（R4-3 b 部分：C++ 的規則，`blocks="current"` 等於 `"all"`）：`2/E5,2,2,2` 第 0 層用自己的 split block、`2,2/E3,2,2` 每層用那一型的 step、K = 8／近似層 VAR8 IFMA52 TWO_Q、K_0 推出時 L > L_Q 的精確層用自己的 derived scatter block、尾層 E5 和近似尾層 HELPER；開關（`STACKA_BLOCKS = False` 時是 S4a 的規則，跑完還原；不認得的 mode 報錯）；VAR8 的 11 個 Stack A schedule（design_stacka 4.6、plan 7.1、`test_schedules` (a)、(b)）每層在 ifma／avx512／scalar 都跑 block；Q = 108,986,369 和 203,274,241 的 U32 plan（K = 8 近似層 TWO_Q 不是 RAW、scalar 的 CANON、L ≤ L_Q 的 E2 層用 middle 那一型的 TWO_Q、K_0 推出時 108,986,369 的 E5 層用自己的 derived block，TWO_Q）。尾層近似時 CMux 步驟 HELPER、ksk_aut 步驟仍用 `mac_plan()["aut"]`（成本和精確尾層只差 CMux 那一步），全 digit 的 block 上限，K_0 推出的拒絕（近似或 3-bit 的層，近似的 1-bit 尾層也是；精確的尾層可以）。
@@ -662,14 +664,14 @@ R4-4 的五組只在 `--full` 矩陣裡：R4-4 之前的 golden 檔（例如 `S3
 
 `record` 遇到 build 失敗或 exit code 不是 0 的設定時，照樣寫完紀錄，但會列出這些設定並 exit 1：這樣的紀錄不能當 golden 檔。
 
-Golden 檔和機器有關（浮點數用 `%.17g` 印出，換 CPU 或編譯器時最後幾位可能不同），所以放在 repo 外面，例如 `/home/user/builds/golden/`；script 不會把紀錄寫進原始碼目錄。
+Golden 檔和機器有關（浮點數用 `%.17g` 印出，換 CPU 或編譯器時最後幾位可能不同），所以放在 repo 外面（下面寫成 `<golden 目錄>`）；script 不會把紀錄寫進原始碼目錄。
 
 和沒有 `FIXED_SEED` 的舊 commit 比對時，參照版本要先加上「從環境變數 `NTRU_FIXED_SEED` 讀種子」的修補（第 k 個產生的亂數產生器用 `seed_seq{s, k}`，和這裡的 `FIXED_SEED` 相同），再用 `--env 'NTRU_FIXED_SEED=7'` 執行。舊版本只印 `CIPHERTEXT_HASH`，所以比對的是 BOOTSTRAP 的雜湊；`BITID` 行在新版本都列為 added。
 
 ```sh
 git worktree add --detach /path/ref_src <參照 commit>      # 再加上種子修補
-scripts/bitid.sh record /home/user/builds/golden/ref_quick.txt --src /path/ref_src --build /path/b_ref --env 'NTRU_FIXED_SEED=7'
-scripts/bitid.sh check  /home/user/builds/golden/ref_quick.txt --build /path/b_new
+scripts/bitid.sh record <golden 目錄>/ref_quick.txt --src /path/ref_src --build /path/b_ref --env 'NTRU_FIXED_SEED=7'
+scripts/bitid.sh check  <golden 目錄>/ref_quick.txt --build /path/b_new
 ```
 
 ### 多執行緒的檢查（R4-5）
@@ -677,7 +679,7 @@ scripts/bitid.sh check  /home/user/builds/golden/ref_quick.txt --build /path/b_n
 `-DTHREADS=k` 的 build 用 OpenMP 讓一次 bootstrap 由多個執行緒一起算（`docs/IMPROVEMENTS.md` 第 3 節 R4-5）。輸出不論執行緒數和排程都和序列 build 逐位元相同，也沒有任何 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 行和執行緒有關，所以多執行緒的 build 直接拿**序列 build 的 golden 檔**比對，每一行都必須相同（沒有改變、缺少的行；也不應該有新增的行）：
 
 ```sh
-G=/home/user/builds/golden/S1_7010691.txt     # 序列 build 的紀錄
+G=<golden 目錄>/S1_7010691.txt     # 序列 build 的紀錄
 scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4' --build /path/b_thr
 scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=1' --build /path/b_thr
 scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 NTRU_THREAD_SCHED=static' --build /path/b_thr
@@ -694,7 +696,7 @@ scripts/bitid.sh check $G --full --cmake '-DTHREADS=4' --env 'OMP_NUM_THREADS=4 
 每個 kernel back end（`docs/IMPROVEMENTS.md` 第 3 節 R4-2）的輸出都和 `hexl` 逐位元相同，也沒有任何 `BITID`、`CIPHERTEXT_HASH`、`FAILURE_HASH` 行和 back end 有關，所以換一個 back end 的執行直接拿同一份 golden 檔比對，每一行都必須相同（沒有改變、缺少的行；和沒有選項的同一份程式比，也不應該有新增的行）：
 
 ```sh
-G=/home/user/builds/golden/S3a_6acfae1.txt    # 6acfae1 的紀錄（R4-2 a 部分，序列 build；b 部分的每個 back end 也和它逐行相同）
+G=<golden 目錄>/S3a_6acfae1.txt    # 6acfae1 的紀錄（R4-2 a 部分，序列 build；b 部分的每個 back end 也和它逐行相同）
 scripts/bitid.sh check $G --full --env 'NTRU_KERNELS=auto' --build /path/b_new
 scripts/bitid.sh check $G --full --env 'NTRU_KERNELS=avx512' --build /path/b_new
 scripts/bitid.sh check $G --quick --env 'HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto' --build /path/b_new
