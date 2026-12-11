@@ -751,7 +751,7 @@ VM 上的 FAILURE_PROBABILITY，不是論文數字；這些數字檢查變異數
 - 其餘的 `--schedule` 選項：R4-3 的 `eval --schedule`、`lut --schedule` 和第一部分的 `--acc`、`--acc-q`、`--kappa`、`--qsigma-bits` 一起用；`schedule --acc-q`、`--qsigma-bits`；`schedule` 列的 cmake 指令印出 `ACC_PARAM=VAR16..VAR128`、`LUT_KAPPA`、`TWO_KEY_QSIGMA_BITS`。
 - 測試 `[lutsched]` 和 `scripts/bitid.sh` full 矩陣的三組。
 
-`LUT_PRESET`（CMake 的別名，plan W7）不做（見「和設計不同的地方」）。這一部分的計時都在最後一步量（見「VM 計時」）。
+`LUT_PRESET`（CMake 的別名，plan W7）不做（見「和設計不同的地方」）。這一部分的計時在 R4 最後一步量了（見本節最後的「VM 計時」）。
 
 **沒有新選項時輸出逐位元相同。** 這一部分沒有新的 C++ 選項，也沒有改任何會編譯進 `ntru_bench` 的檔案：`include/Tests.h` 只在 TEST build 編譯，`scripts/bitid.sh` 是 script，Phase B 和 4c 的指令只用已有的選項。所以每個 BOOTSTRAP、FAILURE_PROBABILITY、REJECT_SAMPLING build 的金鑰、密文、報表和每一行 `BITID`／`CIPHERTEXT_HASH`／`FAILURE_HASH` 都和合併後的 golden（`S45_18670d0.txt`，R4-3 a 部分和 R4-4 第一部分合併之後記的）相同。證據 [M]（那個 commit 的 `git archive` 匯出）：加了 bitid 三組的那個 commit 跑 `scripts/bitid.sh check S45_18670d0.txt --quick`，12 對都是 0 changed／0 missing／0 added（1,099 行相同）；`git diff --stat` 從合併後的基準到這一部分的最後一個 commit，`CMakeLists.txt`、`main.cpp`、`src/`、`include/` 裡只有 `include/Tests.h` 變了。TEST build 多一個群組 `[lutsched]`，排在每個原有群組之後（它的金鑰最後才抽）；`[lut34]` 判斷錯誤輸出的規則原封不動搬成一個函式（`lut_wrong_rule`），`FIXED_SEED=7` 的 TEST build 裡 `[lut34]` 印的行和基準逐行相同（n=2048 VAR8 P2，`[lut34]` 那一段的 20 行）。Python：沒有新旗標時原有指令的輸出逐 byte 相同，例外見下面 Python 的一段。
 
@@ -863,7 +863,7 @@ Phase B 是輸出，不是常數：搜尋讀的是 (Q, ς²)、寬度和 KS 的 
 - **k_0 = 2**（第一層固定 2 bit，critique_feasibility 9 第 5 點，第 3 節 R4-3）：設計 4.3 的 ℓ_pos + 1 列（δ 幾乎是 0）用 3-bit 的第一層；k_0 = 2 時它們的好處大多沒了：對論文 h 是 ×0.915（n=2048 NAND）、×0.985（n=2048 2-bit）、×1.014（n=8192，沒有好處），設計寫 ×0.84／0.91／0.95 [Mod]。n=4096 ℓ_pos 10 本來就是 2-bit 的第一層，仍是 ×0.866（設計 ×0.87）；ℓ_pos 本身的列維持設計的 ×0.77／0.82／0.82／0.89 [Mod]。
 - n=8192 是唯一需要第 3 項的 n（只用第 1 項時被拒絕，上面）。指令（C8192 關卡，NAND，Q′ 上用預設的 gadget (256, 2, 11)）：`-DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DTWO_KEY=ON -DHAMMING=23 -DL_POS=10 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=27 -DP2_SCHEDULE=2/A4,3/A4,3/A4,3/A4 -DKERNELS=AUTO`；n=2048 2-bit（C2048-2b 關卡）：`-DPARAM=CONFIG_AMORTIZED_2048 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DHAMMING=35 -DL_POS=7 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DP2_SCHEDULE=2/A5,3/A4,3/A4 -DKERNELS=AUTO`。其他列的指令是同樣的形式（下面「量測」的資訊用執行）。
 - Python 的 `twokey --schedule S`（`-DP2_SCHEDULE=S`）算同樣的列，例如 `twokey --n 2048 --msg-bits 1 --h 35 --lpos 7 --qsigma-bits 15 --ks-qbits 26 --targets=-102 --schedule 2/A4,3/A4,3/A4` 的 P2 列 σ_e = 62.36（σ_min 28.88）[Mod]。
-- ℓ_pos + 1 的列沒有關卡；n=4096 ℓ_pos 10（×0.866）若要當 preset，最後一步再跑它的關卡。
+- ℓ_pos + 1 的列沒有關卡；n=4096 ℓ_pos 10（×0.866）在 R4 最後一步沒有改成 preset，所以沒有關卡和計時；要不要改成 preset 由你決定（第 7 節）。
 
 #### `[blind rotation]` probe 在 ς² = 64（設計 3.8）
 
@@ -969,7 +969,12 @@ VM 上的 FAILURE_PROBABILITY，不是論文數字；這些數字檢查變異數
 
 #### VM 計時
 
-這一部分沒有計時：Phase A 的 3-bit、4-bit 對 2-bit 對等列，4b 的 VAR16、VAR64，只用第 1 項的 4c，以及 Phase B 和「1+3」的 4c 列，都在最後一步（S6）的同一次計時裡量（Phase B 和「1+3」要等 b 部分的 K = 8 和近似層的 block）。
+R4 最後一步（S6）的計時量了這一部分和第一部分的設定（開發 VM，2026-12-11；做法和全部的數字見 `docs/COMPARISON.md` 第 6 節）。每個設定和同一個 n 的 2-bit 對等設定（P）在同一輪交錯；比值是各輪成對比值的中位數，依序是 n = 2048／4096／8192，`hexl`／`auto` [M]：
+- Phase A：3-bit 2^-100 是 P 的 ×0.998／×0.960／×1.095（`hexl`）、×0.963／×0.984／×1.177（`auto`）；4-bit 2^-94 是 ×1.513／×1.322／×1.462、×1.501／×1.329／×1.609（每種 back end 8 輪）。
+- Phase B（6 輪）：3-bit 2^-100 是 ×0.732／×0.711／×0.786（`hexl`）、×0.709／×0.708／×0.717（`auto`）；4-bit 2^-94 是 ×0.999／×0.946／×1.009、×0.910／×0.927／×0.916；4-bit 2^-100 是 ×1.013／×0.946／×1.011、×0.962／×0.935／×0.914。模型估 B3、B4a、B4b ÷ P 是 0.724／0.974／1.002（n=2048 `hexl`）等 [Mod]；九格、兩種 back end 的實測和模型差 −0.034 到 +0.033。
+- 4b：VAR16 的 4-bit 對 Phase A 的 4-bit 是 ×0.894（`hexl`）／×0.895（`auto`）；VAR64 的 3-bit 對 Phase A 的 3-bit 是 ×0.843／×0.846。
+- 4c（n=2048 NAND，只用第 1 項）：h = 35 對 h = 46，l_pos = 8 是 ×0.963／×0.990，l_pos = 7 是 ×0.773／×0.782（模型 0.930／0.973 和 0.769／0.772 [Mod]）。「1+3」的 4c：NAND 是 P 的 ×0.539／×0.578／×0.693（`hexl`）、×0.478／×0.566／×0.623（`auto`）；n=2048 的 2-bit 2^-100 是 ×0.558／×0.529。
+- 換算到 c8a【估算】：Phase B 3-bit 0.86／0.71／0.63 ms（`hexl`）、0.57／0.50／0.43 ms（`auto`）；4-bit 2^-94 1.15／0.94／0.80、0.73／0.67／0.55 ms。和 BatchBoot、GP25 的 4-bit 比較及其條件見 COMPARISON.md 第 2 節「其他訊息寬度」。
 
 #### 安全度
 
@@ -1746,7 +1751,7 @@ BOOTSTRAP build（沒有 profile），`auto` ÷ `hexl`，各 6 對；peak RSS �
 - 單位成本：`scripts/noise_model.py` 的兩組 preset 換成這一次 profile 的值（`hexl-vm` 取 `hexl` 那邊、`kernels-vm` 取 `auto` 那邊，每個計數的中位數；8f34872）：`hexl-vm` c_tr 1.741、c_mac 0.2494、c_mono 0.5291、c_dec 0.9075、c_move 0.3255、c_fixed(2048) 79.90 µs；`kernels-vm` c_tr（TWO_Q）1.662、c_mac（IFMA52）0.06072、c_mono 0.2060、c_dec 0.8905、c_move 0.3035、c_fixed(2048) 77.61 [M]。乘加段依同一個 process 裡量到的第一層佔比分成 c_mac 和 c_mono；`kernels-vm` 的 CANON、RAW 用 a 部分 in situ 的比例，U32 用上面沒有 IFMA 那組的 `avx512` 那邊，single key 用熱的 bench 行；n=2048 量不到的 c_mac1、c_move1（奇數層）、c_ks、n = 4096／8192 的 c_fixed 沿用第一輪的值（照比例換算）[A]。兩組 preset 重現 n=2048 對等設定量到的每一段（`selftest`）。用它們算其他設定：`kernels-vm` ÷ `hexl-vm` 在三個對等設定是 ×0.716／×0.718／×0.754、三個 preset ×0.719／×0.722／×0.752 [Mod]，比上表 BOOTSTRAP 量到的高 0.006–0.033（profile 的 rdtsc 也在單位成本裡）。舊的 preset（第一輪的值和設計的係數）留在檔案裡，附來源。
 - 工作列的位置（A9；同一個 process 的小程式印出、gdb 在 BOOTSTRAP binary 的 IFMA52 D = 5 MIDDLE scatter block 讀 `ScatterArgs` 確認）：`blk` 的固定列在 mod 4096 的 64、128、…、1088（每列錯開 64 byte），4 個 source 的 digit 列在 1152、1216、1280、1344（同一個 source 的 4 列是連續的 8 KiB 列，位置相同），panel 是另外的配置。但 block 的 4 個輸出／第 0 列（accumulator 的列，每列 8 KiB）都在 64，和 carry 第 0 列相同，錯開的方向又和 slot vector 前進的方向相同：就是審查的 R-R2。這只影響速度；兩個目標在現在的排法下已經達成，所以這一步不調它（依 workflow 的規則，Tune 階段只在目標沒有達成時才跑），留給之後的步驟；它值多少沒有量過 [Inf]。
 - `KERNELS` 的預設仍是 `HEXL`：這台 VM 上 `auto` 快了約 1.4 倍（×0.68–0.75），而且輸出逐位元相同；但論文的數字只用 c8a.xlarge（Zen 5，IFMA 和 `vpmullq` 的成本和這台 Intel VM 不同 [A]），關卡 G-K0 也還沒有跑。要不要改成 `AUTO` 由使用者決定（plan 8.3 第 1 點）。
-- 換算到 c8a 只是 [E]：COMPARISON.md 的對等設定換算值（1.25／1.09／0.80 ms）乘上表的比值，是 0.85／0.77／0.60 ms；n=2048 低於使用者說的約 0.95 ms。換算值是在 R4-5 對齊工作區之前得到的（這台 VM 上對齊快了約 ×1.15），也沒有在 Zen 5 上驗證過 [A]。真正的數字要等使用者在 c8a 上的執行（本小節的「c8a 上要回報的」、第 7 節）。
+- 換算到 c8a 只是 [E]。當時用 COMPARISON.md 第三輪的對等設定換算值（1.25／1.09／0.80 ms）乘上表的比值，得到 0.85／0.77／0.60 ms；那些換算值來自 R4-5 對齊工作區之前的 build（這台 VM 上對齊快了約 ×1.15）。R4 最後一步用新的錨點重新換算（第 1 節的 R4 總結、COMPARISON.md 第 1 節）：對等設定在 `auto` 下是 0.814／0.704／0.572 ms，在 `hexl` 下是 1.105／1.006／0.825 ms【估算】；n=2048 低於使用者說的約 0.95 ms。Zen 5 上的增益沒有驗證過 [A]，真正的數字要等 c8a 上的執行（本小節的「c8a 上要回報的」、第 7 節）。
 
 
 ### R4-3 Stack A：捨去最低位 digit、2/3-bit 混合層（a 部分；`include/helper.h`、`include/Schedule.h`、`include/NoiseModel.h`、`include/Param.h`、`CMakeLists.txt`、`include/NTRU.h`、`src/NTRU.cpp`、`src/P2.cpp`、`main.cpp`、`include/Tests.h`、`scripts/noise_model.py`、`scripts/bitid.sh`）
@@ -2060,6 +2065,7 @@ cmake -DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2
 
 - 目標（spec §6.2）都達到，不需要調校的一輪：R3 的 MAC 段 `auto` ÷ `hexl` ×0.227 ≤ 0.40；R2 的 `auto` ×0.734 ≤ 0.85。使用者說的 ×0.78–0.86 對應 R2：`hexl` ×0.798、`auto` ×0.734。
 - 各列量的是哪一項（R4 最後一步補上）：第 3 項單獨的增益是 R2（n=2048 的對等設定上）和 R4（在第 1 項的升高 preset 之後）；R5 從對等設定到 plan 7.1 的 preset，是第 1 + 3 項合起來的增益，不是第 3 項單獨的。
+- R4 最後一步（S6）的計時重量了 R4 和 R5（S/R、S/P，每種 back end 8 輪）：3 個 n × 2 種 back end × 2 種比值共 12 個，和上表的差都在兩邊標準誤差合起來的 2 倍以內，也就是一致；差最大的是 n=8192 `hexl` 的 R5（S6 是 ×0.734）。S6 的數字和換算見第 1 節的 R4 總結和 COMPARISON.md 第 6 節。
 - 實測減模型（百分點）：R2 `hexl` +1.2、`auto` +0.3，對 S3b 的 `hexl` +0.5；R4 `hexl` +1.4／+4.0／+1.4、`auto` +3.8／+4.0／+2.2；R5 `hexl` +1.6／+2.6／+1.2、`auto` +0.8／+2.4／+2.3。每一列量到的比值都比模型大，也就是加速都比模型估的少；a 部分的校正是模型樂觀 1.7–2.4 點。超出 ± 3 點的只有 R4 的 n=4096 `hexl` 和 n=2048／4096 `auto`。R4 的分母是 S1 的升高 preset，它對對等設定（R5 ÷ R4，兩列的中位數相除）實測是 `hexl` ×0.831／×0.817／×0.991、`auto` ×0.800／×0.820／×0.992，模型是 ×0.825／×0.825／×0.993 和 ×0.829／×0.830／×0.991：`auto` 的 n=2048 在分母那一邊就比模型快 3 點。n=4096 的 preset（`2/A4,3/A4,3/A4,2/A4`）是三個 preset 裡唯一有 K = 4 中間層的。
 - **R3**（2^-100 點的 profile build，同一個 binary，`hexl` 對 `auto`，16 對）：每個 message 的段落 `auto` ÷ `hexl` 是 MAC ×0.227（0.216–0.242；812.65 → 183.68 µs）、transform ×0.945（0.897–0.979；1,003.0 → 945.4 µs）、digit 分解 ×1.030（1.000–1.041）、移動 ×0.962（0.933–0.985）、總時間 ×0.665（0.632–0.683；2,037 → 1,351 µs）。spec 預期 MAC ×0.27–0.34、transform ×0.95–0.97、總時間 ×0.68–0.71 [E]；MAC 比預期好，因為 K = 8 層的 block 比 spec 估的係數便宜。32 次執行的計數都是 transform 644、乘加 3,496.18／message，和模型（含第 0 層 wrap 的 0.18）相同。
 - **R3u**（同一個 profile build，`hexl` 對 `HEXL_DISABLE_AVX512IFMA=1 NTRU_KERNELS=auto`，也就是 avx512 back end 的 U32 + DoubleMullo block，16 對；給 §6.3 的 U32 值用）：MAC ×0.323（0.301–0.346；791.34 → 256.38 µs）、transform ×0.970（0.901–1.001）、digit 分解 ×1.015、移動 ×0.977、總時間 ×0.709（0.660–0.739；1,931 → 1,377 µs）；P2 每一層都是 U32 block，計數和 R3 相同。
