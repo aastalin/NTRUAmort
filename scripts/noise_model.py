@@ -1020,16 +1020,18 @@ _ROUND1_VM = dict(c_tr=8.317 / 4, c_mac=0.2988, c_dec=0.822, c_move=0.309, c_mon
 #     Split52 0.483; the scatter and split blocks' in-situ ratios were within 0-6 % of their hot ones that day) [M, hot
 #     micro-benchmark]; HELPER (a layer type whose bounds fail runs the reference body) = hexl-vm's; c_move1 =
 #     hexl-vm's [A].
-#   R4-3b (spec S4 3.N): kernels-vm's c_mac "IFMA52/K8" and "U32/K8", one key-digit product of a K = 8 one-hot layer on
-#     its blocks (K slot 1, S = 8) = the reference per-product cost of these presets (hexl-vm c_mac = kernels-vm
-#     c_mac[HELPER] = 0.2494 [M]) x the S4b gate's in-situ factor of the K = 8 blocks over the reference MAC (n=2048
-#     2^-100 point's K = 8 layers, w = 2 / 16 with D = 3 / 4, keys at their BSK placement, cold rows, 400 rounds per
-#     run, outputs equal [M]): IFMA52 + Split52 0.218 (two runs, 0.2219 / 0.2138, the layers weighted 3/7 and 4/7 by
-#     their reference MAC), U32 + Split52 0.314 (the ifma back end's U32 set at Q >= 2^26): 0.05437 and 0.07831
-#     [E: M x M].  Not round 1's c_mac: 0.2988 x 0.218 = 0.0651 would price a K = 8 product above the K = 4 IFMA52 value
-#     0.06072, while the gate measured the K = 8 blocks below the K = 4 ones (approximate K = 4 scatter 0.256-0.260 in
-#     the same window [M]).  S4b's timing re-derives both from its own profile, or removes them where they come within
-#     10 % of K = 4's (spec S4 6.3).  No K = 4 value and no label changed: schedule-free outputs stay byte-identical.
+#   R4-3b (spec S4 3.N, 6.3): kernels-vm's c_mac "IFMA52/K8" and "U32/K8", one key-digit product of a K = 8 one-hot
+#     layer on its blocks (K slot 1, S = 8), from S4b's timing: the profile build of the n=2048 2^-100 point
+#     (2/A5,3/A4,3/A5 + KS(4,8,4); layer 0 K = 4, layers 1-2 K = 8), 16 two-process ABAB pairs of one binary, hexl
+#     against auto (IFMA52 + Split52 blocks) and against HEXL_DISABLE_AVX512IFMA=1 (the avx512 back end's U32 +
+#     DoubleMullo blocks, the proxy the K = 4 U32 values came from), the same counts under every back end: the
+#     medians of the pairs' MAC-segment ratios r = 0.22695 (IFMA52) and 0.32327 (U32) [M] (_R4_3B_MAC_RATIO).  Per key
+#     coefficient the point's MAC is 72 c_mac + 4 c_mono on the reference body (hexl-vm's, = kernels-vm's HELPER)
+#     and 16 c_mac + 4 c_mono (layer 0, priced at the set's K = 4 values [A]) + 56 c_mac["<path>/K8"] on the blocks,
+#     so c_mac["<path>/K8"] = (r (72 x 0.2494 + 4 x 0.5291) - 16 c_mac - 4 c_mono) / 56: IFMA52 0.04929 (x0.198 of
+#     the reference product; the S4b gate's in-situ harness had 0.218), U32 0.07319 (x0.293; the gate's U32 +
+#     Split52 0.314).  They differ from the K = 4 values by -18.8 % and -16.7 %, more than 10 %, so the variants
+#     stay (spec S4 6.3).  No K = 4 value and no label changed: schedule-free outputs stay byte-identical.
 UNIT_COSTS = {
     "hexl-vm": dict(name="hexl-vm", backend="hexl",
                     label="dev VM, hexl back end: R4-2b ABAB profile of the n=2048 parity row (b5047b3, 20 pairs, "
@@ -1045,7 +1047,7 @@ UNIT_COSTS = {
               "(HEXL_DISABLE_AVX512IFMA=1), single key from the hot bench line, HELPER = hexl-vm's [M]; c_move1, "
               "c_fixed(4096/8192), c_ks as hexl-vm [A]",
         c_tr={"RAW": 1.602, "TWO_Q": 1.662, "CANON": 1.689},
-        c_mac={"IFMA52": 0.06072, "U32": 0.08791, "HELPER": 0.2494, "IFMA52/K8": 0.05437, "U32/K8": 0.07831},
+        c_mac={"IFMA52": 0.06072, "U32": 0.08791, "HELPER": 0.2494, "IFMA52/K8": 0.04929, "U32/K8": 0.07319},
         c_dec=0.8905, c_move=0.3035,
         c_mono={"IFMA52": 0.206, "U32": 0.2459, "HELPER": 0.5291},
         c_mac1={"IFMA52": 0.1584, "U32": 0.1612, "HELPER": 0.3338},
@@ -1056,6 +1058,9 @@ UNIT_COSTS = {
 # = sign + cmux; outside = conversion, external KS stage and untimed), which the presets reproduce (selftest)
 _R4_2B_PROFILE = {"hexl-vm": dict(transforms=1601.4, MAC=1015.0, decomposition=167.0, move=59.9, outside=95.9),
                   "kernels-vm": dict(transforms=1528.7, MAC=261.4, decomposition=163.9, move=55.8, outside=93.6)}
+# The R4-3b timing's MAC-segment ratios (medians of 16 ABAB pairs of the profile build at the n=2048 2^-100 point, the
+# blocks against hexl; spec S4 6.3), from which kernels-vm's "<path>/K8" values come (selftest)
+_R4_3B_MAC_RATIO = {"IFMA52": 0.22695, "U32": 0.32327}
 DEFAULT_COST_SETS = ("hexl-vm", "kernels-vm")
 
 
@@ -1557,7 +1562,7 @@ def mac_plan_layers(p: Params, backend: str = "ifma", *, k0_derived: bool = Fals
 def _unit_mac(C: dict, path: str, K: int) -> float:
     """c_mac of a layer with K one-hot keys: the set's "<path>/K8" variant for K = 8 when it has one, else the
     path's value (a set without K8 variants prices a K = 8 layer at the K = 4 factor; kernels-vm has IFMA52/K8 and
-    U32/K8 since R4-3b, from the S4b gate's in-situ factors)."""
+    U32/K8 since R4-3b, from S4b's timing profile)."""
     v = C["c_mac"]
     if K == 8 and isinstance(v, dict) and f"{path}/K8" in v:
         return v[f"{path}/K8"]
@@ -5407,14 +5412,16 @@ def selftest_stacka(expect) -> None:
     expect(rel(d_all, 46 * (8 * 3 + 8 * 4) * (0.1 - kv["c_mac"]["IFMA52"])) < 1e-12
            and cost_segments(pt, "p2", k8) == cost_segments(pt, "p2", k8, blocks="all")
            and rel(cost_segments(pt, "p2", "kernels-vm")["MAC"], want_mac) < 1e-12
-           and abs(kv["c_mac"]["IFMA52/K8"] - hv["c_mac"] * 0.218) < 5e-6
-           and abs(kv["c_mac"]["U32/K8"] - hv["c_mac"] * 0.314) < 5e-6 and hv["c_mac"] == kv["c_mac"]["HELPER"]
+           and all(abs(kv["c_mac"][f"{x}/K8"] - (r * (72 * hv["c_mac"] + 4 * hv["c_mono"])
+                                                 - 16 * kv["c_mac"][x] - 4 * kv["c_mono"][x]) / 56) < 5e-6
+                   for x, r in _R4_3B_MAC_RATIO.items())
+           and hv["c_mac"] == kv["c_mac"]["HELPER"]
            and kv["c_mac"]["IFMA52/K8"] < kv["c_mac"]["IFMA52"] and kv["c_mac"]["U32/K8"] < kv["c_mac"]["U32"]
            and raises(lambda: unit_cost_set({"name": "x", "base": "kernels-vm", "c_mac": {"IFMA52/K4": 0.1}}), "K4"),
            "c_mac['<path>/K8'] prices the K = 8 layers, a set without it the path's K = 4 value; kernels-vm's "
-           "IFMA52/K8 0.05437 and U32/K8 0.07831 us = hexl-vm's c_mac 0.2494 x the S4b gate's in-situ K = 8 factors "
-           "0.218 / 0.314 (below its K = 4 values 0.06072 / 0.08791): 2/A5,3/A4,3/A5's MAC = 46 (16 c_mac + 4 c_mono "
-           "+ 56 c_mac['IFMA52/K8']); other variants refused")
+           "IFMA52/K8 0.04929 and U32/K8 0.07319 us from S4b's profile MAC ratios 0.22695 / 0.32327 at 2/A5,3/A4,3/A5 "
+           "less layer 0 at the K = 4 values (below them: 0.06072 / 0.08791): 2/A5,3/A4,3/A5's MAC = 46 (16 c_mac + "
+           "4 c_mono + 56 c_mac['IFMA52/K8']); other variants refused")
     pm = sched(pq, "2,3,2,1")
     expect(bsk_bytes(pm, "p2", word_bytes=4) == 46 * 1024 * 4 * (6 * 4 + 15 * 4 + 7 * 4 + 1 * 8)
            and bsk_bytes(pm, "p2", word_bytes=4, blocks="all") == bsk_bytes(pm, "p2", word_bytes=4)
