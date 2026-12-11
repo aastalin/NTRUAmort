@@ -2420,3 +2420,23 @@ LUT 的實驗是串接的：除了第一次，每次 bootstrap 的輸入都是�
 | `26f5981` | L_POS option: position bits for a smaller sparse-key weight |
 | `7e2f7ff` | Fix-check follow-ups: error order, estimator doc sections, JSON field |
 | `e9c190b` | P2: derive K_0 without reductions in the 2-bit layers |
+
+R4（第四輪）的 commit 依步驟列在下表，從 `970a43f`（第三輪的最後一個 commit）開始。
+- 「主線」是 first-parent 上的範圍。
+- 合併進來的分支另外列出：從 merge-base 之後到分支 head。
+- 括號裡是 commit 數。
+
+| 步驟 | 主線 | 合併進來的分支 | 內容 |
+| --- | --- | --- | --- |
+| R4-0 | `bdf560a`–`a5be0ac`（9） | — | bit-identity 工具 `scripts/bitid.sh`、gadget 種類、模型輸入、keygen 順序 |
+| R4-1 | `ef653c4`–`7bf0381`（8） | — | 升高模數 Q′ 的 external key switch（`KS_QBITS`）、Python 模型、VM 計時 |
+| R4-5 | `89ff15f`–`c5a267c`（8） | — | 多執行緒：P2 layer 分段和逐列的 serial 部分、OpenMP、VM 計時 |
+| R4-2 第一部分 | `199a021`–`f6a6426`（15） | — | kernel back end、CPU dispatch、不需逐層修正的 NTT、`ACC_Q`、VM 計時 |
+| R4-2 b 部分 | `864fc12`–`0ac7bfe`（14） | — | register blocking 的 MAC block、per-ring MAC plan、單位成本、VM 計時 |
+| R4-4 第一部分 | `7a52e8c`–`f3e4e32`（24） | — | VAR16–VAR128、σ_e 下限、κ、rejection sampling 的 δ、3/4-bit LUT 的模型和測試 |
+| R4-3 a 部分 | `d97ac83`（合併） | `61d6c47`–`9165a66`（24，從 `b5047b3` 分出） | Stack A：P2 schedule、近似 accumulator gadget |
+| R4-3 b 部分（MAC） | `8155364`（合併） | `9d46b43`–`7c576e0`（6，從 `0ac7bfe` 分出） | K = 8 和近似 gadget 的 MAC block |
+| 合併後的修正 | `6e87219`–`740756a`（4） | — | Stack A 的雜訊模型和測試金鑰、blind-rotation probe 略過誤讀的 slot、合併後的文件 |
+| R4-4 第二部分 | `1305f57`（合併） | `8794744`–`3906098`（11，從 `18670d0` 分出） | 3/4-bit LUT 和 4c 的 preset、schedule、gate 結果 |
+| R4-3 b 部分（Stack A 的層） | `ffcb928`（合併） | `503f48d`–`83ae948`（7，從 `18670d0` 分出） | Stack A 的層改用 block、VM 計時、模型數字更新 |
+| 最後一步 | `b33e81e`（合併）和之後的 commit | `020c8de`–`10543c6`（6，從 `18670d0` 分出） | V5（two-key 金鑰交換雜訊的捨入）、claim gate 的 SE 加上金鑰之間的差異、成本模型裡 HEXL NTT 的價格；之後是文件、Python 常數、測試修正 |
