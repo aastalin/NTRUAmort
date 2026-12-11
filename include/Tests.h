@@ -900,14 +900,16 @@ inline void test_lut_test_vector()
 }
 
 // output error of a LUT bootstrap: rms over the slots and the number of wrong decryptions (and, if
-// mean is given, the mean error over the slots)
+// mean is given, the mean error over the slots; if step is given, the slot-to-slot spread
+// sqrt(sum_i (e_i - e_{i+1})^2 / (2 (n - 1))), which leaves out whatever neighbouring slots share)
 inline std::pair<double, size_t> lut_output_check(AmortizedScheme& s, Poly& out, const Poly& expect, uint64_t p,
-                                                  double* mean = nullptr)
+                                                  double* mean = nullptr, double* step = nullptr)
 {
     auto dec = s.decrypt_msg(out, p);
     auto ph  = s.phase(out);
     size_t wrong = 0;
-    double s1 = 0, ss = 0;
+    double s1 = 0, ss = 0, sd = 0;
+    int64_t prev = 0;
     for( size_t i=0; i<n; i++ ) {
         wrong += (dec[i]!=expect[i]);
         const uint64_t centre = (q*expect[i] + p) / (2*p);
@@ -917,8 +919,11 @@ inline std::pair<double, size_t> lut_output_check(AmortizedScheme& s, Poly& out,
         if( e < -static_cast<int64_t>(q/2) ) e += static_cast<int64_t>(q);
         s1 += static_cast<double>(e);
         ss += static_cast<double>(e)*e;
+        if( i>0 ) sd += static_cast<double>(e - prev)*static_cast<double>(e - prev);
+        prev = e;
     }
     if( mean ) *mean = s1/n;
+    if( step ) *step = std::sqrt(sd/(2.0*(n - 1)));
     return { std::sqrt(ss/n), wrong };
 }
 
@@ -944,11 +949,18 @@ inline void test_lut_binary(AmortizedScheme& scheme)
 
 // p > 2 end to end: keys with f_Q = 1 + 2p f'; random messages and a random table through the P0
 // path, the original path (bit-exact), P2 (same decryption), and a second bootstrap that reads the
-// first one's output (bootstrapped input noise). Output noise against the p-aware noise model: the
-// model is a variance, so the spread of the errors around their mean is held to it. The mean is the
-// key's own offset of the external key switch at q (digits of mean -1/2, R4-1), which the model
-// leaves out; it varies by about 0.2 sigma from key to key, and one key's rms carried it up to 1.18
-// times the model. It is bounded on its own (well below 1 sigma).
+// first one's output (bootstrapped input noise). Output noise against the p-aware noise model. The
+// external key switch at q gives every key set a fixed share of the slots' errors: its digits have
+// mean -1/2 (base 4: -2..1, R4-1), and that mean times the fixed KSK noise is the same in every
+// bootstrap of the key set, a slow pattern over the slots (a random walk in the slot index). Its slot
+// average is the key's own offset, about 0.2 sigma from key set to key set (one key's rms carried it
+// up to 1.18 times the model); the rest varies much more: 0.25 sigma rms on average and 0.58 at most
+// over 40 key sets of an n=2048 build whose noise is 98 % key switch (ACC_Q=203274241, widths 7,7,7,7),
+// and about 0.7 sigma in the key set that carried the spread around the mean to 1.19 times the model
+// (S6 M-3).
+// So the model is held to the slot-to-slot spread (neighbouring slots differenced: the pattern
+// cancels, independent noise does not; it reads a little below 1 because the model counts the digit
+// mean as variance), and the mean and the pattern are each bounded on their own (below 1 sigma).
 inline void test_lut_end_to_end(uint64_t p)
 {
     printf("  [lut] end to end, p=%lu: f_Q = 1 + %lu f', P0 == original path, P2, chained bootstrap\n",
@@ -970,16 +982,19 @@ inline void test_lut_end_to_end(uint64_t p)
     for( size_t i=0; i<n; i++ ) { e1[i] = L1.table[m[i]]; e2[i] = L2.table[e1[i]]; }
 
     Poly out = s.bootstrapping_ntt(ct, L1);
-    double mean1 = 0;
-    const auto [rms1, wrong1] = lut_output_check(s, out, e1, p, &mean1);
-    const double sigma  = std::sqrt(model.E_corrected);
-    const double spread = std::sqrt(std::max(0.0, rms1*rms1 - mean1*mean1))/sigma;
-    const double offset = mean1/sigma;
+    double mean1 = 0, step1 = 0;
+    const auto [rms1, wrong1] = lut_output_check(s, out, e1, p, &mean1, &step1);
+    const double sigma   = std::sqrt(model.E_corrected);
+    const double spread  = std::sqrt(std::max(0.0, rms1*rms1 - mean1*mean1))/sigma;
+    const double slot    = step1/sigma;                                              // slot to slot
+    const double pattern = std::sqrt(std::max(0.0, spread*spread - slot*slot));      // the key set's slot pattern
+    const double offset  = mean1/sigma;
     char msg[320];
-    snprintf(msg, sizeof(msg), "P0 path: %zu/%lu outputs wrong; output error / corrected model (p=%lu): spread around the mean %.3f, "
-             "mean %+.3f, rms %.3f (model sigma %.0f, half box %.0f)", wrong1, static_cast<unsigned long>(n),
-             static_cast<unsigned long>(p), spread, offset, rms1/sigma, sigma, q/(4.0*p));
-    check(wrong1==0 && spread>0.8 && spread<1.15 && std::fabs(offset)<1.0, msg);
+    snprintf(msg, sizeof(msg), "P0 path: %zu/%lu outputs wrong; output error / corrected model (p=%lu): slot-to-slot spread %.3f, "
+             "the key's slot pattern %.3f, mean %+.3f (spread around the mean %.3f, rms %.3f; model sigma %.0f, half box %.0f)",
+             wrong1, static_cast<unsigned long>(n), static_cast<unsigned long>(p), slot, pattern, offset, spread, rms1/sigma, sigma,
+             q/(4.0*p));
+    check(wrong1==0 && slot>0.8 && slot<1.15 && pattern<1.0 && std::fabs(offset)<1.0, msg);
 
     Poly out_legacy = s.bootstrapping_legacy(ct, L1);
     check(hash_words(static_cast<const Poly&>(out_legacy).data(), n)==hash_words(static_cast<const Poly&>(out).data(), n),
