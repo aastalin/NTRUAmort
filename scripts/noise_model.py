@@ -5519,18 +5519,18 @@ def selftest_r4_4b(expect) -> None:
           and t4["sigma_e_max"] is None
           and key(t8, par[8192])[:3] == ("2/E5,2/E5,2/E5,2/E5,2/E5,1/E5", (4, 9, 5), "-131.01")
           and f"{t8['cost_us'][SELFTEST_DESIGN_COSTS['name']] / par[8192]:.3f}" == "1.216"
-          and key(f3, par[2048]) == ("2/E5,3/A5,3/A5", (64, 3, 8), "-102.92", "2.30", "0.856") and f3["phase"] == "fallback"
+          and key(f3, par[2048]) == ("2/E5,3/A5,3/A5", (64, 3, 8), "-102.91", "2.28", "0.856") and f3["phase"] == "fallback"
           and b2.get("same_as") == "1" and b2["s2"] == 8.0 and key(b2, par[2048]) == R4_4B_PHASE_A[(2048, 3, -100)]
           and v16["schedule"] == "2/E5,2/E5,2/E5,2/E5" and v16["ratio"] <= 1 + LUT_TIE
-          and key(b4, par[4096]) == ("2/E4,2/E4,2/E4,2/E4,2/E4", (64, 3, 9), "-112.87", "9.40", "0.819")
+          and key(b4, par[4096]) == ("2/E4,2/E4,2/E4,2/E4,2/E4", (64, 3, 9), "-112.85", "9.39", "0.819")
           and b4["s2"] == 64.0 and "same_as" not in b4
-          and key(b44, par[4096]) == ("2/E6,2/E6,2/E6,2/E6,2/E6", (32, 4, 7), "-107.97", "5.27", "1.179")
+          and key(b44, par[4096]) == ("2/E6,2/E6,2/E6,2/E6,2/E6", (32, 4, 7), "-107.93", "5.26", "1.179")
           and b44["s2"] == 16.0 and 1.0 < c44[16.0] <= 1 + LUT_TIE and min(c44.values()) == 1.0
           and cell_row(full[(2048, 3, -100)], ("today",))["schedule"] is None)
     expect(ok, "lutpresets today / 1+3 / 1+4b: today n=4096 3-bit E7 x5 + KS(2,18,3) at q 2^-104.97 x1.367 KSK 288 MiB, "
-               "n=8192 E5 x5 + 1/E5 (4,9,5) 2^-131.01 x1.216, n=2048 unreachable; 1+3 n=2048 2/E5,3/A5,3/A5 2^-102.92 "
-               "2.30 x0.856; 1+4b n=2048 3-bit = the 1 row (VAR8: VAR16's E5 x4 ties within 0.5 %), n=4096 VAR64 E4 x5 "
-               f"2^-112.87 9.40 x0.819; n=4096 4-bit 2^-94 VAR16 E6 x5 2^-107.97 5.27 x1.179 (the 0.5 % rule: VAR16 at "
+               "n=8192 E5 x5 + 1/E5 (4,9,5) 2^-131.01 x1.216, n=2048 unreachable; 1+3 n=2048 2/E5,3/A5,3/A5 2^-102.91 "
+               "2.28 x0.856; 1+4b n=2048 3-bit = the 1 row (VAR8: VAR16's E5 x4 ties within 0.5 %), n=4096 VAR64 E4 x5 "
+               f"2^-112.85 9.39 x0.819; n=4096 4-bit 2^-94 VAR16 E6 x5 2^-107.93 5.26 x1.179 (the 0.5 % rule: VAR16 at "
                f"x{c44[16.0]:.4f} of the cheapest s2)")
     # 5. the 4c rows with Stack A (1+3+4c, design_presets 4.3's "1+3" rows, k_0 = 2)
     bad = []
@@ -5600,19 +5600,19 @@ def selftest_r4_4b(expect) -> None:
            "UNIFORM<B> (B 1..9999) only where no CBD has the variance (30 -> CBD60, 602 -> UNIFORM42, 513 none); the "
            "floor without two keys refused")
     # 8. R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail, as its p_fail and the C++ model do;
-    # n=8192 Phase A 4-bit 2^-94 (E7 x5 + 1/E7, (32,4,7) at 2^27): 16.896 (17.3687 before), the sigma_e of S5a's
-    # R2c report [M-prev]; schedule rows are unchanged (the schedule path counts the tail itself)
+    # n=8192 Phase A 4-bit 2^-94 (E7 x5 + 1/E7, (32,4,7) at 2^27): 16.894 since V5 (16.896 before V5, the sigma_e of
+    # S5a's R2c report [M-prev]; 17.3687 before R11); schedule rows are unchanged (the schedule path counts the tail itself)
     p = replace(p1_params(8192, 8.0), msg_bits=4)
     r = search_schedules(p, -96.0, cost_sets=(SELFTEST_DESIGN_COSTS,), ks_qbits=27, two_key=True, uniform=True, Ls=(7,),
                          top=1, claim=-94)[0]
     ps = replace(p, schedule=parse_schedule("2/E5,2,2,2,2,1", p.Q, p.l_pos, p.acc_widths), ks_qbits=27, Bq=32, drop_q=7)
     expect(r["schedule"] == "2/E7,2/E7,2/E7,2/E7,2/E7,1/E7" and r["uniform"]
-           and (r["ks"]["B"], r["ks"]["l"], r["ks"]["drop"]) == (32, 4, 7) and f"{r['sigma_e_max']:.3f}" == "16.896"
-           and f"{r['log2_pfail']:.2f}" == "-131.81"
+           and (r["ks"]["B"], r["ks"]["l"], r["ks"]["drop"]) == (32, 4, 7) and f"{r['sigma_e_max']:.3f}" == "16.894"
+           and f"{r['log2_pfail']:.2f}" == "-131.80"
            and _sigma_e_max(ps, -96.0, 1.0, True) == two_key_sigma_for(ps, "p2", -96.0, True),
            f"R11: the engine's sigma_e max counts E_ksaut once with a 1-bit tail: n=8192 Phase A 4-bit 2^-94 "
-           f"(E7 x5 + 1/E7, (32,4,7) at 2^27, 2^{r['log2_pfail']:.2f} at sigma_e = 1): {r['sigma_e_max']:.3f} (C++ "
-           f"model 16.896, S5a's R2c report; 17.3687 without it); a schedule's sigma_e max is unchanged")
+           f"(E7 x5 + 1/E7, (32,4,7) at 2^27, 2^{r['log2_pfail']:.2f} at sigma_e = 1): {r['sigma_e_max']:.3f} (V5; "
+           f"S5a's R2c report printed the pre-V5 C++ model 16.896; 17.3687 without it); a schedule's sigma_e max is unchanged")
     import contextlib
     import io
 
