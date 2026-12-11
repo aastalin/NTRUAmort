@@ -98,6 +98,21 @@ q/(4p) 是半個格子。κ 是下一次 bootstrap 的輸入由幾個輸出相�
 
 `-D` 給的是 Param.h 裡測試的 macro 名稱，不是 CMake 選項名稱：CMake 的 `-DKS_BQ=b -DKS_DROP=d` 對應 `eval` 的 `--Bq b --drop d`（或 `-D KS_BQ_OVERRIDE=b -D KS_DROP_OVERRIDE=d`，兩個都要給），`-DHAMMING=` 對應 `-D HAMMING_OVERRIDE=`，`-DL_POS=` 對應 `-D LPOS_OVERRIDE=`，`-DKS_QBITS=b` 對應 `-D KS_QBITS_OVERRIDE=b`（或 `--ks-qbits b`，見下面「R4-1」一節）。Param.h 沒用到的 `-D` 名稱會印出警告，不會生效。比對時不看 Param.h 的註解：R4-1 的註解提到 `KS_BQ`，所以這是必要的；以前只出現在註解裡的名稱（例如 `ACC_WIDTHS`）現在也會警告。
 
+## R4 指令一覽
+
+R4（第四輪）每一項用到哪些子指令和選項；細節在後面各節。
+
+| 項目 | 一節 | 子指令和選項 |
+| --- | --- | --- |
+| 第 1 項：在升高的模數做 external KS | R4-1 | `eval`／`lut`／`twokey` 的 `--ks-qbits`；`estimator-inputs` 第 5 節 |
+| 第 2 項：kernel 的乘加 | R4-2 b 部分 | `eval --kernels`（金鑰大小、MAC plan）、`--cost segments`、`--unit-costs` |
+| 第 3 項：捨去最低位 digit、2/3-bit 混合層 | R4-3 Stack A | `eval`／`lut` 的 `--schedule`、`--acc-drop-bits`、`--blocks`；搜尋用 `schedule` |
+| 第 4 項，不需要第 3 項的部分 | R4-4 | `accvar`、`--acc`、`--acc-q`、`--kappa`、`--qsigma-bits`、`twokey --h`／`--lpos`；`estimator-inputs` 第 6、7 節 |
+| 第 4 項，需要第 3 項的部分 | R4-4 第二部分 | `lutpresets`、`twokey --schedule`、`schedule --acc-q`／`--qsigma-bits` |
+| 多執行緒 | （C++，R4-5） | 沒有 Python 的子指令；`bitid.sh --cmake '-DTHREADS=4'` 的檢查見 `bitid.sh` 一節 |
+
+成本和時間比值取決於單位成本的 preset（`--unit-costs`，預設 `hexl-vm`；另有 `kernels-vm` 等）。所以下面依 preset 而定的數字，都寫出用的是哪一組 preset。
+
 ## R4-1：在升高的模數 Q′ 做 external key switch（`--ks-qbits`）
 
 對應 C++ 的 `-DTWO_KEY=ON -DKS_QBITS=b`：n 個 accumulator 從 Q 換到 Q′（取代原本的 Q → q），在 Q′ 用使用者的 dense 金鑰 F 做 external key switch（gadget (B′, ℓ′, drop′) 在 Q′ 上），再把 n-ring 的密文從 Q′ 換到 q。模型是 design_ks 3.1 的式子，兩個捨入項都用真正的變異數（含 /12，critique F8），算術和 `include/NoiseModel.h` 相同：
@@ -389,7 +404,7 @@ python3 scripts/noise_model.py lut --n 2048 --acc 64 --msg-bits 3 --schedule 2/A
 | `c_fixed` | 每個 message 在各層之外的時間（最後的 inverse、modulus switch、轉換、迴圈），不含 external KS 的 digit | n | 其餘 |
 | `c_ks` | external KS 的一個 digit（每個 message） | n | extKS（by stage） |
 
-- Preset（`UNIT_COSTS`）：R4-2 b 部分的計時階段（8f34872）已經用它量的 ABAB profile（b5047b3 上 n=2048 對等設定的列，20 對，每個次數取中位數 [M]）依次數推出每個單位的成本，換掉第一輪的兩組；`selftest` 檢查兩組重現 profile 的各段時間（`_R4_2B_PROFILE`）。現在的值：`hexl-vm` 是 c_tr 1.741、c_mac 0.2494、c_dec 0.9075、c_move 0.3255、c_mono 0.5291 µs [M]（c_mac1 0.3338、c_move1 1.317 和 n = 4096／8192 的 c_fixed 是第一輪的值換算的，c_ks 2.0／2.0／3.5 是第一輪的值 [A]）；`kernels-vm` 是 c_tr RAW 1.602／TWO_Q 1.662／CANON 1.689、c_mac IFMA52 0.06072／U32 0.08791／HELPER 0.2494、c_dec 0.8905、c_move 0.3035 µs [M]（每個值的來源見 `noise_model.py` 的 `UNIT_COSTS` 標籤）。下面兩項是第一輪的值，留在 `selftest` 凍結的設計期成本裡；R4-3 一節標「b5047b3 的 preset，S3b 計時更新前」的數字用的就是它們：
+- Preset（`UNIT_COSTS`）：R4-2 b 部分的計時階段（8f34872）已經用它量的 ABAB profile（b5047b3 上 n=2048 對等設定的列，20 對，每個次數取中位數 [M]）依次數推出每個單位的成本，換掉第一輪的兩組；`selftest` 檢查兩組重現 profile 的各段時間（`_R4_2B_PROFILE`）。現在的值：`hexl-vm` 是 c_tr 1.741、c_mac 0.2494、c_dec 0.9075、c_move 0.3255、c_mono 0.5291 µs [M]（c_mac1 0.3338、c_move1 1.317 和 n = 4096／8192 的 c_fixed 是第一輪的值換算的，c_ks 2.0／2.0／3.5 是第一輪的值 [A]）；`kernels-vm` 是 c_tr RAW 1.602／TWO_Q 1.662／CANON 1.689、c_mac IFMA52 0.06072／U32 0.08791／HELPER 0.2494、c_mono IFMA52 0.206／U32 0.2459、c_dec 0.8905、c_move 0.3035 µs [M]。R4-3 b 部分在 `kernels-vm` 加了 K = 8 層用的 c_mac：`IFMA52/K8` 0.04929、`U32/K8` 0.07319 µs [M, A]。它們由 S4b 計時的 MAC 段比值推出（`_R4_3B_MAC_RATIO`：IFMA52 0.22695、U32 0.32327 [M]），`selftest` 檢查這兩個值能由比值重算出來（差 < 5×10^-6）。每個值的來源見 `noise_model.py` 的 `UNIT_COSTS` 標籤。下面兩項是第一輪的值，留在 `selftest` 凍結的設計期成本裡；R4-3 一節標「b5047b3 的 preset，S3b 計時更新前」的數字用的就是它們：
   - `hexl-vm`（back end hexl）：design_stacka 4.4 的值，第一輪 P2-VAR8 的 profile（開發 VM），在 R4-5 把工作區對齊到 64 byte 之前量的（pre-alignment；對齊之後 VM 上快約 ×1.15）[M-prev]：c_tr 2.079、c_mac = c_mono 0.2988、c_dec 0.822、c_move 0.309、c_mac1 0.40、c_move1 1.25；c_ks 2.0／2.0／3.5，c_fixed 74.457／73.565／88.014（n = 2048／4096／8192）。design_stacka 的 c_fixed(n) 是在 ℓ_q0 = 7／8／4 量的 88.457／89.565／102.014，這裡扣掉 ℓ_q0·c_ks，總和相同。n=2048 P2-VAR8 L4 算出 2761.5 µs，第一輪量到 2761.6（c_fixed 就是用它推出的）。
   - `kernels-vm`（back end ifma）[Mod]：第一輪的值乘上係數。transform：CANON ×0.97、TWO_Q ×0.95、RAW ×0.91（in situ 量的，`docs/IMPROVEMENTS.md` R4-2 第一部分的「VM 計時」[M]；不是設計熱微基準的 ×0.87–0.91）。乘加：2-bit 層 IFMA52 ×0.235、U32 ×0.305，single key 和單項式 ×0.45／×0.51，都是 design_kernels 9.1 範圍的中點，熱的微基準（R4-2 b 部分「In situ 的乘加」：中間層的 block 在 in situ 是參照的 ×0.275／×0.402）。move ×0.9（design_stacka 4.4 [A]）。HELPER、分解、c_move1、c_fixed、c_ks ×1。結果：三個對等設定 ×0.711／×0.712／×0.747，三個 preset ×0.715／×0.717／×0.746（n = 2048／4096／8192）[Mod]。
 - `eval --p2 --cost segments [--unit-costs X ...]`：取代原本以 C_N 為單位的成本表。印一張每段一列、每組單位成本一欄的表，最後一列是和第一組的比值；表下每組一行，寫出 back end、每種層型的 MAC 路徑和 forward 模式、這組的來源說明。`--unit-costs` 可以重複，預設 `hexl-vm` 和 `kernels-vm`；只能和 `--cost segments` 一起用，`--cost segments` 要 `--p2`。`--json` 多一個 `cost_segments` 陣列（每組：`name`、`backend`、`label`、`plan`、`segments_us`）。
@@ -645,9 +660,16 @@ scripts/bitid.sh compare GOLDEN NEW [--only 名稱[,名稱]]   # 只比對兩份
 | R4-4 的五組（只在 `--full`，n=2048） | `2048_var16_lut2`（`-DACC_PARAM=VAR16 -DENABLE_P2=ON -DMSG_BITS=2`）、`2048_var64_lut3`（`-DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DTWO_KEY_SIGMA=2 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6`）、`2048_var128_lut3`（同上，`-DACC_PARAM=VAR128`）、`2048_qsigma_h35`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DTWO_KEY=ON -DHAMMING=35 -DL_POS=8 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=26`）、`2048_kappa2`（`-DACC_PARAM=VAR8 -DENABLE_P2=ON -DMSG_BITS=2 -DTWO_KEY=ON -DP_FAIL_CLAIM=-56 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DLUT_KAPPA=2`）：4 和 8 個 word 的 CBD 金鑰、Q ≥ 2^26、MSG_BITS=3、σ_e 的下限和 κ 在 `FIXED_SEED` 下的決定性，以及各 back end、執行緒數的逐行比對 |
 | R4-4 第二部分的三組（只在 `--full`） | `2048_lut3_B`（`-DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=3 -DTWO_KEY=ON -DP_FAIL_CLAIM=-100 -DKS_QBITS=26 -DKS_BQ=64 -DKS_DROP=8 -DP2_SCHEDULE=2/A5,3/A4,3/A4`）、`2048_lut4_B`（`-DACC_PARAM=VAR64 -DENABLE_P2=ON -DMSG_BITS=4 -DTWO_KEY=ON -DP_FAIL_CLAIM=-94 -DKS_QBITS=26 -DKS_BQ=32 -DKS_DROP=6 -DP2_SCHEDULE=2/E5,3/A6,3/A6`）：n=2048 Phase B 的 3-bit 和 4-bit 2^-94 指令（Q ≥ 2^26 的 K = 8 近似層、4 個 word 的 CBD 金鑰、L > L_Q 的精確第一層）；`8192_4c_13`（`-DPARAM=CONFIG_AMORTIZED_8192 -DACC_PARAM=VAR8 -DENABLE_P2=ON -DTWO_KEY=ON -DHAMMING=23 -DL_POS=10 -DTWO_KEY_QSIGMA_BITS=15 -DP_FAIL_CLAIM=-100 -DKS_QBITS=27 -DP2_SCHEDULE=2/A4,3/A4,3/A4,3/A4`）：n=8192 配 Stack A 的 4c（h = 23、σ_e 的下限）。這些設定在 `FIXED_SEED` 下的決定性，以及各個 back end、`THREADS=4` 的逐行比對；R4-3 b 部分的 K = 8 和近似層的 block 接上之後，用它們逐位元檢查那些 block（VAR64 的 U32、VAR8 的 IFMA52） |
 
+合計 [Exact，數 `CONFIGS`]：`--quick` 6 組設定、12 個「設定 × 函式」；`--full` 41 組設定、79 個「設定 × 函式」（每組跑 BOOTSTRAP 和 FAILURE_PROBABILITY，三組 `<n>_paper_legacy` 只跑 BOOTSTRAP）。
+
 R4-0 的 golden 檔（`S0_a5be0ac.txt`）沒有 `<n>_raised`，拿它來比時這幾組是 `NO-GOLDEN`，不算失敗；R4-1 結束時要另外記一份含這幾組的 golden 檔。R4-3 的 Stack A 列也一樣：拿比 R4-3 舊的 golden 檔（例如 `S3b_b5047b3.txt`）比時，它們是 `NO-GOLDEN`，P2 設定的 FAILURE_PROBABILITY 另外多出 `probe.blind_rotation.*` 的新增行（`[blind rotation]` probe，見下面「程式這邊對應的部分」）；預設的每一行都必須相同。
 
 R4-4 的五組只在 `--full` 矩陣裡：R4-4 之前的 golden 檔（例如 `S3a_6acfae1.txt`）沒有它們，比對時是 `NO-GOLDEN`，不算失敗；R4-4 第一部分接到 R4-2 b 部分之後，另外記了一份含這五組的 golden 檔（`S5a_merged_<commit>.txt`），之後拿它比。R4-4 第二部分的三組也只在 `--full` 矩陣裡：拿 `S5a_merged_<commit>.txt` 或 R4-3 和 R4-4 合併後的 golden（`S45_18670d0.txt`）比時它們是 `NO-GOLDEN`，不算失敗；第二部分結束時另外記一份含這三組的 golden 檔（`S5b_<commit>.txt`），之後拿它比。
+
+R4 最後一步把各分支合併，並把 two-key 的 σ_e 改成用 V_2k = n·W·(σ_e² + 1/12) 推算（V5，見上面 `twokey` 一節）。這會改變 two-key 設定的輸出，所以合併之後另外記了最後一份 golden（`R4final_<commit>.txt`，`--full` 的 41 組），之後都拿它比。拿更舊的 golden（例如 `S5b_<commit>.txt`）比時，有些差異是預期的（組數 [Exact，數 `CONFIGS`]）：
+- 自動算 σ_e 的 14 組 two-key 設定：σ_e 變小，所以 F → f_s 切換金鑰的值、輸出的雜湊、量到的雜訊統計都會變；其他金鑰和亂數序列不變。
+- `TWO_KEY_SIGMA` 的 2 組：金鑰、雜湊和量到的統計都不變，只有用 V_2k 算出來的數字會變。
+- 其他 25 組：每一行都必須相同。
 
 `check` 先檢查 golden 檔，再照同樣的方式跑一次（新的紀錄寫在 `<build>/last_check.txt`），最後和 golden 檔逐行比對：
 - 下面幾種情況在編譯之前就拒絕（exit 2）：golden 檔沒有任何紀錄行（空檔，或中斷的 `record` 只留下開頭的註解）；golden 檔裡沒有任何一個選到的設定；golden 檔就是 `<build>/last_check.txt`，或在這次會重建的 `<build>/<名稱>/` 裡面（會被新的紀錄蓋掉或刪掉）。`record` 的輸出檔也不能放在 `<build>/<名稱>/` 裡面。
