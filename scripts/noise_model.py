@@ -693,8 +693,10 @@ def naf_weight_mean(q: int) -> float:
 
 
 def two_key_variance(n: int, q: int, sigma_e: float) -> float:
-    """P3-A: V_2k = n W sigma_e^2 with W the mean NAF weight (base-2 switch; 0 without two keys)."""
-    return n * naf_weight_mean(q) * sigma_e * sigma_e if sigma_e > 0 else 0.0
+    """P3-A: V_2k = n W (sigma_e^2 + 1/12) with W the mean NAF weight (base-2 switch; 0 without two keys).  R4 final
+    (V5): the switching key's errors are llround(N(0, sigma_e^2)) (src/NTRU.cpp gen_two_key_ksk), whose variance is
+    sigma_e^2 + 1/12 (Var(round N(0, 1)) = 1.0833); the same arithmetic as include/NoiseModel.h two_key_variance."""
+    return n * naf_weight_mean(q) * (sigma_e * sigma_e + 1.0 / 12.0) if sigma_e > 0 else 0.0
 
 
 def two_key_sigma_floor(q: int, qsigma_bits: int) -> float:
@@ -705,7 +707,10 @@ def two_key_sigma_floor(q: int, qsigma_bits: int) -> float:
 
 def two_key_sigma_for(p: Params, model: str, target: float, lut: bool = False, kappa: float = 1.0, **kw) -> float:
     """P3-A: the largest sigma_e with p_fail <= 2^target (0 if the one-key scheme misses it).  R4-4: with lut the
-    next bootstrap reads sums of kappa outputs (LUT_KAPPA); the NAND formula has no kappa."""
+    next bootstrap reads sums of kappa outputs (LUT_KAPPA); the NAND formula has no kappa.  The bisection runs on
+    sigma_e through noise() (V_2k = two_key_variance), so it needs no inversion: it gives the sigma_e of
+    include/NoiseModel.h two_key_sigma_for, which bisects on V and returns sqrt(max(0, V/(n W) - 1/12)) (R4 final, V5;
+    0 when even the smallest sigma_e > 0, V = n W/12, misses the target)."""
     def lp(sig):
         r = noise(replace(p, tk_sigma=sig), model, **kw)
         return r.log2_pfail_lut(kappa) if lut else r.log2_pfail
@@ -870,6 +875,7 @@ ENGINE_RAW_BOUND = 21                            # the NTT engines' RAW forward 
 # Split52 63, DoubleMullo and the scalar reduction 62 (include/kernels/Bounds.h, abi.h BlockSet::sum_bits)
 _BACKEND_MACS = {"ifma": (("IFMA52", 63), ("U32", 63)), "avx512": (("U32", 62),), "scalar": (("SCALAR", 62),)}
 _BACKEND_NTT_BETA = {"ifma": 52, "avx512": 32}   # quotient width of the back end's NTT engine (scalar: HEXL's NTT)
+_BACKEND_NTT_ENGINE = {"ifma": "IFMA52", "avx512": "U32"}   # the engine's name (C++ kern::NttEngine)
 
 
 def block_bounds_ok(arith: str, Q: int, kind: str, D: int, A: int = 1, *, K: int = 4, derived: bool = False,
@@ -921,13 +927,20 @@ def block_bounds_ok(arith: str, Q: int, kind: str, D: int, A: int = 1, *, K: int
     return not (seams and kind != "single" and out >= 1 << 62)
 
 
+def ntt_engine(Q: int, backend: str) -> str | None:
+    """The NTT engine the back end runs at Q: IFMA52 (ifma) or U32 (avx512) where 21 Q < 2^beta (beta = 52 / 32);
+    None where HEXL's NTT runs: under hexl and scalar, and where an engine back end's engine is refused at Q (C++
+    kern::Plan::ntt_note "... engine refused at Q = ...: HEXL's NTT runs")."""
+    beta = _BACKEND_NTT_BETA.get(backend)
+    return _BACKEND_NTT_ENGINE[backend] if beta and ENGINE_RAW_BOUND * Q < 1 << beta else None
+
+
 def fwd_modes(Q: int, backend: str) -> tuple[tuple[str, int], ...]:
     """Forward output modes the back end's decomposition gives at Q, laziest first, with the digit rows' bound
     A in units of Q.  An NTT engine (ifma: IFMA52, avx512: U32; it needs 21 Q < 2^beta, beta = 52 / 32) gives
     RAW (21), TWO_Q (2) and CANON (1); HEXL's NTT (scalar, or an engine refused at Q) gives RAW = its output
     factor 4, and CANON."""
-    beta = _BACKEND_NTT_BETA.get(backend)
-    if beta and ENGINE_RAW_BOUND * Q < 1 << beta:
+    if ntt_engine(Q, backend):
         return (("RAW", ENGINE_RAW_BOUND), ("TWO_Q", 2), ("CANON", 1))
     return (("RAW", 4), ("CANON", 1))
 
@@ -978,12 +991,17 @@ def plan_layer_types(p: Params) -> tuple[str, ...]:
 #   c_ks    per message and external key-switch digit, by n
 # c_tr may be given per forward mode of the layer type's digit rows (RAW, TWO_Q, CANON), c_mac / c_mono / c_mac1
 # per MAC path (IFMA52, U32, SCALAR, HELPER), c_fixed and c_ks per n; mac_plan() under the set's back end picks
-# the variant of each layer type.
+# the variant of each layer type.  R4 final (S5m-R1): c_tr's RAW / TWO_Q / CANON of an ifma or avx512 set price its
+# NTT engine (IFMA52, U32); where the engine is refused at Q (21 Q >= 2^beta), HEXL's NTT runs (fwd_modes gives its
+# RAW, output factor 4, and CANON under the same names) and is priced at c_tr's own entries "HEXL/RAW" and
+# "HEXL/CANON" (_unit_tr); a set without them is refused there.  hexl and scalar sets run HEXL's NTT at every Q:
+# their RAW / CANON price it.
 UNIT_COST_KEYS = ("c_tr", "c_mac", "c_dec", "c_move", "c_mono", "c_mac1", "c_move1", "c_fixed", "c_ks")
 # R4-3: c_mac may also be given per MAC path for the K = 8 one-hot layers ("<path>/K8"); a K = 8 layer of a set
 # without its K8 variant is priced at the path's value (_unit_mac)
-UNIT_COST_VARIANTS = {"c_tr": FWD_MODES, "c_mac": MAC_PATHS + tuple(f"{x}/K8" for x in MAC_PATHS), "c_mono": MAC_PATHS,
-                      "c_mac1": MAC_PATHS}
+HEXL_TR_MODES = ("HEXL/RAW", "HEXL/CANON")       # c_tr of HEXL's NTT where an engine back end falls back to it
+UNIT_COST_VARIANTS = {"c_tr": FWD_MODES + HEXL_TR_MODES, "c_mac": MAC_PATHS + tuple(f"{x}/K8" for x in MAC_PATHS),
+                      "c_mono": MAC_PATHS, "c_mac1": MAC_PATHS}
 UNIT_COST_BY_N = ("c_fixed", "c_ks")
 COST_SEGMENTS = ("transforms", "MAC", "decomposition", "move", "fixed", "external KS")
 
@@ -1078,8 +1096,10 @@ def unit_cost_set(spec) -> dict:
          "c_mono": 0.1, "c_mac1": 0.15, "c_move1": 0.9, "c_fixed": {"2048": 50.0}, "c_ks": {"2048": 5.0}}
     Every key of UNIT_COST_KEYS is needed, unless "base" names a preset that supplies the missing ones.
     "backend" (hexl, scalar, avx512 or ifma; default hexl) is the kernel back end the costs were measured
-    under: mac_plan() then picks the variant of c_tr / c_mac / c_mono / c_mac1 per layer type.  Keys starting
-    with "_" are comments; "name" defaults to the file name, "label" to the file's path."""
+    under: mac_plan() then picks the variant of c_tr / c_mac / c_mono / c_mac1 per layer type.  An avx512 or ifma
+    set priced at a Q where its NTT engine is refused (21 Q >= 2^32 / 2^52) needs c_tr "HEXL/RAW" and "HEXL/CANON",
+    the price of HEXL's NTT, which runs there (_unit_tr).  Keys starting with "_" are comments; "name" defaults
+    to the file name, "label" to the file's path."""
     preset = isinstance(spec, str) and spec in UNIT_COSTS
     if isinstance(spec, dict):
         raw, origin = spec, str(spec.get("name", "unit costs"))
@@ -1172,6 +1192,33 @@ def _unit(C: dict, key: str, variant) -> float:
     return v[variant]
 
 
+def hexl_ntt_fallback(C: dict, Q: int) -> str | None:
+    """R4 final (S5m-R1): where set C's back end has an NTT engine that is refused at Q, the reason ("U32 engine
+    refused at Q = ...: 21 Q >= 2^32"): HEXL's NTT runs and c_tr is read at "HEXL/<mode>"; else None."""
+    backend = C["backend"]
+    if backend not in _BACKEND_NTT_BETA or ntt_engine(Q, backend):
+        return None
+    return (f"{_BACKEND_NTT_ENGINE[backend]} engine refused at Q = {Q:,}: {ENGINE_RAW_BOUND} Q >= "
+            f"2^{_BACKEND_NTT_BETA[backend]}")
+
+
+def _unit_tr(C: dict, Q: int, fwd: str) -> float:
+    """c_tr of set C for one transform with forward mode fwd at Q, priced as the NTT that runs there (every c_tr
+    lookup of the cost model goes through here, whatever the layer's MAC path, HELPER included): the set's
+    c_tr[fwd] where the back end's engine runs, and under hexl and scalar; where an engine back end falls back to
+    HEXL's NTT (hexl_ntt_fallback), c_tr["HEXL/<fwd>"], and a set without it is refused (its RAW / TWO_Q / CANON
+    price the engine, not HEXL's NTT)."""
+    why = hexl_ntt_fallback(C, Q)
+    if why is None:
+        return _unit(C, "c_tr", fwd)
+    v, key = C["c_tr"], f"HEXL/{fwd}"
+    if not isinstance(v, dict) or key not in v:
+        raise InputError(f"unit costs {C['name']}: HEXL's NTT runs under back end {C['backend']} ({why}); c_tr "
+                         f"needs its own price {key!r} (us per transform of HEXL's NTT; given: "
+                         + (", ".join(v) if isinstance(v, dict) else "one value for every mode") + ")")
+    return v[key]
+
+
 def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_derived: bool = False,
                   blocks: str = "current") -> dict[str, float]:
     """Cost per message in us, split into segments (design_stacka 4.4; the shared function of design_kernels 12
@@ -1203,13 +1250,13 @@ def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_der
     tr = mac = dec = move = 0.0           # per key coefficient and source
     for m in range(a):
         path, fwd = plan["first" if m == 0 else "middle"]
-        tr += L * _unit(C, "c_tr", fwd)
+        tr += L * _unit_tr(C, p.Q, fwd)
         mac += Kp * L * _unit(C, "c_mac", path) + (K * _unit(C, "c_mono", path) if m == 0 else 0.0)
         dec += C["c_dec"]
         move += C["c_move"]
     if b:
         path, fwd = plan["odd"]
-        tr += L * _unit(C, "c_tr", fwd)
+        tr += L * _unit_tr(C, p.Q, fwd)
         mac += L * _unit(C, "c_mac1", path)
         dec += C["c_dec"]
         move += C["c_move1"]
@@ -1217,7 +1264,7 @@ def cost_segments(p: Params, scheme: str = "p2", unit_costs="hexl-vm", *, k0_der
     if b:                                 # the odd layer's ksk_aut steps: 2^(l_pos-1) wraps per key coefficient
         w = p.h * 2 ** (p.l_pos - 1) / p.n
         path, fwd = plan["aut"]
-        seg["transforms"] += w * La * _unit(C, "c_tr", fwd)
+        seg["transforms"] += w * La * _unit_tr(C, p.Q, fwd)
         seg["MAC"] += w * La * _unit(C, "c_mac1", path)
         seg["decomposition"] += w * C["c_dec"]
         seg["move"] += w * C["c_move"]
@@ -1588,7 +1635,7 @@ def cost_segments_schedule(p: Params, C: dict, k0_derived: bool = False, blocks:
     plan = mac_plan_layers(p, C["backend"], k0_derived=k0_derived, blocks=blocks)
     tr = mac = dec = move = 0.0           # per key coefficient and source
     for m, (s, (path, fwd)) in enumerate(zip(sched, plan)):
-        tr += s.L * _unit(C, "c_tr", fwd)
+        tr += s.L * _unit_tr(C, p.Q, fwd)
         if s.k == 1:
             mac += s.rows * _unit(C, "c_mac1", path)
             dec += C["c_dec"]
@@ -1602,7 +1649,7 @@ def cost_segments_schedule(p: Params, C: dict, k0_derived: bool = False, blocks:
     if schedule_has_tail(sched):          # the tail's ksk_aut steps: 2^(l_pos-1) wraps per key coefficient
         w = p.h * 2 ** (p.l_pos - 1) / p.n
         path, fwd = _HELPER if C["backend"] == "hexl" else mac_plan(p, C["backend"], k0_derived=k0_derived)["aut"]
-        seg["transforms"] += w * p.L_aut * _unit(C, "c_tr", fwd)
+        seg["transforms"] += w * p.L_aut * _unit_tr(C, p.Q, fwd)
         seg["MAC"] += w * p.L_aut * _unit(C, "c_mac1", path)
         seg["decomposition"] += w * C["c_dec"]
         seg["move"] += w * C["c_move"]
@@ -1677,12 +1724,12 @@ def _pareto(points):
     return out
 
 
-def _layer_cost(s: LayerSpec, first: bool, C: dict, step) -> float:
-    """us per key coefficient and source of one layer (cost_segments_schedule's terms, K_0 stored)."""
+def _layer_cost(s: LayerSpec, first: bool, C: dict, step, Q: int) -> float:
+    """us per key coefficient and source of one layer at Q (cost_segments_schedule's terms, K_0 stored)."""
     path, fwd = step
     if s.k == 1:
-        return s.L * _unit(C, "c_tr", fwd) + C["c_dec"] + C["c_move1"] + s.rows * _unit(C, "c_mac1", path)
-    c = s.L * _unit(C, "c_tr", fwd) + C["c_dec"] + C["c_move"] + s.K * s.rows * _unit_mac(C, path, s.K)
+        return s.L * _unit_tr(C, Q, fwd) + C["c_dec"] + C["c_move1"] + s.rows * _unit(C, "c_mac1", path)
+    c = s.L * _unit_tr(C, Q, fwd) + C["c_dec"] + C["c_move"] + s.K * s.rows * _unit_mac(C, path, s.K)
     return c + s.K * _unit(C, "c_mono", path) if first else c
 
 
@@ -1697,7 +1744,7 @@ def schedule_front(p: Params, C: dict, opts, *, max_k: int = 3, blocks: str = "c
     fv = 4 * p.p_msg * p.p_msg * p.v
 
     def cost(s, role):
-        return p.h * _layer_cost(s, role == "first", C, _layer_step(p, s, role, backend, mode, types))
+        return p.h * _layer_cost(s, role == "first", C, _layer_step(p, s, role, backend, mode, types), p.Q)
 
     def nz(s):
         return p.h * (layer_units(s.k) * p.N * p.s2 * sum(map(gamma2, s.widths))
@@ -1715,7 +1762,7 @@ def schedule_front(p: Params, C: dict, opts, *, max_k: int = 3, blocks: str = "c
     aut = 0.0                              # the tail's ksk_aut steps, per message
     if bits >= 3:
         step = _HELPER if backend == "hexl" else mac_plan(p, backend)["aut"]
-        aut = p.h * 2 ** (p.l_pos - 1) / p.n * (p.L_aut * _unit(C, "c_tr", step[1]) + C["c_dec"] + C["c_move"]
+        aut = p.h * 2 ** (p.l_pos - 1) / p.n * (p.L_aut * _unit_tr(C, p.Q, step[1]) + C["c_dec"] + C["c_move"]
                                                  + p.L_aut * _unit(C, "c_mac1", step[0]))
     e_ksaut = p.N * p.s2 * sum(map(gamma2, p.aut_widths))
     tails = [(0.0, 0.0, ())] + [(cost(t, "tail") + aut, nz(t) + e_ksaut, (t,)) for t in
@@ -3050,7 +3097,8 @@ def _without(d: dict, keys) -> dict:
 
 def eval_cost_segments(p: Params, sets, k0_derived: bool, blocks: str = "current") -> list[dict]:
     """eval --cost segments: per unit-cost set its segments (cost_segments), back end, plan and label.  R4-3: with
-    a P2 schedule the plan is per layer ("layer m") plus the tail's ksk_aut steps ("aut")."""
+    a P2 schedule the plan is per layer ("layer m") plus the tail's ksk_aut steps ("aut").  R4 final: "ntt" names
+    HEXL's NTT where an engine back end falls back to it at Q (hexl_ntt_fallback; no key otherwise)."""
     out = []
     for C in sets:
         if p.schedule is None:
@@ -3065,6 +3113,9 @@ def eval_cost_segments(p: Params, sets, k0_derived: bool, blocks: str = "current
                                    mac_plan(p, C["backend"], k0_derived=k0_derived)["aut"])
         out.append(dict(name=C["name"], backend=C["backend"], label=C["label"], plan=plan,
                         segments_us=cost_segments(p, "p2", C, k0_derived=k0_derived, blocks=blocks)))
+        why = hexl_ntt_fallback(C, p.Q)   # R4 final (S5m-R1): HEXL's NTT, priced at c_tr "HEXL/<mode>"
+        if why:
+            out[-1]["ntt"] = f"HEXL ({why}; c_tr {', '.join(HEXL_TR_MODES)})"
     return out
 
 
@@ -3267,11 +3318,11 @@ def cmd_eval(a) -> int:
         floor = {m: replace(r, V_2k=two_key_variance(p.n, p.q, 1.0)) for m, r in res.items()}
     if p.tk_sigma > 0:
         rows += [
-            row("V_2k (two keys)", "n W sigma_e^2 (W = mean NAF weight)", lambda r: r.V_2k),
+            row("V_2k (two keys)", "n W (sigma_e^2 + 1/12) (W = mean NAF weight)", lambda r: r.V_2k),
             row("NAND log2 p_fail", "erfc(thr / sqrt(2 (E_out + V_2k/4)))", lambda r: r.log2_pfail, "{:.3f}"),
         ]
         if floor and p.msg_bits == 1:
-            rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail:.3f}" for m in models])
+            rows.append(["  at sigma_e = 1", "V_2k = n W (1 + 1/12)"] + [f"{floor[m].log2_pfail:.3f}" for m in models])
     if p.msg_bits > 1:
         one = {m: replace(r, V_2k=0.0) for m, r in res.items()}   # the same budget with one key
         rows += [
@@ -3292,7 +3343,8 @@ def cmd_eval(a) -> int:
                     lambda r: r.log2_pfail_lut(kappa), "{:.3f}"),
             ]
             if floor:
-                rows.append(["  at sigma_e = 1", "V_2k = n W"] + [f"{floor[m].log2_pfail_lut(kappa):.3f}" for m in models])
+                rows.append(["  at sigma_e = 1", "V_2k = n W (1 + 1/12)"]
+                            + [f"{floor[m].log2_pfail_lut(kappa):.3f}" for m in models])
     print("\n-- noise budget --")
     print_table(["term", "formula", *models], rows)
     if p.tk_sigma > 0 and getattr(a, "two_key", False) and not a.two_key_sigma:
@@ -3389,7 +3441,8 @@ def cmd_eval(a) -> int:
                     + [f"{x['segments_us']['total'] / t0:.3f}" if t0 > 0 else "-" for x in segs])
         print_table(["segment", *[x["name"] for x in segs]], rows)
         for x in segs:
-            print(f"{x['name']}: back end {x['backend']}; MAC path and forward mode per layer"
+            print(f"{x['name']}: back end {x['backend']}; " + (f"NTT {x['ntt']}; " if "ntt" in x else "")
+                  + "MAC path and forward mode per layer"
                   + ("" if sched else " type") + ": "
                   + ", ".join(f"{t} {path} {mode}" for t, (path, mode) in x["plan"].items()) + f" | {x['label']}")
     else:
@@ -4330,7 +4383,7 @@ def cmd_twokey(a) -> int:
                         below = " <floor" if sig_min is not None and 1 <= sig < sig_min else ""
                         cells.append(f"{sig:6.2f} (q/s=2^{math.log2(ph.q / sig):.2f}){below}" if raised and sig >= 1 else
                                      f"{sig:6.1f} (q/s=2^{math.log2(ph.q / sig):.1f}){below}" if sig >= 1 else "none")
-                    doc_sig = math.sqrt(2 * r.E_out / (n * naf_weight_mean(ph.q)))
+                    doc_sig = math.sqrt(max(0.0, 2 * r.E_out / (n * naf_weight_mean(ph.q)) - 1 / 12))   # V = 2 E_out
                     lp_doc = noise(replace(ph, tk_sigma=doc_sig), model, **kw)
                     lp_doc = lp_doc.log2_pfail_lut(kappa) if a.msg_bits > 1 else lp_doc.log2_pfail
                     cells.append(f"{doc_sig:.1f} -> 2^{lp_doc:.1f}")
@@ -4659,7 +4712,9 @@ def cmd_schedule(a) -> int:
              "single blocks if exact with L <= max(L_Q, L_aut); K = 8 layers priced at c_mac '<path>/K8', else at the "
              "K = 4 value") + ")")
     for C in sets:
-        print(f"cost set {C['name']} (back end {C['backend']}): {C['label']}")
+        why = hexl_ntt_fallback(C, p.Q)   # R4 final (S5m-R1)
+        print(f"cost set {C['name']} (back end {C['backend']}"
+              + (f"; NTT HEXL: {why}, priced at c_tr {', '.join(HEXL_TR_MODES)}" if why else "") + f"): {C['label']}")
     for n, t in todays.items():
         if t is None:
             print(f"today's row ({n}): none of E4 / E5 with a KS gadget at q meets 2^{target:g}")
@@ -5145,8 +5200,17 @@ def cmd_selftest(a) -> int:
             return w
         brute = sum(naf_w(abs(x if x <= qq // 2 else x - qq)) for x in range(qq)) / qq
         expect(abs(naf_weight_mean(qq) - brute) < 1e-12, f"NAF weight mean of {qq} by popcount(x^3x) == digit loop")
-    expect(abs(two_key_variance(2048, 946_177, 40.0) - 2048 * naf_weight_mean(946_177) * 1600) < 1e-6
-           and noise(paper_params(2048)).V_2k == 0.0, "two-key variance n W sigma_e^2; 0 with one key")
+    expect(abs(two_key_variance(2048, 946_177, 40.0) - 2048 * naf_weight_mean(946_177) * (1600 + 1 / 12)) < 1e-6
+           and noise(paper_params(2048)).V_2k == 0.0, "two-key variance n W (sigma_e^2 + 1/12); 0 with one key")
+
+    def var_rounded(s):       # Var(llround(N(0, s^2))): the switching key's errors (src/NTRU.cpp gen_two_key_ksk)
+        c = s * math.sqrt(2)
+        return sum(k * k * 0.5 * (math.erfc(-(k + 0.5) / c) - math.erfc(-(k - 0.5) / c))
+                   for k in range(-12 * int(s) - 12, 12 * int(s) + 13))
+    vr = {s: var_rounded(s) / (s * s + 1 / 12) - 1 for s in (1.0, 2.0, 4.966395229809904, 40.0)}
+    expect(abs(vr[1.0]) < 2e-8 and all(abs(v) < 1e-12 for s, v in vr.items() if s > 1),
+           f"V5: Var(llround(N(0, sigma_e^2))) = sigma_e^2 + 1/12 (rel. diff {vr[1.0]:.1e} at sigma_e = 1, "
+           f"<= {max(abs(v) for s, v in vr.items() if s > 1):.0e} at 2, 4.97, 40): the 1/12 of two_key_variance")
     for n in NS_DOC:
         p = p1_params(n, 8.0)
         a2, b2 = p.layers
@@ -5157,6 +5221,7 @@ def cmd_selftest(a) -> int:
     selftest_raised(expect)
     selftest_kernels(expect)
     selftest_stacka(expect)
+    selftest_ntt_price(expect)
     selftest_r4_4(expect)
     selftest_r4_4b(expect)
     print(f"\n{len(fails)} failure(s)")
@@ -5185,18 +5250,19 @@ R4_4_DELTA = {(2048, 46, 7): 4.829192716524915, (2048, 35, 7): 9.443675790759414
 R4_4_REFS = {"parity": ("-146.63", "-124.74", "-136.13"), "nand": ("-78.35", "-109.78", "-105.41")}
 # R4-4 C++ cross-check values (spec S5a 5.4): BITID lines (%.17g) model.sigma, two_key.sigma_e,
 # two_key.log2_pfail_sigma1 (and two_key.sigma_min) of three bitid.sh full-matrix rows, BOOTSTRAP (the model does not
-# depend on the keys), with the eval flags that mirror each row's CMake line (n=2048, Param.h's presets)
+# depend on the keys), with the eval flags that mirror each row's CMake line (n=2048, Param.h's presets).  R4 final
+# (V5): the two-key values are the post-V5 C++'s (bitid.sh record of 80a9692)
 R4_4_CPP_CHECKS = {
     "2048_var64_lut3": (("-D", "ACC_PARAM_VAR64", "--p2", "--msg-bits", "3", "--two-key-sigma", "2", "--ks-qbits", "26",
                          "--Bq", "32", "--drop", "6"),
-                        dict(sigma=2405.9298979312352, sigma_e=2.0, log2_pfail_sigma1=-99.114829048885468)),
+                        dict(sigma=2405.9298979312352, sigma_e=2.0, log2_pfail_sigma1=-99.098039857870873)),
     "2048_qsigma_h35": (("-D", "ACC_PARAM_VAR8", "-D", "HAMMING_OVERRIDE=35", "-D", "LPOS_OVERRIDE=8", "--p2", "--p2-odd-ksaut",
                          "--two-key", "--qsigma-bits", "15", "--p-fail-claim", "-100", "--ks-qbits", "26"),
-                        dict(sigma=4312.0475553586148, sigma_e=45.245146390320159, log2_pfail_sigma1=-139.74917478799725,
+                        dict(sigma=4312.0475553586148, sigma_e=45.244225471856275, log2_pfail_sigma1=-139.7470513965321,
                              sigma_min=28.875030517578125)),
     "2048_kappa2": (("-D", "ACC_PARAM_VAR8", "--p2", "--msg-bits", "2", "--two-key", "--p-fail-claim", "-56", "--ks-qbits", "26",
                      "--Bq", "64", "--drop", "8", "--kappa", "2"),
-                    dict(sigma=4496.4226259434117, sigma_e=18.969378991712645, log2_pfail_sigma1=-64.67258129007628)),
+                    dict(sigma=4496.4226259434117, sigma_e=18.967182342084861, log2_pfail_sigma1=-64.670845567212197)),
 }
 
 
@@ -5293,7 +5359,8 @@ def selftest_r4_4(expect) -> None:
            f"R4-4 kappa in sigma_auto (2048_kappa2: R4-1 n=2048 preset, target -58): sigma_e {s1:.4f} (kappa 1) / "
            f"{s2_:.4f} (kappa 2); sigma(1)^2 - sigma(2)^2 = E_out/(n W) = {e_out / nw:.6f} (rel 1e-9, design_presets "
            f"4.2); NAND ignores kappa")
-    # 4a: design_presets 1.1's reference values and the Phase-A sigma of E2 / E3 (C++ reports of S1 [M-prev])
+    # 4a: design_presets 1.1's reference values and the Phase-A sigma of E2 / E3 (C++ reports of S1 [M-prev]; sigma_e
+    # with the two-key rounding of R4 final (V5): the pre-V5 reports printed 11.00 / 4.52 / 3.47)
     par = tuple(f"{noise(parity_point(n), 'p2', odd_ksaut=True).log2_pfail_lut(1.0):.2f}" for n in NS_DOC)
     nand_ref = tuple(f"{noise(p1_params(n, 8.0), 'p2', odd_ksaut=True).log2_pfail:.2f}" for n in NS_DOC)
     expect({"parity": par, "nand": nand_ref} == R4_4_REFS,
@@ -5303,9 +5370,9 @@ def selftest_r4_4(expect) -> None:
                                       ((4,) + (3,) * 7, 4, 27, 128, 6, -96.0)):
         p = replace(p1_params(2048, 8.0), acc_widths=widths, msg_bits=k, ks_qbits=qb, Bq=B, drop_q=drop)
         got.append((f"{noise(p, 'p2', **kw).sigma:.1f}", f"{two_key_sigma_for(p, 'p2', t, True, **kw):.2f}"))
-    expect(got == [("1982.0", "11.00"), ("780.2", "4.52"), ("851.5", "3.47")],
-           "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 11.00 "
-           "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.52 at -96; (128,3,6) at 2^27 851.5, 3.47 at -96 (E3)")
+    expect(got == [("1982.0", "10.99"), ("780.2", "4.51"), ("851.5", "3.46")],
+           "R4-4 Phase A (n=2048, VAR8 P2, ACC_WIDTHS, aut 7,6,6,6): 3-bit L5 (64,3,8) at 2^26 sigma 1982.0, sigma_e 10.99 "
+           "at -102 (E2); 4-bit L8 (32,4,6) at 2^26 780.2, 4.51 at -96; (128,3,6) at 2^27 851.5, 3.46 at -96 (E3)")
     # the C++ BITID of three new bitid.sh rows: eval with the same flags (the counterpart of C++ two_key.log2_pfail_sigma1
     # is eval's p_fail at sigma_e = 1, in sums of kappa outputs for a LUT)
     for row, (flags, c) in R4_4_CPP_CHECKS.items():
@@ -5649,15 +5716,18 @@ def selftest_r4_4b(expect) -> None:
 
 
 # R4-1 C++ cross-check values: BITID lines (%.17g) of the three preset reports (main.cpp print_parameter_report;
-# the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3)
+# the model does not depend on the keys), and the design's two-decimal sigma_e at 2^-120 (design_ks 3.2, 8.3).  R4 final
+# (V5, the switch's rounding variance n W/12): sigma_e and log2_pfail_sigma1 are the post-V5 C++ values (bitid.sh
+# record of 80a9692); the design printed 7.15 / 16.96 at 2^-120 before V5, the model now gives 7.14 / 16.95
+# (n = 8192's 46.25 holds)
 R4_CPP_CHECKS = {
-    2048: dict(sigma=4496.4226259434117, sigma_e=4.9747778756454952, log2_pfail_sigma1=-123.86159030494031,
+    2048: dict(sigma=4496.4226259434117, sigma_e=4.9663952298099039, log2_pfail_sigma1=-123.85495618871553,
                E_ms1=0.54389563624075343, E_ms2=85.333333333333329, E_ks_gadget=213966.36472695065,
-               E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.15")),
-    4096: dict(sigma=8736.2248644618194, sigma_e=15.404672061517573, log2_pfail_sigma1=-132.40301751476366,
+               E_ks_drop=35643.656658597276, ksk_bytes=25165824, printed=("4496.4", "4.97", "7.14")),
+    4096: dict(sigma=8736.2248644618194, sigma_e=15.401967016896471, log2_pfail_sigma1=-132.39902830847493,
                E_ms1=0.54576068885614704, E_ms2=170.66666666666666, E_ks_gadget=4578172.4806241859,
-               E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.96")),
-    8192: dict(sigma=25644.776607000458, sigma_e=43.81763564790478, log2_pfail_sigma1=-142.99217878445953,
+               E_ks_drop=2289016.3850757321, ksk_bytes=33554432, printed=("8736.2", "15.40", "16.95")),
+    8192: dict(sigma=25644.776607000458, sigma_e=43.816684726702022, log2_pfail_sigma1=-142.99110635474469,
                E_ms1=5.0690117781944801, E_ms2=341.33333333333331, E_ks_gadget=85043905.509312883,
                E_ks_drop=21260327.563620836, ksk_bytes=67108864, printed=("25644.8", "43.82", "46.25")),
 }
@@ -5939,11 +6009,12 @@ STACKA_4_6 = {
     (8192, 1, -64.0): ("2/A3,3/A4,3/A4,3/A4", (16, 4, 7), "0.728")}
 # plan 7.1 (two keys, KS_QBITS, claim -120, margin 2) and spec S4 3.K's anchors: n -> (KS_QBITS, schedule,
 # (B', l', drop'), ratio to today's parity row, log2 p_fail at sigma_e = 1, sigma_e max at 2^-122, transforms,
-# MACs, EncV, rows, BSK bytes)
+# MACs, EncV, rows, BSK bytes).  R4 final (V5): p_fail at sigma_e = 1 and sigma_e max count the switch's rounding
+# (n W/12); before V5 they were -128.0815 / -135.7380 / -142.4214 and 8.7158 / 17.4705 / 43.3064
 STACKA_PRESETS = {
-    2048: (26, "2/A4,3/A4,3/A4", (64, 3, 8), "0.673", -128.0815, 8.7158, 552, 2944, 36, 108, 40_697_856),
-    4096: (27, "2/A4,3/A4,3/A4,2/A4", (256, 2, 11), "0.689", -135.7380, 17.4705, 512, 2432, 43, 129, 33_816_576),
-    8192: (27, "2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "0.759", -142.4214, 43.3064, 416, 2288, 51, 153, 32_587_776)}
+    2048: (26, "2/A4,3/A4,3/A4", (64, 3, 8), "0.673", -128.0744, 8.7110, 552, 2944, 36, 108, 40_697_856),
+    4096: (27, "2/A4,3/A4,3/A4,2/A4", (256, 2, 11), "0.689", -135.7338, 17.4681, 512, 2432, 43, 129, 33_816_576),
+    8192: (27, "2/A4,3/A4,3/A4,3/A4", (256, 2, 11), "0.759", -142.4203, 43.3055, 416, 2288, 51, 153, 32_587_776)}
 # spec S4 4: test_schedules(l_pos) by l_pos + 1: (a) Stack A, (b) K = 8 layers, (c) exact, new shift / tail, (d) E5
 TEST_SCHEDULES = {7: ("2/A4,3/A4,2/A4", "2,3,2", "2,2,2,1", "2/E5,2,2,1"),
                   8: ("2/A5,3/A4,3/A5", "2,3,3/A4", "2,3,2,1", "2/E5,2,2,2"),
@@ -6033,8 +6104,8 @@ def selftest_stacka(expect) -> None:
         ok &= (pp.l_q == l and abs(got - lp1) < 5e-5 and abs(s122 - sig) < 5e-5 and transforms_per_msg(pp, "p2") == tr
                and macs_per_msg(pp, "p2") == mac and encv_per_coeff(pp, "p2") == encv and rows_per_coeff(pp) == rows
                and bsk_bytes(pp, "p2") == bsk and bsk_bytes(pp, "p2", word_bytes=4, blocks="all") == bsk // 2)
-    expect(ok, "final presets (two keys, KS_QBITS 26 (64,3,8) / 27 / 27): 2^-128.0815 / -135.7380 / -142.4214 at "
-               "sigma_e = 1, sigma_e max 8.7158 / 17.4705 / 43.3064 at 2^-122, 552 / 2,944, 512 / 2,432, 416 / 2,288, "
+    expect(ok, "final presets (two keys, KS_QBITS 26 (64,3,8) / 27 / 27): 2^-128.0744 / -135.7338 / -142.4203 at "
+               "sigma_e = 1, sigma_e max 8.7110 / 17.4681 / 43.3055 at 2^-122, 552 / 2,944, 512 / 2,432, 416 / 2,288, "
                "EncV / rows 36 / 108, 43 / 129, 51 / 153, BSK 40,697,856 / 33,816,576 / 32,587,776 B (panels: half)")
     runs = ((4096, 2, "2/A4,3/A4,3/A4,2/A4", 0, (4, 5), -107.1483, 5e-5), (8192, 2, "2,3,3,3", 7, (8, 5), -135.6168, 5e-5),
             (2048, 1, "2/A4,3/A4,3/A4", 0, (4, 6), -98.4957, 5e-5), (4096, 2, "", 7, (4, 5), -105.0822, 5e-5),
@@ -6348,6 +6419,88 @@ def selftest_stacka(expect) -> None:
            f"hexl set's (Stack A) at every point (hexl / kernels: {'; '.join(seen)}); S4a's rule: at n=4096 2^-120 "
            f"the kernels winner is today's row (uniform E5, ACC_WIDTHS=5,5,5,5,5, no P2_SCHEDULE) (hexl / kernels: "
            f"{'; '.join(seen_a)})" + (f" (differ: {bad + bad_a})" if bad or bad_a else ""))
+
+def selftest_ntt_price(expect) -> None:
+    """R4 final (S5m-R1, spec S6 D04): where an engine back end falls back to HEXL's NTT (avx512 at 21 Q >= 2^32),
+    every c_tr lookup of eval --cost segments (cost_segments, cost_segments_schedule) and of schedule
+    (schedule_front's layers and ksk_aut steps) reads c_tr "HEXL/<mode>", eval names the NTT, a set without the
+    HEXL entries is refused, and both commands price the same schedule equally."""
+    def raises(fn):
+        try:
+            fn()
+        except ValueError:          # InputError included
+            return True
+        return False
+
+    def rel(x, y):
+        return abs(x - y) / abs(y)
+
+    def sched(p, spec):
+        return replace(p, schedule=parse_schedule(spec, p.Q, p.l_pos, p.acc_widths))
+    eng = dict(UNIT_COSTS["kernels-vm"], name="avx512-engine", backend="avx512", label="selftest (U32 engine prices)",
+               c_tr={"RAW": 1.0, "TWO_Q": 2.0, "CANON": 3.0})
+    hx = dict(eng, name="avx512-hexl", label="selftest (and HEXL's)",
+              c_tr={"RAW": 1.0, "TWO_Q": 2.0, "CANON": 3.0, "HEXL/RAW": 5.0, "HEXL/CANON": 7.0})
+    h7 = dict(hx, name="avx512-hexl7", c_tr=dict(hx["c_tr"], **{"HEXL/RAW": 7.0}))
+    qb = (1 << 32) // ENGINE_RAW_BOUND       # 204,522,252: the largest Q of the U32 engine (21 Q < 2^32)
+    p128 = replace(p1_params(2048, 128.0), msg_bits=3)            # VAR128: Q = 403,150,849 (eval / schedule --acc 128)
+    p64 = replace(p1_params(2048, 64.0), msg_bits=3)
+    ok, n = True, 0
+    for blocks in BLOCK_MODES:
+        for spec in (None, "2/A4,3/A4,3/A4", "2,3,2,1", "2/E4,2/A4,3/A5,1/A4"):
+            for p, fb in ((p128, True), (replace(p64, Q=qb + 1), True), (replace(p64, Q=qb), False)):
+                pp = p if spec is None else sched(p, spec)
+                tail = schedule_has_tail(pp.schedule) if spec else pp.layers[1] > 0
+                cnt = transforms_per_msg(pp, "p2") + (pp.h * 2 ** (pp.l_pos - 1) / pp.n * pp.L_aut if tail else 0.0)
+                tr = cost_segments(pp, "p2", h7, blocks=blocks)["transforms"]
+                ok &= (rel(tr, 7.0 * cnt) < 1e-12) if fb else (tr <= 3.0 * cnt * (1 + 1e-12))
+                n += 1
+    today, plan = cost_segments(p128, "p2", hx)["transforms"], mac_plan(p128, "avx512")
+    expect(ok and rel(today, p128.h * p128.L_Q * (5.0 + 3 * 7.0)) < 1e-12
+           and (plan["first"], plan["middle"]) == (("U32", "RAW"), ("U32", "CANON")),
+           f"HEXL's NTT priced on its own where avx512 falls back to it (21 Q >= 2^32, Q >= {qb + 1:,}): every "
+           f"transform (blocked, HELPER, tail and ksk_aut steps; today's layout and three schedules, blocks current / "
+           f"all; {n} cases) at c_tr HEXL/*, today's VAR128 layout first U32 RAW at HEXL/RAW and middle CANON at "
+           f"HEXL/CANON ({today:,.0f} us); at Q = {qb:,} the U32 engine's prices")
+    segs = eval_cost_segments(p128, [unit_cost_set(hx), unit_cost_set("kernels-vm")], False)
+    below = eval_cost_segments(replace(p64, Q=qb), [unit_cost_set(hx)], False)
+    expect(segs[0].get("ntt", "").startswith("HEXL (U32 engine refused at Q = 403,150,849: 21 Q >= 2^32")
+           and "ntt" not in segs[1] and "ntt" not in below[0]
+           and hexl_ntt_fallback(unit_cost_set("kernels-vm"), p128.Q) is None
+           and hexl_ntt_fallback(unit_cost_set("hexl-vm"), p128.Q) is None,
+           "eval --cost segments names HEXL's NTT where an engine back end falls back to it (avx512 at VAR128); not "
+           "below the bound, not under ifma (kernels-vm: 21 Q < 2^52) nor hexl")
+    worst, same = 0.0, True
+    for blocks in BLOCK_MODES:
+        for c, _, lay in schedule_front(p128, unit_cost_set(hx), gadget_options(p128.Q, (3, 4, 5)), blocks=blocks):
+            sg = cost_segments(replace(p128, schedule=lay), "p2", hx, blocks=blocks)
+            worst = max(worst, rel(c, sg["total"] - sg["fixed"] - sg["external KS"]))
+    a = build_parser().parse_args(["schedule", "--n", "2048", "--msg-bits", "3", "--acc", "128", "--target", "-40",
+                                   "--L", "4,5", "--top", "3"])
+    rows = [r for r in search_schedules(schedule_params(a), a.target, cost_sets=(hx,), Ls=parse_int_list(a.L),
+                                        top=a.top) if not r["uniform"]]
+    for r in rows:
+        e = build_parser().parse_args(["eval", "--acc", "128", "--msg-bits", "3", "--p2", "--cost", "segments",
+                                       "--schedule", r["schedule"], "--Bq", str(r["ks"]["B"]),
+                                       "--drop", str(r["ks"]["drop"])])
+        got = eval_cost_segments(params_from_args(e), [unit_cost_set(hx)], e.p2_k0_derived)[0]["segments_us"]["total"]
+        same &= rel(got, r["cost_us"][hx["name"]]) < 1e-12
+    expect(worst < 1e-12 and rows and same,
+           f"schedule prices like eval --cost segments at VAR128 with HEXL's prices: schedule_front's points (layers "
+           f"+ ksk_aut steps) == cost_segments without c_fixed and the KS digits (max rel. diff {worst:.1e}, blocks "
+           f"current / all), and schedule's {len(rows)} rows (2^-40, L 4 / 5) == eval --cost segments of the same "
+           "schedule and KS gadget")
+    refused = (lambda: cost_segments(p128, "p2", eng), lambda: cost_segments(p128, "p2", dict(eng, c_tr=1.5)),
+               lambda: cost_segments(sched(p128, "2/A4,3/A4,3/A4"), "p2", eng),
+               lambda: cost_segments(replace(p64, Q=qb + 1), "p2", eng),
+               lambda: eval_cost_segments(p128, [unit_cost_set(eng)], False),
+               lambda: search_schedules(p128, -40.0, cost_sets=(eng,), Ls=(4,), top=1),
+               lambda: unit_cost_set(dict(hx, c_tr={"HEXL/TWO_Q": 1.0})))
+    expect(all(raises(f) for f in refused) and not raises(lambda: cost_segments(replace(p64, Q=qb), "p2", eng)),
+           f"refused: an avx512 set without c_tr HEXL/RAW, HEXL/CANON (or with one c_tr for every mode) where HEXL's "
+           f"NTT runs (Q >= {qb + 1:,}; eval --cost segments and schedule), and a c_tr variant HEXL/TWO_Q; accepted "
+           f"at Q = {qb:,}")
+
 
 # ---------------------------------------------------------------------------
 # CLI

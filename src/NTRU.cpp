@@ -2190,7 +2190,9 @@ bool AmortizedScheme::inverse_mod_ks(const Poly& F, std::vector<uint64_t>& works
 }
 
 // K_l = (e_l + 2^l F) / f_s in NTT form, l < bit_width(q-1); e_l rounded Gaussian of standard
-// deviation sigma_e. The switch decomposes with NAF digits (mean 0). Balanced digits of a larger
+// deviation sigma_e: llround() adds 1/12 to its variance, so the model's switch noise is
+// n W (sigma_e^2 + 1/12) (R4 final, V5: include/NoiseModel.h two_key_variance(); nothing changes
+// here). The switch decomposes with NAF digits (mean 0). Balanced digits of a larger
 // base were dropped: their top digit is far from uniform (mean down to about -B/4 for these q), so
 // the switch error became mostly a fixed per-key offset and exceeded n l gamma^2 sigma_e^2.
 // sigma_e >= 1: below that most e_l are 0 and K_l is the forbidden noiseless ratio 2^l F / f_s.

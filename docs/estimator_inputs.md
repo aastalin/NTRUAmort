@@ -77,22 +77,22 @@ combined_attack_prob(1892353, 4096, 0.5, ntru="circulant", fixed_tours=8)   # n=
 combined_attack_prob(5767169, 8192, 0.5, ntru="circulant", fixed_tours=8)   # n=8192: user key F (ternary, P(0)=1/2) and its noise: both 0.5
 combined_attack_prob(946177, 2048, 0.0224609375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=46 (key h/n narrower than sigma_e^2 + 1/2 = 5149)
 combined_attack_prob(946177, 2048, 0.01708984375, ntru="circulant", fixed_tours=8)   # n=2048: f_s weight h=35 (key h/n narrower than sigma_e^2 + 1/2 = 5836)
-combined_attack_prob(1892353, 4096, 0.0078125, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=32 (key h/n narrower than sigma_e^2 + 1/2 = 14561)
+combined_attack_prob(1892353, 4096, 0.0078125, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=32 (key h/n narrower than sigma_e^2 + 1/2 = 14560)
 combined_attack_prob(1892353, 4096, 0.00634765625, ntru="circulant", fixed_tours=8)   # n=4096: f_s weight h=26 (key h/n narrower than sigma_e^2 + 1/2 = 15453)
 combined_attack_prob(5767169, 8192, 0.003173828125, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=26 (key h/n narrower than sigma_e^2 + 1/2 = 57136)
 combined_attack_prob(5767169, 8192, 0.0028076171875, ntru="circulant", fixed_tours=8)   # n=8192: f_s weight h=23 (key h/n narrower than sigma_e^2 + 1/2 = 59275)
 from estimator import *   # Lattice Estimator
-fs_2048_h46 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.76), m=2048, tag="ntru-amort-twokey-fs-n2048-h46-K0")
-LWE.estimate(fs_2048_h46)   # K_0 alone; sigma_e = 71.76 = 2^6.17, q/sigma_e = 2^13.69
-fs_2048_h46_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.76), m=40960, tag="ntru-amort-twokey-fs-n2048-h46-all")
+fs_2048_h46 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.75), m=2048, tag="ntru-amort-twokey-fs-n2048-h46-K0")
+LWE.estimate(fs_2048_h46)   # K_0 alone; sigma_e = 71.75 = 2^6.17, q/sigma_e = 2^13.69
+fs_2048_h46_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=23, m=23), Xe=ND.DiscreteGaussian(stddev=71.75), m=40960, tag="ntru-amort-twokey-fs-n2048-h46-all")
 LWE.estimate(fs_2048_h46_all)   # conservative: all L=20 ring samples at the smallest error
 fs_2048_h35 = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=17, m=18), Xe=ND.DiscreteGaussian(stddev=76.39), m=2048, tag="ntru-amort-twokey-fs-n2048-h35-K0")
 LWE.estimate(fs_2048_h35)   # K_0 alone; sigma_e = 76.39 = 2^6.26, q/sigma_e = 2^13.60
 fs_2048_h35_all = LWE.Parameters(n=2048, q=946177, Xs=ND.SparseTernary(n=2048, p=17, m=18), Xe=ND.DiscreteGaussian(stddev=76.39), m=40960, tag="ntru-amort-twokey-fs-n2048-h35-all")
 LWE.estimate(fs_2048_h35_all)   # conservative: all L=20 ring samples at the smallest error
-fs_4096_h32 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.67), m=4096, tag="ntru-amort-twokey-fs-n4096-h32-K0")
-LWE.estimate(fs_4096_h32)   # K_0 alone; sigma_e = 120.67 = 2^6.91, q/sigma_e = 2^13.94
-fs_4096_h32_all = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.67), m=86016, tag="ntru-amort-twokey-fs-n4096-h32-all")
+fs_4096_h32 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.66), m=4096, tag="ntru-amort-twokey-fs-n4096-h32-K0")
+LWE.estimate(fs_4096_h32)   # K_0 alone; sigma_e = 120.66 = 2^6.91, q/sigma_e = 2^13.94
+fs_4096_h32_all = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=16, m=16), Xe=ND.DiscreteGaussian(stddev=120.66), m=86016, tag="ntru-amort-twokey-fs-n4096-h32-all")
 LWE.estimate(fs_4096_h32_all)   # conservative: all L=21 ring samples at the smallest error
 fs_4096_h26 = LWE.Parameters(n=4096, q=1892353, Xs=ND.SparseTernary(n=4096, p=13, m=13), Xe=ND.DiscreteGaussian(stddev=124.31), m=4096, tag="ntru-amort-twokey-fs-n4096-h26-K0")
 LWE.estimate(fs_4096_h26)   # K_0 alone; sigma_e = 124.31 = 2^6.96, q/sigma_e = 2^13.89

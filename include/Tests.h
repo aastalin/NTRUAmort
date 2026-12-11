@@ -1003,8 +1003,9 @@ inline void test_lut_end_to_end(uint64_t p)
 //   P3-A: two keys
 //---------------------------
 
-// F -> f_s switch: c' f_s - c F = sum_l d_l e_l, variance n W sigma_e^2 (NAF digits); then NAND end
-// to end with users under F and the blind rotation under f_s (P0, original and P2 paths)
+// F -> f_s switch: c' f_s - c F = sum_l d_l e_l, variance n W (sigma_e^2 + 1/12) (NAF digits; the e_l are rounded
+// Gaussians, R4 final V5); then NAND end to end with users under F and the blind rotation under f_s (P0, original and
+// P2 paths)
 inline void test_two_key()
 {
     const double sigma_e = 40.0;
@@ -1041,7 +1042,7 @@ inline void test_two_key()
     }
     const double model = noise::two_key_variance(n, sigma_e, q);
     const double ratio = std::sqrt(ss/cnt)/std::sqrt(model);
-    snprintf(msg, sizeof(msg), "switch error rms / model sqrt(n W sigma_e^2) = %.3f (l=%zu, NAF weight W=%.3f, model sigma %.0f)",
+    snprintf(msg, sizeof(msg), "switch error rms / model sqrt(n W (sigma_e^2 + 1/12)) = %.3f (l=%zu, NAF weight W=%.3f, model sigma %.0f)",
              ratio, s.two_key_gadget().L, helper::naf_weight_mean(q), std::sqrt(model));
     check(ratio>0.95 && ratio<1.05, msg);
 
