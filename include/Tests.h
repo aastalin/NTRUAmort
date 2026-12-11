@@ -6795,12 +6795,14 @@ inline bool counts_wrong(double log2_pfail, char* note, size_t len)
 
 // T7's noise measure: the blind rotation's accumulators (the [blind rotation] probe of spec S4 3.G, recomputed here). Per
 // slot k the constant coefficient of (INTT(acc_k) + offset) f_Q, which finalize_ntt adds the offset to and the key switch
-// extracts, minus round(Q L_k / (2p)) for the slot's expected output L_k, centred mod Q; the rms over the n slots. (The
+// extracts, minus round(Q L_k / (2p)) for the slot's expected output L_k, centred mod Q; the rms over the n slots, or over
+// the slots that use marks (null: all n, the same arithmetic as without it). (The
 // test vector's coefficients plus the offset are multiples of Q/(2p) up to rounding, so 2p f' times them vanishes mod Q up
 // to a few units: make_lut's design.) Its model is the schedule's bracket sqrt(blind_p2), in the Q domain: the noise the
 // layers and their gadgets make, without the modulus switch and the external key switch, which E_p2 adds and the schedule
 // leaves as they are.
-inline double acc_rms(AmortizedScheme& s, const uint64_t* acc, uint64_t offset, const std::vector<uint64_t>& L, uint64_t p)
+inline double acc_rms(AmortizedScheme& s, const uint64_t* acc, uint64_t offset, const std::vector<uint64_t>& L, uint64_t p,
+                      const std::vector<char>* use = nullptr)
 {
     const Poly fq = s.get_acc_sk();
     std::vector<int64_t> f(N);
@@ -6808,7 +6810,10 @@ inline double acc_rms(AmortizedScheme& s, const uint64_t* acc, uint64_t offset, 
     std::vector<uint64_t> c(N);
     const int64_t sQ = static_cast<int64_t>(Q);
     double ss = 0;
+    size_t used = 0;
     for( size_t k=0; k<n; k++ ) {
+        if( use && !(*use)[k] ) continue;
+        used++;
         s.get_engine_Q().ComputeInverse(c.data(), acc + k*N, 1, 1);
         // the constant coefficient of a negacyclic product: x_0 f_0 - sum_{i >= 1} x_i f_{N-i}
         __int128 sum = static_cast<__int128>(c[0] + offset)*f[0];
@@ -6820,7 +6825,7 @@ inline double acc_rms(AmortizedScheme& s, const uint64_t* acc, uint64_t offset, 
         if( e < -sQ/2 ) e += sQ;
         ss += static_cast<double>(e)*static_cast<double>(e);
     }
-    return std::sqrt(ss/static_cast<double>(n));
+    return used ? std::sqrt(ss/static_cast<double>(used)) : 0.0;
 }
 
 // T7's band on the blind rotation: rms / sqrt(blind_p2) in [0.8, 1.15] (expected 0.95-0.99: the per-layer model is
@@ -7323,7 +7328,11 @@ inline void test_p2k_nand(const char* label, const std::string& spec)
 }
 
 // T7 (LUT part): p = 4 with a table that is not symmetric (an accumulator that wraps must start from tv(X^-1): with tv it
-// would read another entry), then a second bootstrap of its output (bootstrapped input noise)
+// would read another entry), then a second bootstrap of its output (bootstrapped input noise). The second blind
+// rotation's band reads the slots whose first bootstrap decrypted right: where the 0-wrong check is off (n p_fail >=
+// 2^-10), a wrong slot makes the second blind rotation select another entry of {2,0,3,1} than l2 expects, an error of
+// k Q/(2p) (k = 2 or 3 for its neighbours, several sqrt(blind_p2)) that is not blind-rotation noise. With no wrong slot
+// every slot is read, as before.
 inline void test_p2k_lut(const char* label, const std::string& spec)
 {
     const uint64_t p = 4;
@@ -7349,15 +7358,20 @@ inline void test_p2k_lut(const char* label, const std::string& spec)
     const double r1 = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c1, lut1), lut1.offset, l1, p)/sb;   // the blind rotations alone (T7's band)
     Poly out1 = s.bootstrapping_p2(ct, lut1);
     const p2k::OutNoise o1 = p2k::out_noise(s, out1, e1, p, sigma);
+    const Poly d1 = s.decrypt_msg(out1, p);
+    std::vector<char> right(n);
+    size_t n_right = 0;
+    for( size_t i=0; i<n; i++ ) { right[i] = (d1[i]==e1[i]); n_right += right[i]; }
     Poly c2 = out1;
-    const double r2 = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c2, lut2), lut2.offset, l2, p)/sb;
+    const double r2 = p2k::acc_rms(s, s.blind_rotate_p2(ctx, c2, lut2), lut2.offset, l2, p, &right)/sb;
     Poly out2 = s.bootstrapping_p2(out1, lut2);
     const p2k::OutNoise o2 = p2k::out_noise(s, out2, e2, p, sigma);
     snprintf(msg, sizeof(msg), "T7 p=4 lookup table {1,3,0,2} (wrapping accumulators start from tv(X^-1)) under schedule %s %s: %zu of %lu outputs "
              "wrong (%s), blind rotation rms / sqrt(blind_p2) %.0f: %.3f, output error / sqrt(E_p2) %.1f: spread %.3f, mean %+.3f, rms %.3f; a "
-             "second bootstrap of the output with {2,0,3,1}: %zu wrong, blind rotation %.3f, output spread %.3f, mean %+.3f, rms %.3f", label,
+             "second bootstrap of the output with {2,0,3,1}: %zu wrong, blind rotation %.3f (the %zu slots the first decrypted right), "
+             "output spread %.3f, mean %+.3f, rms %.3f", label,
              spec.empty() ? "(today's layout)" : spec.c_str(), o1.wrong, static_cast<unsigned long>(n), note, sb, r1, sigma, o1.spread,
-             o1.offset, o1.rms, o2.wrong, r2, o2.spread, o2.offset, o2.rms);
+             o1.offset, o1.rms, o2.wrong, r2, n_right, o2.spread, o2.offset, o2.rms);
     check((!count || (o1.wrong==0 && o2.wrong==0)) && p2k::acc_band(r1) && p2k::acc_band(r2), msg);
 }
 
